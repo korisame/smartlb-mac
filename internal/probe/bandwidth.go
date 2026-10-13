@@ -15,6 +15,7 @@ import (
 // BandwidthProber measures download bandwidth per interface using parallel
 // HTTP connections to a fast edge CDN, escaping TCP slow-start.
 type BandwidthProber struct {
+	Skip     func(iface.Interface) bool
 	Paths    *Paths
 	Board    *Scoreboard
 	Interval time.Duration
@@ -59,6 +60,9 @@ func (b *BandwidthProber) Run(ctx context.Context, ifaces func() []iface.Interfa
 func (b *BandwidthProber) tick(ctx context.Context, ifs []iface.Interface) {
 	var wg sync.WaitGroup
 	for _, ifc := range ifs {
+		if b.Skip != nil && b.Skip(ifc) {
+			continue
+		}
 		wg.Add(1)
 		go func(ifc iface.Interface) {
 			defer wg.Done()
@@ -113,8 +117,15 @@ func (b *BandwidthProber) probeOne(ctx context.Context, ifc iface.Interface) (fl
 				return
 			}
 			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				results <- result{err: fmt.Errorf("bandwidth HTTP status %d", resp.StatusCode)}
+				return
+			}
 			bodyStart := time.Now()
-			n, err := io.Copy(io.Discard, resp.Body)
+			n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(b.Bytes)+1))
+			if err == nil && n != int64(b.Bytes) {
+				err = fmt.Errorf("incomplete bandwidth payload: %d of %d", n, b.Bytes)
+			}
 			results <- result{bytes: n, elapsed: time.Since(bodyStart), err: err}
 		}()
 	}

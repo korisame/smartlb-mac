@@ -72,7 +72,7 @@ function card(i){
  return '<div class="card'+(i.samples===0?' off':'')+'">'
   +'<div class="iface"><span>'+esc(i.hardware_port||i.name)+' '+cell+'</span><span class="tag">'+esc(i.name)+'</span></div>'
   +'<div class="metrics">'
-  +'<div class="metric"><b>'+(i.rtt_ms>0?i.rtt_ms.toFixed(0)+'ms':'-')+'</b><span>ping</span></div>'
+  +'<div class="metric"><b>'+(i.rtt_ms>0?i.rtt_ms.toFixed(0)+'ms':'-')+'</b><span>tempo dati</span></div>'
   +'<div class="metric"><b>'+(i.bw_mbps>0?i.bw_mbps.toFixed(0):'-')+'</b><span>Mbps stimati</span></div>'
   +'<div class="metric"><b>'+(i.loss*100).toFixed(0)+'%</b><span>sonde fallite</span></div>'
   +'</div><canvas id="c_'+esc(i.name)+'" width="300" height="60"></canvas>'+capbar
@@ -119,6 +119,7 @@ async function tick(){
    if(health)health.textContent=({suspect:'Rete in verifica',probing:'Rete in verifica',recovering:'Recupero graduale',quarantined:'Quarantena temporanea'})[i.health] || (i.standby?'In riserva':'Rete misurata');
    const m=cardEl.querySelectorAll('.metric b');
    m[0].textContent=i.rtt_ms>0?i.rtt_ms.toFixed(0)+'ms':'-';
+   cardEl.querySelector('.metric span').textContent=s.rtt_metric==='https_data_transfer'?'tempo dati HTTPS':'ping';
    m[1].textContent=i.bw_mbps>0?i.bw_mbps.toFixed(0):'-';
    m[2].textContent=(i.loss*100).toFixed(0)+'%';
    const capFoot=cardEl.querySelector('.foot-cap');

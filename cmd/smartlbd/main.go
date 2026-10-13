@@ -49,6 +49,8 @@ func main() {
 	cellCapGB := flag.Float64("cellcap", 0, "monthly cap (GB) on cellular interfaces, 0=unlimited (0 legge ~/.config/smartlb/cellcap-gb)")
 	manageNet := flag.Bool("manage-netcfg", true, "da' resolver pubblici espliciti ai servizi tethering")
 	manageOrder := flag.Bool("manage-order", false, "riordina i servizi di rete mettendo il tethering per ultimo (SPENTO: l'ordine lo decide l'utente, il tethering deve stare sopra per avviarsi)")
+	protectRoute := flag.Bool("protect-native-route", true, "devia il traffico nativo da qualsiasi link non verificato verso un link verificato")
+	flag.BoolVar(protectRoute, "protect-tether-route", true, "alias compatibile di protect-native-route")
 	logPath := flag.String("log", filepath.Join(logfile.Dir(), "smartlbd.log"), "file di log con rotazione")
 	logMaxMB := flag.Int64("logmax", 8, "dimensione massima del log in MB prima della rotazione")
 	snapshotEvery := flag.Duration("snapshot", time.Minute, "ogni quanto scrivere lo stato completo nel log (0=mai)")
@@ -114,6 +116,17 @@ func main() {
 	p := probe.New(board)
 	p.Paths = paths
 	p.Interval = *interval
+	routeWake := make(chan struct{}, 1)
+	wakeRoute := func() {
+		select {
+		case routeWake <- struct{}{}:
+		default:
+		}
+	}
+	p.OnInternetCheck = func(i iface.Interface, t probe.Target, err error, elapsed time.Duration) {
+		events.Event("internet_probe", obs.F("iface", i.Name), obs.F("epoch", i.Epoch), obs.F("target", t.Name),
+			obs.F("ok", err == nil), obs.F("class", obs.Class(err)), obs.F("elapsed", elapsed))
+	}
 	bw := probe.NewBandwidthProber(board)
 	bw.Paths = paths
 	meter := probe.NewPassiveMeter(board)
@@ -181,6 +194,7 @@ func main() {
 			case p.Wake <- struct{}{}:
 			default:
 			}
+			wakeRoute()
 		}
 		out := make([]iface.Interface, len(ifs))
 		copy(out, ifs)
@@ -253,8 +267,8 @@ func main() {
 	// L'ordine dei servizi lo decide l'utente: su questo Mac il tethering deve
 	// stare sopra il Wi-Fi, altrimenti l'hotspot dell'iPhone non si avvia. Il
 	// prezzo e' che macOS affida al telefono la route di default e il resolver
-	// di sistema. La route non e' un problema, perche' SmartLB lega ogni socket
-	// all'interfaccia che sceglie lui; il resolver invece lo e', quindi al
+	// di sistema. SOCKS lega i socket alla NIC scelta; il route guard protegge
+	// anche DNS/UDP e applicazioni native da qualsiasi link non verificato. Al
 	// servizio tethering si danno resolver pubblici espliciti.
 	if *manageNet || *manageOrder {
 		go func() {
@@ -383,7 +397,10 @@ func main() {
 			BaseStrategy: func() policy.Strategy { return baseStrat.Load().(policy.Strategy) },
 			Traffic:      traf,
 		}
-		p.OnRound = srv.ObserveRound
+		p.OnRound = func(i iface.Interface, successes, total int) {
+			srv.ObserveRound(i, successes, total)
+			wakeRoute()
+		}
 		go func() {
 			if err := srv.ListenAndServe(ctx, *socksAddr); err != nil {
 				events.Event("socks_error", obs.F("err", err))
@@ -395,13 +412,80 @@ func main() {
 	startDiscovery()
 	startSSID()
 	go p.Run(ctx, getIfaces)
+	// Large speed tests can exhaust a tether allowance themselves. Cellular
+	// capacity is observed passively; excluded paths receive only small proofs.
+	bw.Skip = func(i iface.Interface) bool {
+		return isCellular(i.Name) || (srv != nil && srv.PathHealth(i.Name) != "active")
+	}
 	go bw.Run(ctx, getIfaces)
+	var routeGuard *netcfg.RouteGuard
+	var routeStopped chan struct{}
+	if *protectRoute && !*manageOrder {
+		home, err := os.UserHomeDir()
+		if err == nil {
+			routeGuard, err = netcfg.NewRouteGuard(filepath.Join(home, ".config", "smartlb", "route-bypass.json"))
+		}
+		if err != nil {
+			events.Event("route_guard_error", obs.F("err", err))
+		}
+		if routeGuard != nil {
+			routeStopped = make(chan struct{})
+			defer func() { cancel(); <-routeStopped }()
+			go func() {
+				defer close(routeStopped)
+				defer func() {
+					if err := routeGuard.Close(); err != nil {
+						events.Event("route_cleanup_error", obs.F("err", err))
+					}
+				}()
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				var previous netcfg.RouteGuardStatus
+				step := func() {
+					var paths []netcfg.RoutePath
+					for _, i := range getIfaces() {
+						st := board.Stats(i.Name)
+						verified := st.Count >= 3 && st.Loss < 0.45 && !st.Last.IsZero() && time.Since(st.Last) <= 4*time.Second
+						unusable := st.Count > 0 && (st.Loss >= 0.45 || time.Since(st.Last) > 8*time.Second)
+						if srv != nil {
+							health := srv.PathHealth(i.Name)
+							verified = verified && health == "active"
+							unusable = unusable || health == "suspect" || health == "quarantined"
+						}
+						paths = append(paths, netcfg.RoutePath{Device: i.Name, Tether: isCellular(i.Name), Score: st.Score, Verified: verified, Unusable: unusable})
+					}
+					_ = routeGuard.Step(paths, netcfg.DefaultRouteIface())
+					next := routeGuard.Status()
+					if next != previous {
+						events.Event("native_route", obs.F("iface", next.NativeIface), obs.F("protected", next.Active),
+							obs.F("fallback", next.FallbackIface), obs.F("failed", next.FailedIface), obs.F("reason", next.Reason), obs.F("err", next.Error))
+						previous = next
+					}
+				}
+				step()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						step()
+					case <-routeWake:
+						step()
+					}
+				}
+			}()
+		}
+	}
 	if *statusAddr != "" {
 		prov := &api.Provider{
-			Ifaces: getIfaces, Board: board, Budget: bud,
+			RTTMetric: func() string { return "https_data_transfer" },
+			Ifaces:    getIfaces, Board: board, Budget: bud,
 			SSID:     func() string { s, _ := curSSID.Load().(string); return s },
 			Strategy: func() string { return string(baseStrat.Load().(policy.Strategy)) },
 			Cellular: isCellular,
+		}
+		if routeGuard != nil {
+			prov.RouteProtection = routeGuard.Status
 		}
 		if srv != nil {
 			// L'app deve poter dire perche' sta funzionando: DNS di sistema

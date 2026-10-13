@@ -130,6 +130,7 @@ final class SLBModel {
     var proxyOn = false
     var proxySwitching = false
     var proxyMessage: String?
+    var retryAfter: Double = 0
     var links: [LinkInfo] = []
     var autoLoginEnabled = true
     var autoLoginStatus = "Automatico per i portali compatibili"
@@ -177,6 +178,7 @@ final class SLBModel {
         if mode == "fallback" { return "Proxy in pausa, internet diretto" }
         if !daemonUp { return netState == "open" ? "Daemon fermo, internet diretto" : "Daemon fermo, connettività non verificata" }
         if mode == "verifica" || mode == "offline" { return proxyOn ? "Proxy configurato, connettività in verifica" : "Connettività in verifica" }
+        if mode == "attesa" && netState == "open" { return "Internet diretto verificato, proxy in attesa" }
         if proxyOn { return mode == "balanced" ? "Proxy verificato, traffico bilanciato" : "Proxy attivo" }
         if netState == "captive" { return "Rete Wi-Fi con login richiesto" }
         if netState == "offline" { return "Nessuna connessione" }
@@ -223,6 +225,7 @@ struct SLBStatusLabel: View {
 struct SLBPanel: View {
     var model: SLBModel
     var onProxyToggle: () -> Void
+    var onRetryNow: () -> Void
     var onLogin: () -> Void
     var onAutoLoginChanged: (Bool) -> Void
     var onDashboard: () -> Void
@@ -236,6 +239,16 @@ struct SLBPanel: View {
             if let message = model.proxyMessage {
                 Text(message).font(.system(size: 10)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if !model.proxyOn && model.retryAfter > 0 && model.mode != "manual-off" && model.mode != "captive" {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(retryStatusText(model.retryAfter))
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Riprova ora", action: onRetryNow)
+                        .disabled(model.proxySwitching)
+                        .help("Verifica la connessione del proxy prima di riattivarlo")
+                }
             }
             trafficSection
             if !model.links.isEmpty { linksSection }
@@ -488,4 +501,13 @@ struct SLBButtonStyle: ButtonStyle {
 /// NSHostingView trasparente ai click, come nelle altre barre.
 final class SLBPassthroughHost<Content: View>: NSHostingView<Content> {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+func retryStatusText(_ seconds: Double) -> String {
+    let remaining = max(0, Int(ceil(seconds)))
+    if remaining == 0 { return "Verifica della connessione del proxy in corso." }
+    let minutes = remaining / 60
+    let seconds = remaining % 60
+    let wait = minutes == 0 ? "\(seconds) s" : (seconds == 0 ? "\(minutes) min" : "\(minutes) min \(seconds) s")
+    return "Proxy sospeso dopo ripetuti errori. Prossima verifica tra \(wait)."
 }

@@ -272,40 +272,36 @@ func TestManualToggleDoesNotSilentlyBypassCooldown(t *testing.T) {
 	}
 }
 
-func TestRearmCapSurvivesRestart(t *testing.T) {
+func TestProgressiveRecoverySurvivesRestart(t *testing.T) {
 	c, app, clk, dir := newFixture(t)
-	if _, err := c.Enable(Request{Kind: KindManual, Reason: "cli"}); err != nil {
-		t.Fatalf("Enable: %v", err)
+	if _, err := c.Enable(Request{Kind: KindManual}); err != nil {
+		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i, delay := range []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
 		if _, err := c.Disable(Request{Kind: KindSafety, Reason: "guard_l3"}); err != nil {
-			t.Fatalf("Disable %d: %v", i, err)
+			t.Fatal(err)
 		}
-		clk.advance(31 * time.Second)
-		if _, err := c.Enable(Request{Kind: KindAutomatic, Reason: "app"}); err != nil {
-			t.Fatalf("rearm %d: %v", i, err)
+		c = newTestController(t, dir, app, clk)
+		snap, _ := c.Snapshot()
+		if snap.RetryAfterSeconds != delay.Seconds() {
+			t.Fatalf("attempt %d: %+v", i, snap)
+		}
+		clk.advance(delay - time.Second)
+		if _, err := c.Enable(Request{Kind: KindAutomatic}); !errors.Is(err, ErrSafetyCooldown) {
+			t.Fatalf("early retry: %v", err)
+		}
+		clk.advance(time.Second)
+		if _, err := c.Enable(Request{Kind: KindAutomatic}); err != nil {
+			t.Fatalf("retry %d: %v", i, err)
 		}
 	}
-	if _, err := c.Disable(Request{Kind: KindSafety, Reason: "guard_l3"}); err != nil {
-		t.Fatalf("Disable finale: %v", err)
+	clk.advance(time.Hour + time.Second)
+	if _, err := c.Disable(Request{Kind: KindSafety}); err != nil {
+		t.Fatal(err)
 	}
-	clk.advance(31 * time.Second)
-	restarted := newTestController(t, dir, app, clk)
-	if _, err := restarted.Enable(Request{Kind: KindAutomatic, Reason: "app"}); !errors.Is(err, ErrRearmCap) {
-		t.Fatalf("il tetto dei rientri non e' sopravvissuto al riavvio: err=%v", err)
-	}
-	snap, _ := restarted.Snapshot()
-	if snap.RearmsInWindow < 3 {
-		t.Fatalf("prove di rientro non persistite: %+v", snap)
-	}
-	// The hourly cap must not disappear when the five-minute cooldown ends.
-	clk.advance(6 * time.Minute)
-	if _, err := restarted.Enable(Request{Kind: KindAutomatic, Reason: "app"}); !errors.Is(err, ErrRearmCap) {
-		t.Fatalf("hourly cap expired after only six minutes: %v", err)
-	}
-	clk.advance(time.Hour)
-	if _, err := restarted.Enable(Request{Kind: KindAutomatic, Reason: "app"}); err != nil {
-		t.Fatalf("fuori finestra il rientro deve essere permesso: %v", err)
+	snap, _ := c.Snapshot()
+	if snap.RetryAfterSeconds != 30 {
+		t.Fatalf("stable connection must reset delay: %+v", snap)
 	}
 }
 

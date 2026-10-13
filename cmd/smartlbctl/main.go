@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/shaun/smartlb-mac/internal/probe"
 	"github.com/shaun/smartlb-mac/internal/proxyctl"
 	"github.com/shaun/smartlb-mac/internal/sysproxy"
 )
@@ -63,6 +65,8 @@ func main() {
 			doSysProxyStatus()
 		case "proxy-state":
 			doProxyState()
+		case "check-connectivity":
+			doCheckConnectivity(args[1:])
 		case "proxy-pref":
 			doProxyPref(args[1:])
 		case "panic":
@@ -79,6 +83,32 @@ func main() {
 		return
 	}
 	doStatus(*addr)
+}
+
+// Read-only end-to-end proof shared with the safety guard. The native menu
+// consumes this structured result instead of using different curl deadlines.
+func doCheckConnectivity(args []string) {
+	options := flag.NewFlagSet("check-connectivity", flag.ContinueOnError)
+	route := options.String("route", "socks", "percorso socks oppure direct")
+	if err := options.Parse(args); err != nil || len(options.Args()) != 0 {
+		os.Exit(exitFailed)
+	}
+	proxyAddress := socksAddr
+	switch *route {
+	case "socks":
+	case "direct":
+		proxyAddress = ""
+	default:
+		fmt.Fprintln(os.Stderr, "--route richiede socks oppure direct")
+		os.Exit(exitFailed)
+	}
+	result := probe.CheckConnectivity(context.Background(), proxyAddress)
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		os.Exit(exitFailed)
+	}
+	if !result.Reachable {
+		os.Exit(exitFailed)
+	}
 }
 
 // controller costruisce il coordinatore condiviso. Ogni scrittore Go passa da
@@ -201,6 +231,7 @@ func printHelp() {
 	fmt.Println("  sysproxy-off      Disattiva il proxy di sistema")
 	fmt.Println("  sysproxy-status   Stato proxy per ogni rete")
 	fmt.Println("  proxy-state       Stato del coordinatore in JSON (lettura senza costo)")
+	fmt.Println("  check-connectivity [--route socks|direct]  Prova payload HTTPS, sola lettura")
 	fmt.Println("  proxy-pref        Preferenza persistente: automatic|on|off")
 	fmt.Println("  captive           Helper captive portal (spegne proxy + apre login)")
 	fmt.Println("  panic             Kill switch: ripristina internet a default")

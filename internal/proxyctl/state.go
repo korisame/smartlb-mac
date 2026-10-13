@@ -61,6 +61,8 @@ type Snapshot struct {
 	Preference         string  `json:"preference"`
 	Consistent         bool    `json:"consistent"`
 	SecondsSinceSafety float64 `json:"seconds_since_safety"`
+	RetryAfterSeconds  float64 `json:"retry_after_s"`
+	RetryDelaySeconds  float64 `json:"retry_delay_s"`
 	RearmsInWindow     int     `json:"rearms_in_window"`
 	MaxRearms          int     `json:"max_rearms"`
 	CooldownSeconds    float64 `json:"cooldown_s"`
@@ -177,8 +179,10 @@ func (c *Controller) snapshotOf(st persistedState, consistent bool) Snapshot {
 		Preference:         st.Preference,
 		Consistent:         consistent,
 		SecondsSinceSafety: since,
+		RetryAfterSeconds:  c.retryAfter(st).Seconds(),
+		RetryDelaySeconds:  c.retryDelay(st).Seconds(),
 		RearmsInWindow:     len(rearmsWithin(st.Rearms, now, c.rearmWindow)),
-		MaxRearms:          c.maxRearms,
+		MaxRearms:          0, // compatibilita JSON: zero indica nessun tetto rigido
 		CooldownSeconds:    c.cooldown.Seconds(),
 		SafetyWindowSecond: c.safetyWindow.Seconds(),
 		LastReason:         st.LastReason,

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/shaun/smartlb-mac/internal/iface"
+	"github.com/shaun/smartlb-mac/internal/netcfg"
 	"github.com/shaun/smartlb-mac/internal/probe"
 	"github.com/shaun/smartlb-mac/internal/traffic"
 )
@@ -186,4 +187,36 @@ func mustRequest(path string) *http.Request {
 		panic(err)
 	}
 	return r
+}
+
+func TestStatusReportsNativeRouteProtectionSeparateFromSOCKS(t *testing.T) {
+	p := baseProvider()
+	p.RouteProtection = func() netcfg.RouteGuardStatus {
+		return netcfg.RouteGuardStatus{Enabled: true, Active: true, NativeIface: "en0", FallbackIface: "en0", Reason: "protected"}
+	}
+	out := p.status()
+	if out.RouteProtection == nil || !out.RouteProtection.Active || out.RouteProtection.NativeIface != "en0" {
+		t.Fatal("native route evidence absent from status")
+	}
+	p.RouteProtection = nil
+	if p.status().RouteProtection != nil {
+		t.Fatal("invented native route proof")
+	}
+}
+
+// A data-transfer time must remain distinguishable from the historical TCP
+// RTT while old providers still omit metadata and decode without inventions.
+func TestLatencyMetricIsExplicitAndBackwardCompatible(t *testing.T) {
+	p := baseProvider()
+	raw, e := json.Marshal(p.status())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if strings.Contains(string(raw), "rtt_metric") {
+		t.Fatal("invented a metric for a legacy provider")
+	}
+	p.RTTMetric = func() string { return "https_data_transfer" }
+	if s := p.status(); s.RTTMetric != "https_data_transfer" {
+		t.Fatal("missing actual data-transfer measurement label")
+	}
 }

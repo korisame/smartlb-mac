@@ -55,6 +55,8 @@ struct Telemetry: Codable {
     let last_recovery_ms: Double?
 }
 struct Status: Codable {
+    let rtt_metric: String?
+    var latencyLabel: String { rtt_metric == "https_data_transfer" ? "dati HTTPS" : "ping" }
     let ifaces: [IfaceStatus]
     let dns_fallback: Bool?
     let telemetry: Telemetry?
@@ -77,6 +79,7 @@ struct Evaluation {
     let netState: String       // open | captive | offline
     let mode: String           // balanced | dns-fallback | direct | fallback | captive | offline
     let status: Status?
+    var retryAfter: Double = 0
 }
 
 /// Tutto quello che il giro di valutazione deve sapere del giro precedente.
@@ -160,6 +163,7 @@ struct CoordinatorState: Equatable {
     var preference: ProxyPreference = .automatic
     var consistent = true
     var secondsSinceSafety: Double = .infinity
+    var retryAfter: Double = 0
     var rearmsInWindow = 0
     var maxRearms = 3
     var safetyWindow: Double = 300
@@ -188,6 +192,7 @@ func parseCoordinatorState(_ raw: String) -> CoordinatorState? {
     s.rearmsInWindow = (obj["rearms_in_window"] as? NSNumber)?.intValue ?? 0
     s.maxRearms = (obj["max_rearms"] as? NSNumber)?.intValue ?? 3
     s.safetyWindow = (obj["safety_window_s"] as? NSNumber)?.doubleValue ?? 300
+    s.retryAfter = (obj["retry_after_s"] as? NSNumber)?.doubleValue ?? 0
     s.available = true
     return s
 }
@@ -222,7 +227,7 @@ let proxyEnableDwell: Double = 8
 
 /// Dopo un auto-heal del guard (il proxy spento perche' bloccava la rete) non
 /// si riaccende subito: si aspetta, si vuole il percorso sano per due giri di
-/// fila, e si smette di provare dopo qualche tentativo nella stessa ora. Serve
+/// fila, con attese progressive dopo guasti ripetuti. Serve
 /// a rientrare da soli quando il guasto era transitorio, come lo scollegamento
 /// del telefono del 2026-08-06, senza tornare al ping-pong.
 let autohealCooldown: Double = 30
@@ -241,27 +246,18 @@ func decideNetwork(_ s: NetSignals, proxyEnabled: Bool, secondsSinceSwitch: Doub
                    failureRounds: Int = .max,
                    secondsSinceAutoheal: Double = .infinity,
                    healthyRounds: Int = .max,
-                   rearmsLastHour: Int = 0, preference: ProxyPreference = .automatic) -> NetDecision {
+                   rearmsLastHour: Int = 0, retryAfter: Double? = nil, preference: ProxyPreference = .automatic) -> NetDecision {
     func turnOff(_ mode: String, _ netState: String) -> NetDecision {
         NetDecision(action: proxyEnabled ? .disable : .keep, mode: mode, netState: netState)
     }
     func turnOn(_ mode: String) -> NetDecision {
         if proxyEnabled { return NetDecision(action: .keep, mode: mode, netState: "open") }
-        if rearmsLastHour >= autohealMaxRearms { return NetDecision(action: .keep, mode: "sospeso", netState: s.directOK ? "open" : "unknown") }
-        if healthyRounds < rearmProofRounds { return NetDecision(action: .keep, mode: "verifica", netState: s.directOK ? "open" : "unknown") }
-        // Rientro dopo un auto-heal: prima si lascia respirare, poi si pretende
-        // la prova, e se il guasto si ripete si smette di insistere.
-        if secondsSinceAutoheal < autohealWindow {
-            if rearmsLastHour >= autohealMaxRearms {
-                return NetDecision(action: .keep, mode: "sospeso", netState: "open")
-            }
-            if secondsSinceAutoheal < autohealCooldown {
-                return NetDecision(action: .keep, mode: "attesa", netState: "open")
-            }
-            if healthyRounds < rearmProofRounds {
-                return NetDecision(action: .keep, mode: "verifica", netState: "open")
-            }
+        let delay = rearmsLastHour == 0 ? 30.0 : (rearmsLastHour == 1 ? 120.0 : 300.0)
+        let remaining = retryAfter ?? max(0, delay - secondsSinceAutoheal)
+        if remaining > 0 {
+            return NetDecision(action: .keep, mode: "attesa", netState: s.directOK ? "open" : "unknown")
         }
+        if healthyRounds < rearmProofRounds { return NetDecision(action: .keep, mode: "verifica", netState: s.directOK ? "open" : "unknown") }
         if secondsSinceSwitch >= proxyEnableDwell {
             return NetDecision(action: .enable, mode: mode, netState: "open")
         }
@@ -302,7 +298,11 @@ func decideNetwork(_ s: NetSignals, proxyEnabled: Bool, secondsSinceSwitch: Doub
     // essere avvelenato (tethering senza piu' giga, portale che dirotta la 53).
     // SmartLB e' l'unico componente capace di chiedere a un altro resolver:
     // spegnerlo qui significa restare senza nomi e basta.
-    if s.proxyByIPOK { return turnOn("dns-fallback") }
+    if s.proxyByIPOK {
+        // An IP response diagnoses DNS trouble, but cannot prove that ordinary
+        // named HTTPS traffic works. It preserves an existing proxy only.
+        return NetDecision(action: .keep, mode: proxyEnabled ? "dns-fallback" : "verifica", netState: "unknown")
+    }
     return NetDecision(action: .keep, mode: "verifica", netState: "unknown")
 }
 
@@ -396,6 +396,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let panel = NSHostingController(rootView: SLBPanel(
             model: model,
             onProxyToggle: { [weak self] in self?.toggleProxy() },
+            onRetryNow: { [weak self] in self?.toggleProxy(retryNow: true) },
             onLogin: { [weak self] in self?.openWiFiLogin(NSMenuItem()) },
             onAutoLoginChanged: { [weak self] value in self?.portalLogin.setEnabled(value) },
             onDashboard: { [weak self] in self?.openDash(NSMenuItem()) },
@@ -496,6 +497,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.netState = result.netState
                 self.mode = result.mode
                 self.last = result.status
+                self.model.retryAfter = result.retryAfter
                 self.healthyRounds = out.healthyRounds
                 self.failureRounds = out.failureRounds
                 self.lastEvalGeneration = out.generation
@@ -537,7 +539,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         // anche quando la route di default punta a un collegamento morto.
         let proxyOK = daemon && connectivityOK(["--socks5-hostname", "127.0.0.1:1080"])
         var rawDirect = "unknown"
-        if !proxyOK || wifiLogin || preference == .off || paths < 2 {
+        if !proxyOK || !proxy || wifiLogin || preference == .off || paths < 2 {
             rawDirect = directState()
         }
         // Con un solo collegamento il daemon sonda tre IP indipendenti ogni
@@ -552,7 +554,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                                  directOK: directOK, proxyByIPOK: proxyByIP, wifiCaptive: wifiLogin)
         let since = Date().timeIntervalSince(input.lastSwitchAt)
         let sameGeneration = coord.available && input.generation == coord.generation
-        let healthyRounds = (proxyOK || proxyByIP) && !wifiLogin ? (sameGeneration ? input.healthyRounds : 0) + 1 : 0
+        let healthyRounds = proxyOK && !wifiLogin ? (sameGeneration ? input.healthyRounds : 0) + 1 : 0
         let failureRounds = !proxyOK && directOK ? (sameGeneration ? input.failureRounds : 0) + 1 : 0
         // Cooldown e prove di rientro arrivano dal coordinatore: prima stavano
         // in RAM e un riavvio dell'app li azzerava, riaprendo il ping-pong che
@@ -562,7 +564,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                                      failureRounds: failureRounds,
                                      secondsSinceAutoheal: sinceHeal,
                                      healthyRounds: healthyRounds,
-                                     rearmsLastHour: coord.rearmsInWindow, preference: preference)
+                                     rearmsLastHour: coord.rearmsInWindow, retryAfter: coord.retryAfter, preference: preference)
 
         // Le misure che hanno prodotto la decisione si scrivono solo quando la
         // decisione o il modo cambiano: e' l'unico momento in cui servono.
@@ -639,7 +641,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                                     mode: "captive", status: status)
         } else {
             evaluation = Evaluation(daemonUp: daemon, proxyOn: proxy, netState: decision.netState,
-                                    mode: decision.mode, status: status)
+                                    mode: decision.mode, status: status, retryAfter: coord.retryAfter)
         }
         return EvalOutput(generation: coord.generation, failureRounds: failureRounds, evaluation: evaluation, healthyRounds: healthyRounds,
                           lastSwitchAt: lastSwitchAt, captiveWiFiKey: wifi.key,
@@ -764,7 +766,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if i.quarantined ?? false { benched = " · IN QUARANTENA" }
                 else if i.standby ?? false { benched = " · IN RISERVA (troppo lento)" }
                 let it = NSMenuItem(
-                    title: "\(port) · ping \(rtt) · \(bw) · loss \(String(format: "%.0f%%", i.loss*100))\(benched)",
+                    title: "\(port) · \(s.latencyLabel) \(rtt) · \(bw) · loss \(String(format: "%.0f%%", i.loss*100))\(benched)",
                     action: nil, keyEquivalent: "")
                 it.isEnabled = false
                 menu.addItem(it)
@@ -790,7 +792,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(quit)
     }
 
-    func toggleProxy() {
+    func toggleProxy(retryNow: Bool = false) {
         guard !model.proxySwitching else { return }
         let enable = !model.proxyOn
         model.proxySwitching = true
@@ -802,7 +804,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             var message: String?
             var note = ""
             if enable {
-                let result = requestManualEnable(run: { self.run(CTL_BIN, $0) }, healthy: {
+                let result = requestManualEnable(retryNow: retryNow, run: { self.run(CTL_BIN, $0) }, healthy: {
                     self.isListening(host: "127.0.0.1", port: 1080) &&
                     self.connectivityOK(["--socks5-hostname", "127.0.0.1:1080"])
                 })
@@ -905,32 +907,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func directState() -> String {
-        let apple = appleState()
-        if apple != "offline" { return apple }
-        let google = shell("/usr/bin/curl", ["--noproxy", "*", "-s", "--connect-timeout", "1",
-            "--max-time", "2", "-o", "/dev/null", "-w", "%{http_code}",
-            "http://connectivitycheck.gstatic.com/generate_204"])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return google == "204" ? "open" : "offline"
+        if connectivityOK(["--noproxy", "*"]) { return "open" }
+        return appleState() == "captive" ? "captive" : "offline"
     }
 
     func connectivityOK(_ routeArgs: [String]) -> Bool {
-        let targets = [
-            "http://captive.apple.com/hotspot-detect.html",
-            "http://connectivitycheck.gstatic.com/generate_204"
-        ]
-        let lock = NSLock()
-        var reachable = false
-        DispatchQueue.concurrentPerform(iterations: targets.count) { index in
-            let args = routeArgs + ["-sS", "--connect-timeout", "1", "--max-time", "2",
-                                    "--max-filesize", "16384", "-w", "\n%{http_code}", targets[index]]
-            let code = shell("/usr/bin/curl", args).trimmingCharacters(in: .whitespacesAndNewlines)
-            let ok = index == 0 ? captiveResponseState(code) == "open" : code == "204"
-            if ok {
-                lock.lock(); reachable = true; lock.unlock()
-            }
-        }
-        return reachable
+        let route = routeArgs.contains("--socks5-hostname") ? "socks" : "direct"
+        return connectivityProof(run(CTL_BIN, ["check-connectivity", "--route", route]))
     }
 
     /// Raggiungibilita' per indirizzo IP, senza risolvere nessun nome: e' cio'
@@ -995,16 +978,27 @@ struct CommandResult {
 // Persist intent even when the daemon is unavailable or cooldown rejects the
 // immediate transition. Otherwise an earlier manual off would remain forever
 // while the UI promises to retry once connectivity returns.
-func requestManualEnable(run: ([String]) -> CommandResult,
+func requestManualEnable(retryNow: Bool = false, run: ([String]) -> CommandResult,
                          healthy: () -> Bool) -> (message: String?, note: String) {
     let preference = run(["proxy-pref", "on"])
     guard preference.status == 0 else {
         return ("Non riesco a salvare la richiesta: " + firstLine(preference.output), "preferenza_fallita")
     }
+    var generation: UInt64?
+    if retryNow {
+        let state = run(["proxy-state"])
+        guard state.status == 0, let coord = parseCoordinatorState(state.output), coord.consistent else {
+            return ("Stato del proxy in verifica. Riprova tra poco.", "stato_non_affidabile")
+        }
+        generation = coord.generation
+    }
     guard healthy() else {
         return ("Il proxy non risponde. Riprenderò quando la connessione sarà disponibile.", "on_non_tentato")
     }
-    let result = run(["sysproxy-on", "--mode", "manual", "--reason", "app_toggle"])
+    var command = ["sysproxy-on", "--mode", "manual", "--reason", retryNow ? "app_retry_now" : "app_toggle"]
+    if retryNow { command.append("--force") }
+    if let generation { command += ["--generation", "\(generation)"] }
+    let result = run(command)
     if result.status == exitRefusedByCoordinator {
         return ("Richiesta salvata: riproverò rispettando le protezioni. " + firstLine(result.output),
                 "on_rifiutato:\(result.status)")
@@ -1021,6 +1015,14 @@ func firstLine(_ text: String) -> String {
         .components(separatedBy: "\n").first ?? ""
 }
 
+func connectivityProof(_ result: CommandResult) -> Bool {
+    guard result.status == 0, let data = result.output.data(using: .utf8),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          object["reachable"] as? Bool == true,
+          let target = object["target"] as? String, !target.isEmpty else { return false }
+    return true
+}
+
 extension NSFont {
     func withWeight(_ w: NSFont.Weight) -> NSFont {
         let d = fontDescriptor.addingAttributes([.traits: [NSFontDescriptor.TraitKey.weight: w]])
@@ -1034,11 +1036,21 @@ if CommandLine.arguments.contains("--self-test-network-decision")
                  direct: Bool = false, byIP: Bool = false, captive: Bool = false) -> NetSignals {
         NetSignals(paths: paths, daemonUp: daemon, proxyOK: proxy, directOK: direct, proxyByIPOK: byIP, wifiCaptive: captive)
     }
+    // CLI failures, malformed output, and status-only probes cannot count as
+    // HTTPS payload proof or re-enable the proxy.
+    let validProof = CommandResult(status: 0, output: #"{"reachable":true,"target":"google-data"}"#)
     let old = Double(3600)   // nessuna commutazione recente
     let justSwitched = Double(1)
 
     var failures: [String] = []
     func check(_ name: String, _ ok: Bool) { if !ok { failures.append(name) } }
+    check("prova HTTPS strutturata accettata", connectivityProof(validProof))
+    check("errore CLI non diventa prova", !connectivityProof(CommandResult(status: 1, output: validProof.output)))
+    check("status HTTP da solo non diventa prova", !connectivityProof(CommandResult(status: 0, output: "200")))
+    check("prova priva di payload non passa", !connectivityProof(CommandResult(status: 0, output: #"{"reachable":true}"#)))
+    check("prova fallita non passa", !connectivityProof(CommandResult(status: 0, output: #"{"reachable":false,"target":"google-data"}"#)))
+    check("attesa mostra minuti e secondi", retryStatusText(95).contains("1 min 35 s"))
+
 
     let historyStatus = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en0","index":4,"hardware_port":"Wi-Fi","ipv4":"127.0.0.1","rtt_ms":10,"loss":0,"samples":4},{"name":"en7","index":0,"hardware_port":"Storico","ipv4":"","rtt_ms":0,"loss":0,"samples":0},{"name":"system-ipv6","index":0,"hardware_port":"Fallback","ipv4":"","rtt_ms":0,"loss":0,"samples":0}]}"#.utf8))
     check("storico e fallback non diventano reti attive", historyStatus.activeIfaces.map { $0.name } == ["en0"])
@@ -1070,6 +1082,38 @@ if CommandLine.arguments.contains("--self-test-network-decision")
     }, healthy: { true })
     check("cooldown conserva intento senza forzare",
           toggleCommands.count == 2 && !toggleCommands[1].contains("--force") && cooldownToggle.note == "on_rifiutato:3")
+
+    let retryState = #"{"generation":42,"proxy":"off","consistent":true}"#
+    toggleCommands = []
+    _ = requestManualEnable(retryNow: true, run: { args in
+        toggleCommands.append(args)
+        return CommandResult(status: 0, output: args.first == "proxy-state" ? retryState : "")
+    }, healthy: { false })
+    check("Riprova ora offline non attiva il proxy", !toggleCommands.contains { $0.first == "sysproxy-on" })
+    toggleCommands = []
+    _ = requestManualEnable(retryNow: true, run: { args in
+        toggleCommands.append(args)
+        return CommandResult(status: 0, output: args.first == "proxy-state" ? retryState : "")
+    }, healthy: { true })
+    check("Riprova ora con prova supera solo attesa", toggleCommands.last?.contains("--force") == true)
+    check("Riprova ora conserva generation delle sonde", toggleCommands.last?.suffix(2) == ["--generation", "42"])
+    toggleCommands = []
+    _ = requestManualEnable(retryNow: true, run: { args in
+        toggleCommands.append(args)
+        return CommandResult(status: 0, output: "invalid")
+    }, healthy: { fatalError("nessuna sonda con stato incoerente") })
+    check("Riprova ora non forza uno stato incoerente", !toggleCommands.contains { $0.first == "sysproxy-on" })
+    check("attesa leggibile in minuti", retryStatusText(120).contains("2 min"))
+    check("attesa leggibile in secondi", retryStatusText(30).contains("30 s"))
+    check("secondo guasto attende due minuti",
+          decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
+                        secondsSinceAutoheal: 119, healthyRounds: 2, rearmsLastHour: 1).mode == "attesa")
+    check("secondo guasto riprende dopo due minuti",
+          decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
+                        secondsSinceAutoheal: 120, healthyRounds: 2, rearmsLastHour: 1).action == .enable)
+    check("guasti ripetuti riprendono dopo cinque minuti",
+          decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
+                        secondsSinceAutoheal: 300, healthyRounds: 2, rearmsLastHour: 9).action == .enable)
 
     check("Wi-Fi captive prevale su iPhone sano",
           decideNetwork(signals(proxy: true, direct: true, captive: true), proxyEnabled: true, secondsSinceSwitch: old)
@@ -1120,11 +1164,15 @@ if CommandLine.arguments.contains("--self-test-network-decision")
     let poisoned = decideNetwork(signals(byIP: true), proxyEnabled: true, secondsSinceSwitch: justSwitched)
     check("DNS avvelenato non spegne", poisoned.action == .keep)
     check("DNS avvelenato ha un modo suo", poisoned.mode == "dns-fallback")
+    check("risposta IP da sola non riattiva SOCKS",
+          decideNetwork(signals(byIP: true), proxyEnabled: false, secondsSinceSwitch: old,
+                        healthyRounds: 20).action == .keep)
+
     // Buio totale: non si tocca niente, spegnere non aiuterebbe nessuno.
     check("buio totale non tocca",
           decideNetwork(signals(), proxyEnabled: true, secondsSinceSwitch: old).action == .keep)
     // Rientro dopo un auto-heal: prima si aspetta, poi si pretende la prova,
-    // e dopo tre tentativi nella stessa ora si smette di insistere.
+    // poi il backoff cresce fino a cinque minuti senza un blocco orario.
     check("subito dopo un auto-heal non si riaccende",
           decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
                         secondsSinceAutoheal: 5, healthyRounds: 9).mode == "attesa")
@@ -1134,14 +1182,14 @@ if CommandLine.arguments.contains("--self-test-network-decision")
     check("con la prova si riaccende",
           decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
                         secondsSinceAutoheal: 60, healthyRounds: 2).action == .enable)
-    check("tre tentativi in un'ora bastano",
+    check("guasti ripetuti attendono cinque minuti",
           decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
                         secondsSinceAutoheal: 60, healthyRounds: 9,
-                        rearmsLastHour: 3).mode == "sospeso")
-    check("il limite orario sopravvive alla finestra breve",
+                        rearmsLastHour: 3).mode == "attesa")
+    check("finita l’attesa serve ancora la prova",
           decideNetwork(signals(proxy: true), proxyEnabled: false, secondsSinceSwitch: old,
                         secondsSinceAutoheal: 3600, healthyRounds: 0,
-                        rearmsLastHour: 9).mode == "sospeso")
+                        rearmsLastHour: 9).mode == "verifica")
 
     check("unico SOCKS funzionante preservato",
           decideNetwork(signals(paths: 1, proxy: true), proxyEnabled: true, secondsSinceSwitch: old).action == .keep)

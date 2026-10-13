@@ -542,19 +542,33 @@ func (c *Controller) withinSafetyWindow(st persistedState) bool {
 	return c.now().Sub(time.Unix(st.LastSafetyShutdown, 0)) < c.safetyWindow
 }
 
-// checkRearmGate applica le protezioni contro il ping-pong: valgono solo dentro
-// la finestra che segue uno spegnimento di sicurezza, e sono le stesse soglie
-// che l'app teneva in memoria e perdeva a ogni riavvio.
+// Il backoff usa lo storico persistente: 30s, 2m, poi 5m.
+// Le prove vecchie escono dalla finestra dopo una connessione stabile.
+func (c *Controller) retryDelay(st persistedState) time.Duration {
+	n := len(rearmsWithin(st.Rearms, c.now(), c.rearmWindow))
+	if n == 0 {
+		return c.cooldown
+	}
+	if n == 1 {
+		return 2 * time.Minute
+	}
+	return 5 * time.Minute
+}
+
+func (c *Controller) retryAfter(st persistedState) time.Duration {
+	if st.LastSafetyShutdown == 0 || st.Proxy == ProxyOn {
+		return 0
+	}
+	remaining := c.retryDelay(st) - c.now().Sub(time.Unix(st.LastSafetyShutdown, 0))
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 func (c *Controller) checkRearmGate(st persistedState) error {
-	if len(rearmsWithin(st.Rearms, c.now(), c.rearmWindow)) >= c.maxRearms {
-		return fmt.Errorf("%w (%d nella finestra)", ErrRearmCap, c.maxRearms)
-	}
-	if !c.withinSafetyWindow(st) {
-		return nil
-	}
-	since := c.now().Sub(time.Unix(st.LastSafetyShutdown, 0))
-	if since < c.cooldown {
-		return fmt.Errorf("%w (mancano %.0fs)", ErrSafetyCooldown, (c.cooldown - since).Seconds())
+	if remaining := c.retryAfter(st); remaining > 0 {
+		return fmt.Errorf("%w (prossima verifica tra %.0fs)", ErrSafetyCooldown, remaining.Seconds())
 	}
 	return nil
 }

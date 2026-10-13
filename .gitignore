@@ -26,3 +26,7 @@ Historical/
 *.p12
 *.zip
 *.dmg
+
+# Local executable and diagnostic reports
+/smartlb-tun
+/report-*.html

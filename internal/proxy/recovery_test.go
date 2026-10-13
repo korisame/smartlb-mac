@@ -222,3 +222,54 @@ func TestPartialEndpointFailureNeverBecomesTotalOutage(t *testing.T) {
 		t.Fatal("partial reachability should stay under verification")
 	}
 }
+
+func TestRealProofControlsProductionForEveryHardwareType(t *testing.T) {
+	for _, port := range []string{"Wi-Fi", "USB Ethernet", "iPhone USB", "Bluetooth PAN", "Future Hardware"} {
+		t.Run(port, func(t *testing.T) {
+			clock := time.Now()
+			board := probe.NewScoreboard(time.Minute)
+			server := &Server{Engine: policy.NewEngine(board), Now: func() time.Time { return clock }}
+			bad := iface.Interface{Name: "apparently-fast", HardwarePort: port, Index: 1}
+			good := iface.Interface{Name: "verified", HardwarePort: "Working WAN", Index: 2}
+			rows := []iface.Interface{bad, good}
+			// Misleading prior TCP latency/bandwidth cannot outweigh current data failure.
+			for range 3 {
+				for _, i := range rows {
+					board.Add(i.Name, probe.Sample{When: clock, OK: true, RTT: time.Millisecond})
+				}
+			}
+			board.SetBandwidth(bad.Name, 10000)
+			for range 2 {
+				clock = clock.Add(time.Second)
+				board.Add(bad.Name, probe.Sample{When: clock, OK: false})
+				server.ObserveRound(bad, 0, 1)
+				board.Add(good.Name, probe.Sample{When: clock, OK: true, RTT: 50 * time.Millisecond})
+			}
+			if !server.Quarantined(bad.Name) {
+				t.Fatal("data failure was masked by fast prior TCP/bandwidth")
+			}
+			for range 50 {
+				available := server.availableIfaces(rows)
+				choice := server.Engine.Decide("controlled-choice", "", policy.Balanced, available)
+				if len(available) != 1 || choice.Name != good.Name {
+					t.Fatal("unusable interface received production choice")
+				}
+			}
+			for round := range 9 {
+				clock = clock.Add(time.Second)
+				board.Add(good.Name, probe.Sample{When: clock, OK: true, RTT: 50 * time.Millisecond})
+				board.Add(bad.Name, probe.Sample{When: clock, OK: true, RTT: time.Millisecond})
+				server.ObserveRound(bad, 1, 1)
+				if round < 8 {
+					available := server.availableIfaces(rows)
+					if len(available) != 1 || available[0].Name != good.Name {
+						t.Fatal("recovery borrowed user traffic before independent admission")
+					}
+				}
+			}
+			if server.PathHealth(bad.Name) != "active" || len(server.availableIfaces(rows)) != 2 {
+				t.Fatal("genuinely recovered hardware failed to rejoin")
+			}
+		})
+	}
+}

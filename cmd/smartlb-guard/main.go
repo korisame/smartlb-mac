@@ -32,13 +32,13 @@ import (
 
 	"github.com/shaun/smartlb-mac/internal/logfile"
 	"github.com/shaun/smartlb-mac/internal/obs"
+	"github.com/shaun/smartlb-mac/internal/probe"
 	"github.com/shaun/smartlb-mac/internal/proxyctl"
 	"github.com/shaun/smartlb-mac/internal/sysproxy"
 )
 
 const (
 	daemonAddr = "127.0.0.1:1080"
-	checkURL   = "http://captive.apple.com/hotspot-detect.html"
 	// One missed probe is common during DHCP and roaming. Two consecutive
 	// end-to-end failures still fail open quickly, without turning a healthy
 	// proxy off because a single captive endpoint blinked.
@@ -141,18 +141,28 @@ func main() {
 	tick := 0
 	l3Failures := 0
 	var l3Generation uint64
+	var pending *l3Check
+	cancelPending := func() {
+		if pending != nil {
+			pending.cancel()
+			pending = nil
+		}
+		l3Failures = 0
+	}
+	defer cancelPending()
 	t := time.NewTicker(*every)
 	defer t.Stop()
 	for range t.C {
 		tick++
 		summarise()
 		if !sysproxy.AnySocksEnabled() {
-			l3Failures = 0
+			cancelPending()
 			report("proxy_off")
 			continue
 		}
 		// L1: app viva? (heartbeat fresco)
 		if !appAlive() {
+			cancelPending()
 			o := safetyOff(ctl, "l1_app_down")
 			report("l1_app_down", obs.F("action", o.action), obs.F("why", "heartbeat dell'app fermo"),
 				obs.F("err", o.errText()))
@@ -160,64 +170,61 @@ func main() {
 		}
 		// L2: daemon vivo?
 		if !sysproxy.IsListening(daemonAddr) {
+			cancelPending()
 			o := safetyOff(ctl, "l2_daemon_down")
 			report("l2_daemon_down", obs.F("action", o.action), obs.F("addr", daemonAddr),
 				obs.F("err", o.errText()))
 			continue
 		}
-		// L3: internet davvero funzionante attraverso il proxy?
-		if tick%*healthEvery == 0 {
-			// La generation si cattura PRIMA delle sonde: durano fino a 2,5s e
-			// in quel tempo l'app puo' aver commutato. Se al momento di agire
-			// la configurazione e' cambiata, il verdetto e' nato in un altro
-			// mondo e non deve spegnere una accensione decisa dopo di lui.
-			gen := uint64(0)
-			if snap, err := ctl.Snapshot(); err == nil {
-				gen = snap.Generation
-			}
-			if gen == 0 || gen != l3Generation {
-				l3Failures = 0
-			}
-			l3Generation = gen
-			viaProxy := httpOKViaSocks()
-			direct := false
-			proxyByIP := false
-			if !viaProxy {
-				direct = httpOKDirect()
-				if !direct {
-					// Entrambe le sonde per nome sono cadute. Prima di dire
-					// "niente internet" si controlla se la rete per indirizzo
-					// IP e' viva: distingue un guasto DNS da un guasto vero.
-					proxyByIP = reachableByIPViaSocks()
-				}
-			}
-			v := classifyOutage(viaProxy, direct, proxyByIP)
-			if v.state == "l3_autoheal" {
-				var confirmed bool
-				l3Failures, confirmed = confirmL3Failure(l3Failures, v)
-				if !confirmed {
-					report("l3_suspect", obs.F("action", "attesa"), obs.F("failures", l3Failures),
-						obs.F("via_proxy", viaProxy), obs.F("direct", direct), obs.F("by_ip", proxyByIP),
-						obs.F("msg", "prima anomalia L3: attendo conferma"))
+		if pending != nil {
+			if observed, ready := pending.poll(); ready {
+				pending = nil
+				if observed.cancelled {
 					continue
 				}
-				// A confirmed failure consumes the streak. If the proxy is later
-				// re-enabled it must prove a new pair of bad checks on its own.
-				l3Failures = 0
-			} else {
-				l3Failures = 0
+				current, err := ctl.Snapshot()
+				if err != nil || !current.Consistent || current.Generation != observed.generation || current.Proxy != proxyctl.ProxyOn {
+					l3Failures = 0
+					report("l3_stale", obs.F("action", "nessuna"), obs.F("generation", observed.generation), obs.F("err", err))
+					continue
+				}
+				if observed.generation != l3Generation {
+					l3Failures = 0
+				}
+				l3Generation = observed.generation
+				v := classifyOutage(observed.viaProxy, observed.direct, observed.proxyByIP)
+				if v.disable {
+					var confirmed bool
+					l3Failures, confirmed = confirmL3Failure(l3Failures, v)
+					if !confirmed {
+						report("l3_suspect", obs.F("action", "attesa"), obs.F("failures", l3Failures),
+							obs.F("via_proxy", observed.viaProxy), obs.F("direct", observed.direct),
+							obs.F("msg", "prima anomalia L3: attendo conferma"))
+						continue
+					}
+				}
+				if !v.disable || l3Failures >= l3FailuresRequired {
+					l3Failures = 0
+				}
+				o := applyVerdict(ctl, v, observed.generation)
+				state := v.state
+				if o.action != "nessuna" && o.action != "proxy_off" {
+					state += ":" + o.action
+				}
+				report(state, obs.F("action", o.action), obs.F("generation", observed.generation),
+					obs.F("via_proxy", observed.viaProxy), obs.F("direct", observed.direct), obs.F("by_ip", observed.proxyByIP),
+					obs.F("err", o.errText()), obs.F("msg", v.msg))
 			}
-			o := applyVerdict(ctl, v, gen)
-			// Uno stato suo per il verdetto scartato: altrimenti si conterebbe
-			// insieme a quelli applicati e nel log sembrerebbe la stessa cosa.
-			state := v.state
-			if o.action != "nessuna" && o.action != "proxy_off" {
-				state = v.state + ":" + o.action
+		}
+		if pending == nil && tick%*healthEvery == 0 {
+			// Capture generation before starting probes. A slow or cancelled
+			// result cannot disable a subsequently enabled system proxy.
+			snap, err := ctl.Snapshot()
+			if err != nil || !snap.Consistent || snap.Proxy != proxyctl.ProxyOn {
+				report("l3_unknown", obs.F("action", "nessuna"), obs.F("err", err))
+				continue
 			}
-			report(state,
-				obs.F("action", o.action), obs.F("generation", gen),
-				obs.F("via_proxy", viaProxy), obs.F("direct", direct), obs.F("by_ip", proxyByIP),
-				obs.F("err", o.errText()), obs.F("msg", v.msg))
+			pending = startL3Check(snap.Generation, checkOutage)
 		}
 	}
 }
@@ -285,19 +292,19 @@ func safetyOff(ctl *proxyctl.Controller, reason string) outcome {
 	}
 }
 
-func httpOKViaSocks() bool {
-	return connectivityOK("--socks5-hostname", "127.0.0.1:1080")
+func httpOKViaSocks(ctx context.Context) bool {
+	return probe.CheckConnectivity(ctx, daemonAddr).Reachable
 }
 
-func httpOKDirect() bool {
-	return connectivityOK("--noproxy", "*")
+func httpOKDirect(ctx context.Context) bool {
+	return probe.CheckConnectivity(ctx, "").Reachable
 }
 
 // reachableByIPViaSocks talks to a literal IP, so it needs no name resolution.
 // Combined with the checks above it separates "la rete e' giu'" da "i nomi non
 // si risolvono", che sono guasti diversi e vanno trattati in modo diverso.
-func reachableByIPViaSocks() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+func reachableByIPViaSocks(parent context.Context) bool {
+	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
 	defer cancel()
 	out, _ := exec.CommandContext(ctx, "/usr/bin/curl", "--socks5-hostname", "127.0.0.1:1080",
 		"-s", "--connect-timeout", "1", "--max-time", "2",
@@ -333,33 +340,6 @@ func classifyOutage(viaProxy, direct, proxyByIP bool) verdict {
 	default:
 		return verdict{state: "no_internet", msg: "nessun internet ne' via proxy ne' diretto: non tocco"}
 	}
-}
-
-// connectivityOK races two independent captive-check endpoints. One success
-// is enough; this avoids declaring a lossy mobile link dead because a single
-// Apple probe disappeared.
-func connectivityOK(routeArgs ...string) bool {
-	targets := []string{checkURL, "http://connectivitycheck.gstatic.com/generate_204"}
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
-	results := make(chan bool, len(targets))
-	for _, target := range targets {
-		go func(target string) {
-			args := append([]string{}, routeArgs...)
-			args = append(args, "-s", "--connect-timeout", "1", "--max-time", "2",
-				"-o", "/dev/null", "-w", "%{http_code}", target)
-			out, _ := exec.CommandContext(ctx, "/usr/bin/curl", args...).Output()
-			code := strings.TrimSpace(string(out))
-			results <- code == "200" || code == "204"
-		}(target)
-	}
-	for range targets {
-		if <-results {
-			cancel()
-			return true
-		}
-	}
-	return false
 }
 
 func itoa(n int) string {

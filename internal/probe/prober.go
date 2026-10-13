@@ -13,6 +13,8 @@ type Target struct {
 	Name       string
 	Addr       string
 	ServerName string // authenticated HTTPS reachability, empty for TCP-only targets
+	Path       string
+	Body       string // exact expected GET payload; empty is never Internet proof
 }
 
 var DefaultTargets = []Target{
@@ -22,25 +24,29 @@ var DefaultTargets = []Target{
 }
 
 type Prober struct {
-	proofMu  sync.Mutex
-	proofs   map[string]internetProof
-	Paths    *Paths
-	OnRound  func(iface.Interface, int, int)
-	Wake     chan struct{}
-	Board    *Scoreboard
-	Interval time.Duration
-	Timeout  time.Duration
-	Targets  []Target
-	ProbeOne func(context.Context, iface.Interface, Target) Sample // optional controlled probe
+	proofMu         sync.Mutex
+	proofs          map[string]internetProof
+	Paths           *Paths
+	OnRound         func(iface.Interface, int, int)
+	Wake            chan struct{}
+	Board           *Scoreboard
+	Interval        time.Duration
+	Timeout         time.Duration
+	Targets         []Target
+	InternetTargets []Target
+	CheckInternet   func(context.Context, iface.Interface, Target) error // controlled TLS fixtures
+	OnInternetCheck func(iface.Interface, Target, error, time.Duration)
+	ProbeOne        func(context.Context, iface.Interface, Target) Sample // optional controlled probe
 }
 
 func New(board *Scoreboard) *Prober {
 	return &Prober{
-		Board:    board,
-		Interval: time.Second,
-		Timeout:  2 * time.Second,
-		Targets:  DefaultTargets,
-		Wake:     make(chan struct{}, 1),
+		Board:           board,
+		Interval:        time.Second,
+		Timeout:         2 * time.Second,
+		Targets:         DefaultTargets,
+		InternetTargets: DefaultInternetTargets,
+		Wake:            make(chan struct{}, 1),
 	}
 }
 
@@ -96,34 +102,42 @@ func (p *Prober) tick(ctx context.Context, ifs []iface.Interface) {
 		wg.Add(1)
 		go func(ifc iface.Interface) {
 			defer wg.Done()
-			results := make(chan Sample, len(p.Targets))
-			for _, target := range p.Targets {
-				go func(t Target) {
-					if p.ProbeOne != nil {
-						results <- p.ProbeOne(ctx, ifc, t)
-					} else {
-						results <- p.probeOne(ctx, ifc, t)
-					}
-				}(target)
-			}
-			ok := 0
-			var best time.Duration
-			for range p.Targets {
-				r := <-results
-				if r.OK {
-					ok++
-					if best == 0 || r.RTT < best {
-						best = r.RTT
-					}
-				}
-			}
-			if ctx.Err() != nil || len(p.Targets) == 0 {
+			if len(p.Targets) == 0 {
 				return
 			}
-			// TCP reachability alone can pass on a restricted tether. Keep
-			// it out of production until authenticated HTTP data also passes.
-			if ok > 0 && !p.internetReachable(ctx, ifc) {
-				ok = 0
+			ok, total := 0, len(p.Targets)
+			var best time.Duration
+			fresh := true
+			if p.usesInternetProof() {
+				// Link, DNS and a fast TCP accept are not production evidence.
+				// The complete HTTPS transfer also supplies real data latency.
+				var reachable bool
+				reachable, fresh = p.internetProof(ctx, ifc)
+				total = 1
+				if reachable {
+					ok = 1
+					best = p.proofLatency(ifc)
+				}
+			} else {
+				results := make(chan Sample, len(p.Targets))
+				for _, target := range p.Targets {
+					go func(t Target) {
+						if p.ProbeOne != nil {
+							results <- p.ProbeOne(ctx, ifc, t)
+						} else {
+							results <- p.probeOne(ctx, ifc, t)
+						}
+					}(target)
+				}
+				for range p.Targets {
+					r := <-results
+					if r.OK {
+						ok++
+						if best == 0 || r.RTT < best {
+							best = r.RTT
+						}
+					}
+				}
 			}
 			if ctx.Err() != nil {
 				return
@@ -132,8 +146,10 @@ func (p *Prober) tick(ctx context.Context, ifs []iface.Interface) {
 				// Loss measures failed reachability rounds, not failed endpoints.
 				// One responding destination proves the interface still routes.
 				p.Board.Add(ifc.Name, Sample{When: time.Now(), RTT: best, OK: ok > 0})
-				if p.OnRound != nil {
-					p.OnRound(ifc, ok, len(p.Targets))
+				// Cached success keeps an admitted link usable, but cannot
+				// manufacture independent admission/recovery evidence.
+				if p.OnRound != nil && (fresh || ok == 0) {
+					p.OnRound(ifc, ok, total)
 				}
 			})
 		}(ifc)

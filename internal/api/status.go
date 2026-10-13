@@ -10,22 +10,25 @@ import (
 
 	"github.com/shaun/smartlb-mac/internal/budget"
 	"github.com/shaun/smartlb-mac/internal/iface"
+	"github.com/shaun/smartlb-mac/internal/netcfg"
 	"github.com/shaun/smartlb-mac/internal/probe"
 	"github.com/shaun/smartlb-mac/internal/traffic"
 )
 
 type Provider struct {
-	Ifaces      func() []iface.Interface
-	Board       *probe.Scoreboard
-	Budget      *budget.Budget
-	SSID        func() string
-	Strategy    func() string
-	Cellular    func(name string) bool
-	DNSFallback func() bool
-	Quarantined func(name string) bool
-	Health      func(name string) string
-	Standby     func(name string) bool
-	Shares      func() map[string]float64
+	RTTMetric       func() string
+	RouteProtection func() netcfg.RouteGuardStatus
+	Ifaces          func() []iface.Interface
+	Board           *probe.Scoreboard
+	Budget          *budget.Budget
+	SSID            func() string
+	Strategy        func() string
+	Cellular        func(name string) bool
+	DNSFallback     func() bool
+	Quarantined     func(name string) bool
+	Health          func(name string) string
+	Standby         func(name string) bool
+	Shares          func() map[string]float64
 	// Traffic returns the current bounded, in-memory telemetry snapshot: real
 	// SOCKS bytes per interface and observed dial outcomes since this daemon
 	// started. nil (or a nil func) means an older daemon build without this
@@ -103,10 +106,12 @@ type TelemetryStatus struct {
 }
 
 type Status struct {
-	Time     time.Time `json:"time"`
-	SSID     string    `json:"ssid"`
-	Strategy string    `json:"strategy"`
-	Month    string    `json:"month"`
+	RTTMetric       string                   `json:"rtt_metric,omitempty"`
+	RouteProtection *netcfg.RouteGuardStatus `json:"route_protection,omitempty"`
+	Time            time.Time                `json:"time"`
+	SSID            string                   `json:"ssid"`
+	Strategy        string                   `json:"strategy"`
+	Month           string                   `json:"month"`
 	// DNSFallback e' vero quando il resolver di macOS e' stato aggirato di
 	// recente perche' non rispondeva nulla di usabile.
 	DNSFallback bool          `json:"dns_fallback"`
@@ -117,6 +122,13 @@ type Status struct {
 
 func (p *Provider) status() Status {
 	out := Status{Time: time.Now()}
+	if p.RTTMetric != nil {
+		out.RTTMetric = p.RTTMetric()
+	}
+	if p.RouteProtection != nil {
+		status := p.RouteProtection()
+		out.RouteProtection = &status
+	}
 	if p.SSID != nil {
 		out.SSID = p.SSID()
 	}
