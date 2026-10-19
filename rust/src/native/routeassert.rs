@@ -1,0 +1,643 @@
+//! A deliberately narrow privileged protocol: physical NIC ranks only, with a
+//! seven second lease. No request accepts commands, paths or persistent settings.
+use super::util;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+pub const FIRST: u32 = 1;
+pub const SCOPED: u32 = 4;
+pub const LEASE_TIME: Duration = Duration::from_secs(7);
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub fallback: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub failed: Vec<String>,
+}
+fn nullable_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn nullable_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+#[derive(Deserialize, Serialize)]
+struct Response {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    error: String,
+}
+pub trait Assertion {
+    fn set(&mut self, rank: u32) -> io::Result<()>;
+    fn close(&mut self) -> io::Result<()>;
+}
+struct Held {
+    assertion: Box<dyn Assertion>,
+    rank: u32,
+}
+pub struct Lease<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> {
+    open: F,
+    held: BTreeMap<String, Held>,
+    deadline: Option<Instant>,
+}
+impl<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> Lease<F> {
+    pub fn new(open: F) -> Self {
+        Self {
+            open,
+            held: BTreeMap::new(),
+            deadline: None,
+        }
+    }
+    pub fn renew(&mut self, plan: Plan, now: Instant) -> io::Result<()> {
+        if plan.failed.len() > 32
+            || plan.failed.is_empty() != plan.fallback.is_empty()
+            || plan.failed.contains(&plan.fallback)
+        {
+            return Err(io::Error::other("invalid interface rank plan"));
+        }
+        let mut target = BTreeMap::new();
+        let mut order = Vec::new();
+        if !plan.fallback.is_empty() {
+            target.insert(plan.fallback.clone(), FIRST);
+            order.push(plan.fallback);
+        }
+        for device in plan.failed {
+            if device.is_empty() || target.insert(device.clone(), SCOPED).is_some() {
+                return Err(io::Error::other("duplicate or empty interface"));
+            }
+            order.push(device);
+        }
+        self.apply(target, order, now)
+    }
+    fn apply(
+        &mut self,
+        target: BTreeMap<String, u32>,
+        order: Vec<String>,
+        now: Instant,
+    ) -> io::Result<()> {
+        let mut added: BTreeMap<String, Held> = BTreeMap::new();
+        let mut changed = Vec::new();
+        for device in order {
+            let rank = target[&device];
+            let result = if let Some(old) = self.held.get_mut(&device) {
+                if old.rank != rank {
+                    old.assertion.set(rank).map(|_| {
+                        changed.push(device.clone());
+                    })
+                } else {
+                    Ok(())
+                }
+            } else {
+                (self.open)(&device, rank).map(|assertion| {
+                    added.insert(device.clone(), Held { assertion, rank });
+                    changed.push(device.clone());
+                })
+            };
+            if let Err(cause) = result {
+                let mut errors = vec![cause.to_string()];
+                for dev in changed.iter().rev() {
+                    let undo = if let Some(old) = self.held.get_mut(dev) {
+                        old.assertion.set(old.rank)
+                    } else {
+                        added.get_mut(dev).unwrap().assertion.close()
+                    };
+                    if let Err(e) = undo {
+                        errors.push(e.to_string());
+                    }
+                }
+                return Err(io::Error::other(errors.join("; ")));
+            }
+        }
+        let mut errors = Vec::new();
+        for dev in self.held.keys().cloned().collect::<Vec<_>>() {
+            if !target.contains_key(&dev)
+                && let Err(e) = self.held.remove(&dev).unwrap().assertion.close()
+            {
+                errors.push(e.to_string());
+            }
+        }
+        for (dev, rank) in target {
+            if let Some(old) = self.held.get_mut(&dev) {
+                old.rank = rank;
+            } else {
+                self.held.insert(dev.clone(), added.remove(&dev).unwrap());
+            }
+        }
+        self.deadline = if self.held.is_empty() {
+            None
+        } else {
+            Some(now + LEASE_TIME)
+        };
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
+    }
+    pub fn expire(&mut self, now: Instant) -> io::Result<()> {
+        if self.deadline.is_some_and(|d| now >= d) {
+            self.close()
+        } else {
+            Ok(())
+        }
+    }
+    pub fn close(&mut self) -> io::Result<()> {
+        self.apply(BTreeMap::new(), Vec::new(), Instant::now())
+    }
+}
+impl<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> Drop for Lease<F> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+pub fn socket_path(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"))
+}
+pub async fn client(plan: Plan) -> io::Result<()> {
+    // SAFETY: getuid reads the caller's real UID and has no pointer arguments.
+    client_at(&socket_path(unsafe { libc::getuid() }), plan).await
+}
+pub async fn client_at(path: &Path, plan: Plan) -> io::Result<()> {
+    let mut conn = timeout(Duration::from_millis(500), UnixStream::connect(path))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "rank helper connect timeout"))??;
+    timeout(Duration::from_secs(1), async {
+        let mut data = serde_json::to_vec(&plan)?;
+        data.push(b'\n');
+        conn.write_all(&data).await?;
+        let response: Response = serde_json::from_slice(&read_line(&mut conn).await?)?;
+        if response.ok {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("rank helper: {}", response.error)))
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "rank helper request timeout"))?
+}
+pub async fn read_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut result = Vec::new();
+    while result.len() < 4096 {
+        let b = reader.read_u8().await?;
+        if b == b'\n' {
+            return Ok(result);
+        }
+        result.push(b);
+    }
+    Err(io::Error::other("request too large"))
+}
+pub async fn handle<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
+    mut conn: UnixStream,
+    lease: &mut Lease<F>,
+) {
+    let result = timeout(Duration::from_secs(1), async {
+        let data = read_line(&mut conn).await?;
+        let plan: Plan = serde_json::from_slice(&data)?;
+        lease.renew(plan, Instant::now())
+    })
+    .await;
+    let error = match result {
+        Ok(Ok(())) => String::new(),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "request deadline".into(),
+    };
+    let response = Response {
+        ok: error.is_empty(),
+        error,
+    };
+    if let Ok(mut data) = serde_json::to_vec(&response) {
+        data.push(b'\n');
+        let _ = timeout(Duration::from_millis(100), conn.write_all(&data)).await;
+    }
+}
+
+pub async fn serve(uid: u32) -> io::Result<()> {
+    // SAFETY: geteuid reads process credentials without touching any memory.
+    if unsafe { libc::geteuid() } != 0 || uid < 501 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "requires root and a regular user UID",
+        ));
+    }
+    let path = socket_path(uid);
+    let stop = CancellationToken::new();
+    let signal_stop = stop.clone();
+    tokio::spawn(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        signal_stop.cancel();
+    });
+    serve_at(&path, Some(uid), native_open, stop).await
+}
+struct SocketCleanup {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.dev() == self.dev && m.ino() == self.ino)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+pub async fn serve_at<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
+    path: &Path,
+    owner: Option<u32>,
+    open: F,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    // A separate stable inode excludes concurrent root instances even while a
+    // stale socket is being tested and replaced.
+    let lock_dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("socket has no parent"))?;
+    let lock_name = path.file_name().unwrap().to_string_lossy();
+    // /var/run's permissions must never be changed by a helper.
+    let lock_path = lock_dir.join(format!("{lock_name}.lock"));
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)?;
+    // SAFETY: lock owns this live descriptor until serve_at returns. A stable
+    // inode preserves mutual exclusion across stale-socket replacement.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::other("helper already active"));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if !m.file_type().is_socket() {
+                return Err(io::Error::other("refusing non-socket path"));
+            }
+            if timeout(Duration::from_millis(200), UnixStream::connect(path))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                return Err(io::Error::other("helper already active"));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // No await occurs inside this small process-global umask window. The
+    // helper's other task handles signals only and never creates files.
+    struct Umask(libc::mode_t);
+    impl Drop for Umask {
+        fn drop(&mut self) {
+            // SAFETY: restore the exact mask saved for this synchronous scope.
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+    let listener = {
+        // SAFETY: umask takes a mode value, retains no pointers.
+        let mask = Umask(unsafe { libc::umask(0o077) });
+        let result = UnixListener::bind(path);
+        drop(mask);
+        result?
+    };
+    let m = std::fs::symlink_metadata(path)?;
+    let _cleanup = SocketCleanup {
+        path: path.into(),
+        dev: m.dev(),
+        ino: m.ino(),
+    };
+    if let Some(uid) = owner {
+        let path_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(io::Error::other)?; // SAFETY: the NUL-terminated path remains live; gid -1 preserves the group.
+        if unsafe { libc::chown(path_c.as_ptr(), uid, u32::MAX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let mut lease = Lease::new(open);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {_=stop.cancelled()=>return lease.close(),_=tick.tick()=>{if let Err(e)=lease.expire(Instant::now()){eprintln!("lease cleanup: {e}");}},accepted=listener.accept()=>{let (conn,_)=accepted?; if let Some(uid)=owner {let actual=conn.peer_cred()?.uid(); if actual!=uid {continue;}} handle(conn,&mut lease).await;}}
+    }
+}
+
+fn validate_device(device: &str, rank: u32) -> io::Result<()> {
+    if rank != FIRST && rank != SCOPED {
+        return Err(io::Error::other("invalid rank"));
+    }
+    if device.is_empty()
+        || device.len() >= libc::IF_NAMESIZE
+        || device.bytes().any(|c| !c.is_ascii_alphanumeric())
+    {
+        return Err(io::Error::other("invalid physical interface"));
+    }
+    if [
+        "lo", "utun", "ppp", "ipsec", "gif", "stf", "awdl", "llw", "anpi", "ap", "vmnet",
+        "vboxnet", "bridge",
+    ]
+    .iter()
+    .any(|p| device.starts_with(p))
+    {
+        return Err(io::Error::other("virtual interface denied"));
+    }
+    let addressed = util::addresses()?.iter().any(|a| {
+        a.name == device
+            && util::up(a)
+            && a.flags & libc::IFF_LOOPBACK as u32 == 0
+            && matches!(a.ip,std::net::IpAddr::V4(ip) if !ip.is_link_local())
+    });
+    if !addressed {
+        return Err(io::Error::other("DHCP interface not ready"));
+    }
+    Ok(())
+}
+pub fn native_open(device: &str, rank: u32) -> io::Result<Box<dyn Assertion>> {
+    validate_device(device, rank)?;
+    native::open(device, rank)
+}
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use std::ffi::{CStr, c_char, c_void};
+    type Ref = *const c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(a: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(a: Ref, n: isize) -> Ref;
+        fn CFStringGetCString(a: Ref, b: *mut c_char, n: isize, encoding: u32) -> u8;
+        fn CFRetain(a: Ref) -> Ref;
+        fn CFRelease(a: Ref);
+    }
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCNetworkInterfaceCopyAll() -> Ref;
+        fn SCNetworkInterfaceGetBSDName(a: Ref) -> Ref;
+        fn SCNetworkInterfaceSetPrimaryRank(a: Ref, rank: u32) -> u8;
+        fn SCNetworkInterfaceGetPrimaryRank(a: Ref) -> u32;
+    }
+    struct Native {
+        reference: Ref,
+    }
+    impl Assertion for Native {
+        fn set(&mut self, rank: u32) -> io::Result<()> {
+            // SAFETY: reference is retained until close; the SPI changes only this assertion.
+            if self.reference.is_null()
+                || unsafe {
+                    SCNetworkInterfaceSetPrimaryRank(self.reference, rank) == 0
+                        || SCNetworkInterfaceGetPrimaryRank(self.reference) != rank
+                }
+            {
+                return Err(io::Error::other(
+                    "macOS rejected interface rank assertion (root required)",
+                ));
+            }
+            Ok(())
+        }
+        fn close(&mut self) -> io::Result<()> {
+            if self.reference.is_null() {
+                return Ok(());
+            }
+            let result = self.set(0);
+            unsafe {
+                CFRelease(self.reference);
+            }
+            self.reference = std::ptr::null();
+            result.map_err(|_| io::Error::other("rank clear failed; assertion reference released"))
+        }
+    }
+    impl Drop for Native {
+        fn drop(&mut self) {
+            let _ = self.close();
+        }
+    }
+    pub fn open(device: &str, rank: u32) -> io::Result<Box<dyn Assertion>> {
+        // SAFETY: Copy returns a retained CFArray; borrowed elements remain
+        // valid during traversal and the selected element is separately retained.
+        let all = unsafe { SCNetworkInterfaceCopyAll() };
+        if all.is_null() {
+            return Err(io::Error::other("physical interface not found"));
+        }
+        let mut found = std::ptr::null();
+        for n in 0..unsafe { CFArrayGetCount(all) } {
+            let interface = unsafe { CFArrayGetValueAtIndex(all, n) };
+            let name = unsafe { SCNetworkInterfaceGetBSDName(interface) };
+            let mut buffer = [0i8; 128];
+            if !name.is_null()
+                && unsafe { CFStringGetCString(name, buffer.as_mut_ptr(), 128, 0x08000100) } != 0
+                && unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes() == device.as_bytes()
+            {
+                found = unsafe { CFRetain(interface) };
+                break;
+            }
+        }
+        unsafe {
+            CFRelease(all);
+        }
+        if found.is_null() {
+            return Err(io::Error::other("physical interface not found"));
+        }
+        let mut native = Native { reference: found };
+        native.set(rank)?;
+        Ok(Box::new(native))
+    }
+}
+#[cfg(not(target_os = "macos"))]
+mod native {
+    use super::*;
+    pub fn open(_: &str, _: u32) -> io::Result<Box<dyn Assertion>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "macOS interface ranks unavailable",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    #[derive(Default)]
+    struct Record {
+        events: Vec<(String, u32)>,
+    }
+    struct Fake {
+        device: String,
+        record: Rc<RefCell<Record>>,
+    }
+    impl Assertion for Fake {
+        fn set(&mut self, r: u32) -> io::Result<()> {
+            self.record
+                .borrow_mut()
+                .events
+                .push((self.device.clone(), r));
+            Ok(())
+        }
+        fn close(&mut self) -> io::Result<()> {
+            self.set(0)
+        }
+    }
+    #[test]
+    fn transaction_order_rollback_and_expiry() {
+        let r = Rc::new(RefCell::new(Record::default()));
+        let records = r.clone();
+        let mut l = Lease::new(move |d, r| {
+            if d == "denied" {
+                return Err(io::Error::other("denied"));
+            }
+            records.borrow_mut().events.push((d.into(), r));
+            Ok(Box::new(Fake {
+                device: d.into(),
+                record: records.clone(),
+            }) as Box<dyn Assertion>)
+        });
+        let now = Instant::now();
+        l.renew(
+            Plan {
+                fallback: "wifi".into(),
+                failed: vec!["phone".into()],
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            r.borrow().events,
+            vec![("wifi".into(), FIRST), ("phone".into(), SCOPED)]
+        );
+        assert!(
+            l.renew(
+                Plan {
+                    fallback: "phone".into(),
+                    failed: vec!["wifi".into(), "new".into(), "denied".into()]
+                },
+                now + Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        assert_eq!(l.deadline, Some(now + LEASE_TIME));
+        assert_eq!(l.held["wifi"].rank, FIRST);
+        assert_eq!(l.held["phone"].rank, SCOPED);
+        assert!(r.borrow().events.contains(&("new".into(), 0)));
+        l.expire(now + LEASE_TIME - Duration::from_nanos(1))
+            .unwrap();
+        assert_eq!(l.held.len(), 2);
+        l.expire(now + LEASE_TIME).unwrap();
+        assert!(l.held.is_empty());
+    }
+    #[test]
+    fn invalid_plans_and_strict_wire_never_mutate() {
+        let mut l = Lease::new(|_, _| panic!("invalid plan reached opener"));
+        for p in [
+            Plan {
+                fallback: "wifi".into(),
+                failed: vec![],
+            },
+            Plan {
+                fallback: String::new(),
+                failed: vec!["p".into()],
+            },
+            Plan {
+                fallback: "wifi".into(),
+                failed: vec!["wifi".into()],
+            },
+            Plan {
+                fallback: "wifi".into(),
+                failed: vec!["p".into(), "p".into()],
+            },
+            Plan {
+                fallback: "wifi".into(),
+                failed: vec![String::new()],
+            },
+        ] {
+            assert!(l.renew(p, Instant::now()).is_err());
+        }
+        for data in [b"{\"command\":\"shell\"}".as_slice(), b"{} {}"] {
+            assert!(serde_json::from_slice::<Plan>(data).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn bounded_socket_requests() {
+        for request in [
+            "{\"command\":\"shell\"}\n".into(),
+            "{} {}\n".into(),
+            format!("{}\n", "a".repeat(4096)),
+        ] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let mut lease = Lease::new(|_, _| panic!("bad request mutated ranks"));
+            let test = async {
+                client.write_all(request.as_bytes()).await.unwrap();
+                let b = read_line(&mut client).await.unwrap();
+                assert!(!serde_json::from_slice::<Response>(&b).unwrap().ok);
+            };
+            tokio::join!(handle(server, &mut lease), test);
+        }
+    }
+    #[tokio::test]
+    async fn socket_singleton_and_inode_cleanup_are_owned() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let path = d.path().join("rank.sock");
+        let stop = CancellationToken::new();
+        let server = serve_at(
+            &path,
+            None,
+            |_, _| panic!("empty plan never opens ranks"),
+            stop.clone(),
+        );
+        let client = async {
+            for _ in 0..100 {
+                if path.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            client_at(&path, Plan::default()).await.unwrap();
+            assert!(
+                serve_at(
+                    &path,
+                    None,
+                    |_, _| panic!("second helper opened ranks"),
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+            );
+            std::fs::remove_file(&path).unwrap();
+            let replacement = UnixListener::bind(&path).unwrap();
+            stop.cancel();
+            replacement
+        };
+        let (result, replacement) = tokio::join!(server, client);
+        result.unwrap();
+        assert!(path.exists(), "cleanup removed a replacement socket inode");
+        drop(replacement);
+    }
+}

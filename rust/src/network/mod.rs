@@ -690,8 +690,11 @@ impl Network {
             .filter(|l| l.iface.epoch == iface.epoch)
         {
             let h = link.family_mut(family);
-            if round > h.last_round && successes == 0 {
-                h.last_probe_error = error;
+            if round > h.last_round && total > 0 {
+                // This field describes the latest accepted independent round,
+                // not a historical failure that survived later fresh proofs.
+                // Duplicate/old/empty rounds cannot erase current diagnostics.
+                h.last_probe_error = if successes == 0 { error } else { String::new() };
             }
             h.observe(round, successes, total, latency, now);
         }
@@ -1132,6 +1135,20 @@ impl Network {
                 .links
                 .get(&iface.name)
                 .is_some_and(|l| l.iface.epoch == iface.epoch && l.usable(Instant::now()))
+    }
+    /// Continuation gate for an already established, interface-bound stream.
+    /// Independent health probes govern new admission; they cannot revoke a
+    /// working TCP/TLS stream. Its socket keeps its original binding and still
+    /// stops on interface removal/replacement, quota, cancellation or I/O error.
+    /// Never use this gate to admit or reconnect a new socket or download job.
+    pub fn can_continue_stream(&self, iface: &Interface) -> bool {
+        let mut state = self.lock();
+        state.budget.roll(&Budget::current_month());
+        !state.budget.over(&iface.name)
+            && state
+                .links
+                .get(&iface.name)
+                .is_some_and(|link| link.iface.epoch == iface.epoch)
     }
     pub fn validate_addr(&self, iface: &Interface, addr: SocketAddr, _bulk: bool) -> bool {
         let mut state = self.lock();
@@ -1581,6 +1598,49 @@ mod tests {
     }
     fn fixture(ifs: Vec<Interface>) -> (tempfile::TempDir, Arc<Network>) {
         fixture_with_probe_timeout(ifs, Duration::from_secs(5))
+    }
+    #[test]
+    fn probe_diagnostic_clears_only_on_new_positive_round_for_current_epoch() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        let now = Instant::now();
+        n.observe(
+            &one,
+            Family::V4,
+            100,
+            ProbeOutcome::failed("interface"),
+            now,
+        );
+        assert_eq!(n.snapshot()[0].ipv4_probe_error, "interface");
+        for round in [99, 100] {
+            n.observe(&one, Family::V4, round, ProbeOutcome::success(1.0), now);
+            assert_eq!(n.snapshot()[0].ipv4_probe_error, "interface");
+        }
+        let mut obsolete = one.clone();
+        obsolete.epoch += 1;
+        n.observe(&obsolete, Family::V4, 101, ProbeOutcome::success(1.0), now);
+        assert_eq!(n.snapshot()[0].ipv4_probe_error, "interface");
+        n.observe(
+            &one,
+            Family::V4,
+            101,
+            ProbeOutcome {
+                successes: 1,
+                total: 0,
+                latency: 1.0,
+                error: String::new(),
+            },
+            now,
+        );
+        assert_eq!(n.snapshot()[0].ipv4_probe_error, "interface");
+        n.observe(&one, Family::V6, 101, ProbeOutcome::failed("tls"), now);
+        n.observe(&one, Family::V4, 101, ProbeOutcome::success(1.0), now);
+        assert_eq!(n.snapshot()[0].ipv4_probe_error, "");
+        assert_eq!(n.snapshot()[0].ipv6_probe_error, "tls");
+        n.observe(&one, Family::V4, 100, ProbeOutcome::failed("timeout"), now);
+        assert_eq!(n.snapshot()[0].ipv4_probe_error, "");
+        n.observe(&one, Family::V4, 102, ProbeOutcome::failed("timeout"), now);
+        assert_eq!(n.snapshot()[0].ipv4_probe_error, "timeout");
     }
     fn fixture_with_probe_timeout(
         ifs: Vec<Interface>,
@@ -2128,7 +2188,7 @@ mod tests {
             ProbeOutcome::success(10.0),
             Instant::now(),
         );
-        assert_eq!(n.snapshot()[0].ipv4_probe_error, "dns+timeout");
+        assert!(n.snapshot()[0].ipv4_probe_error.is_empty());
         let mut changed = one.clone();
         changed.dns.push("127.0.0.53".into());
         n.refresh(vec![changed]);
@@ -2646,6 +2706,89 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("usage.json")).unwrap()).unwrap();
         assert_eq!(value["used"]["one"], 100);
+    }
+    #[test]
+    fn established_stream_continuation_survives_negative_proofs_without_new_admission() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let lease = n
+            .acquire_for("balanced", FlowDirection::Unknown, &[])
+            .unwrap();
+        let path = lease.iface.clone();
+        assert!(n.can_transfer(&path));
+        for round in [100, 101] {
+            for family in [Family::V4, Family::V6] {
+                n.observe(
+                    &path,
+                    family,
+                    round,
+                    ProbeOutcome::failed("timeout"),
+                    Instant::now(),
+                );
+            }
+        }
+        assert_eq!(n.snapshot()[0].health, "quarantined");
+        assert!(!n.can_transfer(&path));
+        assert!(!n.validate_addr(&path, "127.0.0.1:443".parse().unwrap(), false));
+        assert!(!n.validate_addr(&path, "[::1]:443".parse().unwrap(), false));
+        assert!(
+            n.acquire_for("balanced", FlowDirection::Unknown, &[])
+                .is_none()
+        );
+        assert!(n.can_continue_stream(&path));
+        assert_eq!(n.snapshot()[0].active_flows, 1);
+    }
+    #[test]
+    fn established_stream_continuation_survives_stale_proofs_without_new_admission() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let lease = n
+            .acquire_for("balanced", FlowDirection::Unknown, &[])
+            .unwrap();
+        let path = lease.iface.clone();
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            // Exercise real production freshness instead of the controlled
+            // fixture's explicit exemption, without opening a network socket.
+            link.fixture = false;
+            let expired = Instant::now() - health::FRESHNESS - Duration::from_secs(1);
+            link.v4.last_proof = Some(expired);
+            link.v6.last_proof = Some(expired);
+        }
+        assert!(!n.can_transfer(&path));
+        assert!(!n.validate_addr(&path, "127.0.0.1:443".parse().unwrap(), false));
+        assert!(!n.validate_addr(&path, "[::1]:443".parse().unwrap(), false));
+        assert!(
+            n.acquire_for("balanced", FlowDirection::Unknown, &[])
+                .is_none()
+        );
+        assert!(n.can_continue_stream(&path));
+        assert_eq!(n.snapshot()[0].active_flows, 1);
+    }
+    #[test]
+    fn established_stream_continuation_still_rejects_quota_epoch_and_removal() {
+        for boundary in ["quota", "epoch", "removed"] {
+            let (_dir, n) = fixture(vec![iface("one")]);
+            let lease = n
+                .acquire_for("balanced", FlowDirection::Unknown, &[])
+                .unwrap();
+            let path = lease.iface.clone();
+            assert!(n.can_continue_stream(&path));
+            match boundary {
+                "quota" => {
+                    n.lock().budget.caps.insert("one".into(), 100);
+                    n.add_bytes(&path, 100, 0);
+                }
+                "epoch" => {
+                    let mut replacement = path.clone();
+                    replacement.dns.push("127.0.0.53".into());
+                    n.refresh(vec![replacement]);
+                    assert_ne!(n.interfaces()[0].epoch, path.epoch);
+                }
+                "removed" => n.refresh(vec![]),
+                _ => unreachable!(),
+            }
+            assert!(!n.can_continue_stream(&path), "{boundary}");
+        }
     }
     #[test]
     fn every_network_attribute_invalidates_epoch() {

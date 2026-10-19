@@ -1,49 +1,45 @@
 # SmartLB for macOS
 
-SmartLB combines available network interfaces through a local SOCKS5 proxy and a native menu bar app. The dashboard reports measured SOCKS traffic and connection outcomes; health checks require complete, authenticated HTTPS payloads before admitting a path.
+SmartLB distributes connections over independently verified networks using a local SOCKS5 proxy and a native menu bar app. Its dashboard reports measured SOCKS payload and connection outcomes. Health admission requires complete authenticated HTTPS payloads.
 
-## Version 3.1.0 — Automatic traffic distribution
+## Version 4.0.0 — Rust throughout
 
-The production SOCKS, DNS, scheduling, health, quota and download engines are Rust. New TCP connections using SmartLB are distributed automatically in both directions. Balanced/bandwidth traffic can use every independently healthy path, including a link reserved for higher latency; explicit latency/stability rules retain their preference. Capacity and recent load are measured separately for upload and download. Bounded exploration also checks already measured paths, while idle sockets do not count as saturated transfers. Payload direction hints apply only to later matching app/host/port connections, expire after two minutes, stay in bounded memory and never inspect encrypted contents or persist browsing history.
+All custom production components are Rust: network and download engines, AppKit/WebKit interface, proxy controller, CLI, safety guard, portal transport, native route supervisor, privileged helper, service launcher and maintenance tools. Go and Swift compilers are no longer needed. macOS frameworks are called through narrow Rust FFI boundaries. Portal form scripts are embedded WebKit DOM automation, preserving existing login behavior without a separate web frontend.
 
-The optional **Scarica un file…** tool queues an HTTPS URL, a new output file and optionally its SHA-256. It shares health and monthly quota admission, distributes verified HTTP ranges over the available links, shows committed and retry bytes, supports cancellation and publishes only after integrity checks. It is not required to enable ordinary automatic traffic distribution. Servers without safe range identity use a visible single-stream fallback. Redirects are rejected explicitly: use the final HTTPS download URL. Existing files are never overwritten.
+Automatic scheduling applies to new TCP connections made through SmartLB in both directions. Balanced/bandwidth traffic can use every admitted healthy link, including quality standby. Upload and download have separate observed capacities and recent byte pressure; bounded exploration checks measured as well as unknown paths. Explicit latency/stability rules, per-family proofs, interface epochs and monthly quotas retain priority. Existing streams are never decrypted, replayed or moved. Direction hints stay in bounded volatile memory and expire after two minutes.
 
-One ordinary TCP/HTTPS connection uses one link; simultaneous connections can use different links. Existing sockets are never migrated or replayed. Automatic coverage requires the app to use the configured SOCKS proxy: UDP/QUIC and apps ignoring it remain outside this release. A single-file download needs HTTP Range support and an object large enough for multiple chunks to aggregate both links. This is not single-flow packet bonding, which requires a cooperative remote endpoint. See [automatic traffic scope and acceptance](docs/automatic-traffic.md).
+One ordinary TCP/HTTPS connection uses one link; simultaneous connections can use different links. Applications must use the configured SOCKS proxy. UDP/QUIC and applications ignoring it remain outside this release. A single-file transfer can combine links when its server supports safe HTTP ranges and the object is large enough. Local-only SmartLB cannot promise packet bonding for arbitrary single downloads or uploads. See [automatic traffic scope](docs/automatic-traffic.md).
 
-Health still requires scoped DNS and a fresh complete authenticated HTTPS payload within a five-second network deadline, distinct IPv4/IPv6 admission and network epochs. Native trust-store preparation has a separate 30-second local limit, consumes neither WAN RTT nor the network deadline, and cannot extend proof freshness. A cached failed proof cannot escalate quarantine twice. Quotas and proof admission apply to automatic scheduling as well as explicit downloads.
+Fresh health proofs govern new connections. A connected TCP stream stays on its original socket and can continue during probe-only failures; its interface epoch, quota, actual I/O errors and cancellation still apply. Native route protection distinguishes a provisional health result from a confirmed unusable path and keeps only already-owned protection through provisional recovery.
 
-SwiftUI, captive portal integration, the Go safety guard/CLI and the existing expiring native route helper remain in their established stacks. `smartlb-native-supervisor` consumes the Rust engine's per-family proof state and owns only its native route lease. The experimental Go TUN is preserved and is not enabled by the Rust daemon.
+The optional **Scarica un file…** tool shares health/quota admission, validates object identity and ranges, supports cancellation and publishes a new output file only after integrity checks. Servers without safe range identity use a visible single-stream fallback. Redirects are rejected: supply the final HTTPS URL. Existing files are never overwritten. This tool is not required for ordinary automatic scheduling.
+
+The native UI retains portal login, Wi-Fi-bound authenticated temporary portal transport, network status, quota information, download queue and the actual main-loop heartbeat. The controller remains the sole serialized system-proxy writer; safety intent, stale-generation refusal, manual OFF and recovery backoff remain. The privileged route helper owns an expiring narrow lease and releases only owned state. The old disabled experimental Go TUN is retired from the active tree and remains in Git history.
 
 ## Build and verify
 
-On macOS, with Rust/Cargo (edition 2024), Go, Swift and the Apple command-line tools installed:
-
-The 3.0.0 delivery was verified on aarch64-apple-darwin with Rust/Cargo 1.98.0, Go 1.27.0 and Apple SDK 27.0. Cargo.lock is versioned; release builds use `cargo build --release --locked` and the default portable target features (no `target-cpu=native`).
+macOS, Rust/Cargo with edition 2024 and Apple command-line tools are required. Cargo.lock is versioned. Builds use portable target features, without target-cpu=native.
 
 ```sh
-go build ./cmd/...
 make all
 make verify
 ```
 
-`make all` builds the daemon, CLI, guard, download helper, portal proxy and native app. The optional privileged route helper can be built with `go build -o bin/smartlb-route-helper ./cmd/smartlb-route-helper`; its installation requires an administrator and is separate from the user LaunchAgents.
+`make all` builds every Rust executable, packages SmartLB.app with the approved icon and applies/verifies its ad-hoc signature. `make verify` runs Cargo fmt, clippy with denied warnings, all Rust tests, release builds and native UI/portal self-tests. Tests use temporary state and loopback fixtures and do not change host proxy settings or routes.
 
-`make daemon-go` builds the retained reference daemon under a separate filename for comparison or rollback. Do not run two production engines against the same state directory. When replacing the daemon, keep Internet direct, stop the old budget writer, preserve the usage file and verify the new SOCKS payload before enabling the system proxy.
+`bin/smartlb-maintenance prepare-services ABSOLUTE_PROJECT ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS` prepares the three named user service bundles and launchd definitions without starting them. Existing labels and log identities are preserved. The optional root helper is also built from Rust; `bin/smartlb-maintenance install-route-helper ABSOLUTE_BINARY UID` requires administrator authorization. Keep Internet direct and stop the old user engine before privileged replacement.
 
-CLI downloads use the authenticated local daemon API; they do not bypass its quota:
+Use the [complete migration and rollback contract](docs/all-rust.md) before activating a replacement. Stop the UI before maintenance OFF, stop/reap the old daemon before acquiring its state directory, preserve current monthly usage and credentials, then verify authenticated SOCKS payload before rearming. Never run two engines against the production state directory or bypass a safety cooldown during installation.
 
-```sh
-smartlb-dl 'https://example.org/final-file.zip' --out "$HOME/Downloads/file.zip" --streams 8 --sha256 EXPECTED_HEX_DIGEST
-```
-
-The API token is generated in `~/.config/smartlb/api-token` with owner-only permissions. Download listing and mutations require this token and reject cross-site requests. Do not share it. Status and the read-only dashboard remain available on loopback.
-
-Read-only connectivity diagnostics:
+## Diagnostics and downloads
 
 ```sh
 smartlbctl check-connectivity --route socks
 smartlbctl check-connectivity --route direct
 smartlbctl proxy-state
+smartlb-dl 'https://example.org/final-file.zip' --out "$HOME/Downloads/file.zip" --streams 8 --sha256 EXPECTED_HEX_DIGEST
 ```
 
-The SOCKS listener defaults to `127.0.0.1:1080` and the local status API to `127.0.0.1:8473`. Runtime settings, credentials, logs, compiled applications and local reports are excluded from source versioning. See [VERSIONING.md](VERSIONING.md) for verification and [docs/constitution.md](docs/constitution.md) for engineering constraints.
+The local API token at ~/.config/smartlb/api-token has owner-only permissions. Download listing and mutations require it and reject cross-site requests. Status and the read-only dashboard remain available on loopback. Default listeners are 127.0.0.1:1080 (SOCKS) and 127.0.0.1:8473 (status/API).
+
+Runtime settings, credentials, logs, applications and local reports are excluded from source versioning. See [VERSIONING.md](VERSIONING.md) and [engineering constraints](docs/constitution.md).

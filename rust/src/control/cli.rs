@@ -1,0 +1,372 @@
+//! Legacy smartlbctl command and exit-code contract.
+use super::{
+    connectivity,
+    proxyctl::{Controller, Kind, Request},
+    sysproxy,
+};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+pub fn parse_intent(args: &[String], reason: &str) -> Result<Request, String> {
+    let mut r = Request::new(Kind::Manual, reason);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--force" => r.force = true,
+            "--mode" | "--generation" | "--reason" => {
+                let key = &args[i];
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| format!("{key} richiede un valore"))?;
+                match key.as_str() {
+                    "--mode" => {
+                        r.kind = match value.as_str() {
+                            "manual" => Kind::Manual,
+                            "auto" => Kind::Automatic,
+                            "safety" => Kind::Safety,
+                            _ => return Err(format!("modo sconosciuto {value:?}")),
+                        }
+                    }
+                    "--generation" => {
+                        r.expect_generation = value.parse().map_err(|_| "generation non valida")?
+                    }
+                    "--reason" => r.reason = value.clone(),
+                    _ => unreachable!(),
+                }
+            }
+            other => return Err(format!("opzione sconosciuta {other:?}")),
+        }
+        i += 1;
+    }
+    if r.force && r.kind != Kind::Manual {
+        return Err("--force vale solo con --mode manual".into());
+    }
+    Ok(r)
+}
+fn fail(message: impl std::fmt::Display) -> i32 {
+    eprintln!("errore: {message}");
+    1
+}
+pub fn help() {
+    println!(
+        "smartlbctl [comando]\n\nSenza comando: tabella stato live\n\n  sysproxy-on       Attiva SOCKS5 di sistema (solo se il daemon e' vivo)\n  sysproxy-off      Disattiva il proxy di sistema\n  sysproxy-status   Stato proxy per ogni rete\n  proxy-state       Stato del coordinatore in JSON\n  check-connectivity [--route socks|direct]  Prova payload HTTPS, sola lettura\n  proxy-pref        Preferenza persistente: automatic|on|off\n  captive           Helper captive portal (spegne proxy + apre login)\n  panic             Kill switch: ripristina internet a default\n  help              Questo help\n\nOpzioni sysproxy-on/off:\n  --mode manual|auto|safety\n  --generation N\n  --reason TESTO\n  --force (solo manual)\n\nUscita: 0 fatto, 3 rifiutato, 1 errore"
+    );
+}
+async fn status(addr: &str) -> i32 {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .tls_built_in_native_certs(false)
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let response = match client.get(format!("http://{addr}/status")).send().await {
+        Ok(r) => r,
+        Err(e) => return fail(format!("smartlbd non raggiungibile su {addr}: {e}")),
+    };
+    let s: serde_json::Value = match response.json().await {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let mut interfaces = s["ifaces"].as_array().cloned().unwrap_or_default();
+    interfaces.sort_by(|a, b| {
+        b["score"]
+            .as_f64()
+            .unwrap_or(0.)
+            .total_cmp(&a["score"].as_f64().unwrap_or(0.))
+    });
+    println!(
+        "smartlbd status @ {}\n\nIFACE\tPORT\tIP\tRTT\tJITTER\tLOSS\tBW\tSCORE\tN",
+        s["time"].as_str().unwrap_or("?")
+    );
+    for i in interfaces {
+        let n = |k: &str| i[k].as_f64().unwrap_or(0.);
+        let bw = n("bw_mbps");
+        println!(
+            "{}\t{}\t{}\t{:.1}ms\t{:.1}ms\t{:.1}%\t{}\t{:.3}\t{}",
+            i["name"].as_str().unwrap_or("?"),
+            i["hardware_port"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("?"),
+            i["ipv4"].as_str().unwrap_or(""),
+            n("rtt_ms"),
+            n("jitter_ms"),
+            n("loss") * 100.,
+            if bw > 0. {
+                format!("{bw:.0}Mbps")
+            } else {
+                "?".into()
+            },
+            n("score"),
+            i["samples"].as_u64().unwrap_or(0)
+        );
+    }
+    0
+}
+async fn run_os(path: &str, args: &[&str]) -> bool {
+    let mut command = tokio::process::Command::new(path);
+    command.args(args).kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(5), command.status())
+        .await
+        .is_ok_and(|r| r.is_ok_and(|s| s.success()))
+}
+async fn panic(ctl: &Controller) -> i32 {
+    println!("SmartLB PANIC MODE");
+    // Stop independent actors before resetting shared authority. Every proxy
+    // mutation still happens under proxy.lock, including this emergency path.
+    for name in [
+        "smartlbd",
+        "smartlb-guard",
+        "smartlbd-rust",
+        "smartlb-guard-rust",
+        "smartlb-native-supervisor",
+        "smartlb-portal-proxy",
+    ] {
+        let _ = run_os("/usr/bin/pkill", &["-9", "-x", name]).await;
+    }
+    // SAFETY: getuid has no arguments, pointers or ownership requirements.
+    let uid = unsafe { libc::getuid() };
+    let rank_socket = crate::native::routeassert::socket_path(uid);
+    if rank_socket.exists()
+        && let Err(error) = crate::native::routeassert::client_at(
+            &rank_socket,
+            crate::native::routeassert::Plan::default(),
+        )
+        .await
+    {
+        eprintln!("ripristino rank fisici non confermato: {error}");
+    }
+    for label in ["com.shaun.smartlbd", "com.shaun.smartlb-guard"] {
+        let domain = format!("gui/{uid}/{label}");
+        let _ = run_os("/bin/launchctl", &["bootout", &domain]).await;
+    }
+    for file in ["proxy-desired", "app-heartbeat"] {
+        let _ = std::fs::remove_file(ctl.dir().join(file));
+    }
+    match ctl
+        .emergency_disable(Request::new(Kind::Safety, "panic"))
+        .await
+    {
+        Err(e) => {
+            eprintln!("proxy NON spento: {e}");
+            return e.exit_code();
+        }
+        Ok(r) => {
+            for service in r.services {
+                println!("  {service}: off");
+            }
+        }
+    }
+    // The historic packet-filter anchor is optional; noninteractive sudo never
+    // prompts. Proxy recovery is already complete before this cleanup.
+    let _ = run_os(
+        "/usr/bin/sudo",
+        &["-n", "/sbin/pfctl", "-a", "smartlb", "-F", "all"],
+    )
+    .await;
+    let _ = run_os(
+        "/usr/bin/pkill",
+        &["-f", "SmartLB.app/Contents/MacOS/SmartLB"],
+    )
+    .await;
+    println!("Proxy spento. Internet ripristinato.");
+    0
+}
+pub async fn run(mut args: Vec<String>) -> i32 {
+    let mut addr = "127.0.0.1:8473".to_string();
+    if args.first().is_some_and(|s| s == "-addr" || s == "--addr") {
+        if args.len() < 2 {
+            return fail("-addr richiede un valore");
+        }
+        addr = args[1].clone();
+        args.drain(..2);
+    } else if args
+        .first()
+        .is_some_and(|s| s.starts_with("-addr=") || s.starts_with("--addr="))
+    {
+        addr = args.remove(0).split_once('=').unwrap().1.into();
+    }
+    let Some(command) = args.first().cloned() else {
+        return status(&addr).await;
+    };
+    let rest = &args[1..];
+    let ctl = Controller::default();
+    match command.as_str() {
+        "help" | "-h" | "--help" => {
+            help();
+            0
+        }
+        "proxy-state" => match serde_json::to_string(&ctl.snapshot()) {
+            Ok(s) => {
+                println!("{s}");
+                0
+            }
+            Err(e) => fail(e),
+        },
+        "proxy-pref" => {
+            if rest.len() != 1 {
+                return fail("uso: smartlbctl proxy-pref automatic|on|off");
+            }
+            match ctl.set_preference(&rest[0], "cli_proxy_pref").await {
+                Ok(()) => {
+                    println!("preferenza: {}", rest[0]);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("errore: {e}");
+                    e.exit_code()
+                }
+            }
+        }
+        "check-connectivity" => {
+            let route = match rest {
+                [] => "socks",
+                [key, value] if key == "--route" || key == "-route" => value.as_str(),
+                [one] if one.starts_with("--route=") || one.starts_with("-route=") => {
+                    one.split_once('=').unwrap().1
+                }
+                _ => return fail("uso: check-connectivity --route socks|direct"),
+            };
+            if !matches!(route, "socks" | "direct") {
+                return fail("--route richiede socks oppure direct");
+            }
+            let r = connectivity::check(route == "socks", CancellationToken::new()).await;
+            println!("{}", serde_json::to_string(&r).unwrap());
+            if r.reachable { 0 } else { 1 }
+        }
+        "sysproxy-on" | "sysproxy-off" => {
+            let on = command == "sysproxy-on";
+            let req = match parse_intent(
+                rest,
+                if on {
+                    "cli_sysproxy_on"
+                } else {
+                    "cli_sysproxy_off"
+                },
+            ) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            if on && !sysproxy::is_listening("127.0.0.1:1080").await {
+                return fail(
+                    "smartlbd NON in ascolto su 127.0.0.1:1080. Non attivo il proxy per non bloccarti internet.",
+                );
+            }
+            let result = if on {
+                ctl.enable(req).await
+            } else {
+                ctl.disable(req).await
+            };
+            match result {
+                Ok(r) => {
+                    println!(
+                        "{}",
+                        if on {
+                            "SOCKS5 di sistema ATTIVATO su:"
+                        } else {
+                            "Proxy di sistema DISATTIVATO su:"
+                        }
+                    );
+                    for s in r.services {
+                        println!("  - {s}");
+                    }
+                    if r.overridden {
+                        println!(
+                            "ATTENZIONE: cooldown di sicurezza scavalcato su richiesta esplicita (--force)."
+                        );
+                    }
+                    println!("\ngeneration: {}", r.generation);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("proxy NON {}: {e}", if on { "attivato" } else { "spento" });
+                    e.exit_code()
+                }
+            }
+        }
+        "sysproxy-status" => match sysproxy::status().await {
+            Err(e) => fail(e),
+            Ok(st) => {
+                println!("SERVICE\tSOCKS5");
+                for (k, v) in st {
+                    println!("{k}\t{v}");
+                }
+                println!(
+                    "\ndaemon in ascolto su 127.0.0.1:1080: {}",
+                    sysproxy::is_listening("127.0.0.1:1080").await
+                );
+                0
+            }
+        },
+        "captive" => {
+            println!("CAPTIVE PORTAL HELPER\n[1/2] spengo il proxy di sistema...");
+            let result = ctl
+                .disable(Request::new(Kind::Automatic, "captive_helper"))
+                .await;
+            if let Err(e) = &result {
+                eprintln!("proxy NON spento: {e}");
+            }
+            println!("[2/2] apro Safari sul check captive (HTTP)...");
+            for u in ["http://captive.apple.com", "http://neverssl.com"] {
+                if run_os("/usr/bin/open", &["-a", "Safari", u]).await {
+                    break;
+                }
+            }
+            println!("Fai il login. Poi, se vuoi SLB: smartlbctl sysproxy-on");
+            result.err().map_or(0, |e| e.exit_code())
+        }
+        "panic" => panic(&ctl).await,
+        _ => {
+            eprintln!("comando sconosciuto: {command}");
+            help();
+            1
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn intents_keep_manual_default_and_explicit_force() {
+        let r = parse_intent(&[], "cli").unwrap();
+        assert_eq!(r.kind, Kind::Manual);
+        assert_eq!(r.expect_generation, 0);
+        assert!(!r.force);
+        let r = parse_intent(
+            &args(&[
+                "--mode",
+                "auto",
+                "--generation",
+                "42",
+                "--reason",
+                "app_dwell",
+            ]),
+            "cli",
+        )
+        .unwrap();
+        assert_eq!(r.kind, Kind::Automatic);
+        assert_eq!(r.expect_generation, 42);
+        assert_eq!(r.reason, "app_dwell");
+        assert!(parse_intent(&args(&["--force"]), "cli").unwrap().force);
+    }
+    #[test]
+    fn force_is_human_only_and_invalid_options_fail() {
+        for a in [
+            &["--mode", "auto", "--force"][..],
+            &["--mode", "safety", "--force"][..],
+            &["--mode", "sideways"][..],
+            &["--generation", "-1"][..],
+            &["--generation", "no"][..],
+            &["--reason"][..],
+            &["--unknown"][..],
+        ] {
+            assert!(parse_intent(&args(a), "cli").is_err());
+        }
+    }
+}

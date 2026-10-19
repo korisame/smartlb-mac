@@ -1,0 +1,634 @@
+//! Reproducible Rust build, bundle and service preparation. No proxy mutation.
+use std::{
+    env, fs, io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const BINARIES: &[(&str, &str)] = &[
+    ("smartlbd-rust", "smartlbd"),
+    ("smartlb-dl-rust", "smartlb-dl"),
+    ("smartlbctl", "smartlbctl"),
+    ("smartlb-guard", "smartlb-guard"),
+    ("smartlb-native-supervisor", "smartlb-native-supervisor"),
+    ("smartlb-route-helper", "smartlb-route-helper"),
+    ("smartlb-portal-proxy", "smartlb-portal-proxy"),
+    ("smartlb-service-launcher", "smartlb-service-launcher"),
+    ("smartlb-maintenance", "smartlb-maintenance"),
+];
+
+fn root() -> PathBuf {
+    if let Some(base) = env::var_os("SMARTLB_BASE_DIR") {
+        return PathBuf::from(base);
+    }
+    if let Ok(executable) = env::current_exe()
+        && let Some(directory) = executable.parent()
+        && directory.file_name().is_some_and(|name| name == "bin")
+        && let Some(base) = directory.parent()
+        && base.join("rust/Cargo.toml").is_file()
+    {
+        return base.into();
+    }
+    if let Ok(current) = env::current_dir()
+        && current.join("rust/Cargo.toml").is_file()
+    {
+        return current;
+    }
+    if let Ok(executable) = env::current_exe()
+        && let Some(base) = executable
+            .ancestors()
+            .find(|p| p.join("rust/Cargo.toml").is_file())
+    {
+        return base.into();
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .into()
+}
+
+fn run(program: &str, args: &[&str], dir: &Path) -> Result<()> {
+    let status = Command::new(program).args(args).current_dir(dir).status()?;
+    if !status.success() {
+        return Err(format!("{program} failed: {status}").into());
+    }
+    Ok(())
+}
+
+fn target() -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                root().join(path)
+            }
+        })
+        .unwrap_or_else(|| root().join("rust/target"))
+}
+
+fn atomic_copy(source: &Path, destination: &Path, mode: u32) -> Result<()> {
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    copy_open_file(&mut input, destination, mode)
+}
+
+fn copy_open_file(input: &mut fs::File, destination: &Path, mode: u32) -> Result<()> {
+    let parent = destination.parent().ok_or("destination has no parent")?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".smartlb-{}-stage", uuid::Uuid::new_v4()));
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| {
+        io::copy(input, &mut output)?;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
+        output.sync_all()?;
+        fs::rename(&temporary, destination)?;
+        Ok(())
+    })();
+    if temporary.exists() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn write_file(path: &Path, value: &str) -> Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().ok_or("missing file parent")?)?;
+    let temporary = path.with_extension(format!("{}.stage", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| -> Result<()> {
+        file.write_all(value.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+fn bundle() -> Result<()> {
+    let base = root();
+    let release = target().join("release");
+    for (source, destination) in BINARIES {
+        atomic_copy(
+            &release.join(source),
+            &base.join("bin").join(destination),
+            0o755,
+        )?;
+    }
+    let app = base.join("SmartLB.app");
+    atomic_copy(
+        &release.join("smartlb-ui"),
+        &app.join("Contents/MacOS/SmartLB"),
+        0o755,
+    )?;
+    atomic_copy(
+        &base.join("menubar/Info.plist"),
+        &app.join("Contents/Info.plist"),
+        0o644,
+    )?;
+    atomic_copy(
+        &base.join("menubar/SmartLB.icns"),
+        &app.join("Contents/Resources/SmartLB.icns"),
+        0o644,
+    )?;
+    run(
+        "/usr/bin/codesign",
+        &[
+            "--force",
+            "--sign",
+            "-",
+            app.to_str().ok_or("app path is not UTF-8")?,
+        ],
+        &base,
+    )?;
+    run(
+        "/usr/bin/codesign",
+        &["--verify", "--strict", app.to_str().unwrap()],
+        &base,
+    )?;
+    println!(
+        "SmartLB {} Rust binaries and signed native app bundled",
+        env!("CARGO_PKG_VERSION")
+    );
+    Ok(())
+}
+
+fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<()> {
+    if !base.is_absolute() || !applications.is_absolute() || !agents.is_absolute() {
+        return Err("service preparation requires absolute paths".into());
+    }
+    let services = [
+        (
+            "com.shaun.smartlbd",
+            "SmartLB - Motore rete",
+            vec![
+                base.join("bin/smartlbd").display().to_string(),
+                "-print".into(),
+                "0".into(),
+                "--native-supervisor".into(),
+                base.join("bin/smartlb-native-supervisor")
+                    .display()
+                    .to_string(),
+            ],
+            "/tmp/smartlbd.out.log",
+            "/tmp/smartlbd.err.log",
+            true,
+        ),
+        (
+            "com.shaun.smartlb-guard",
+            "SmartLB - Protezione connessione",
+            vec![base.join("bin/smartlb-guard").display().to_string()],
+            "/tmp/smartlb-guard.log",
+            "/tmp/smartlb-guard.log",
+            true,
+        ),
+        (
+            "com.shaun.smartlb-menubar",
+            "SmartLB - Barra menu",
+            vec![
+                base.join("SmartLB.app/Contents/MacOS/SmartLB")
+                    .display()
+                    .to_string(),
+            ],
+            "/tmp/smartlb-menubar.log",
+            "/tmp/smartlb-menubar.log",
+            false,
+        ),
+    ];
+    for (label, name, mut arguments, stdout, stderr, keep_alive) in services {
+        let app = applications.join(format!("{name}.app"));
+        let executable = app.join("Contents/MacOS").join(name);
+        atomic_copy(
+            &base.join("bin/smartlb-service-launcher"),
+            &executable,
+            0o755,
+        )?;
+        let icon = app.join("Contents/Resources/AppIcon.icns");
+        if !icon.is_file() {
+            atomic_copy(&base.join("menubar/SmartLB.icns"), &icon, 0o644)?;
+        }
+        let name_xml = xml(name);
+        write_file(
+            &app.join("Contents/Info.plist"),
+            &format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleDisplayName</key><string>{name_xml}</string><key>CFBundleName</key><string>{name_xml}</string><key>CFBundleExecutable</key><string>{name_xml}</string><key>CFBundleIdentifier</key><string>{label}.named</string><key>CFBundleIconFile</key><string>AppIcon.icns</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>{}</string><key>LSUIElement</key><true/></dict></plist>\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )?;
+        run(
+            "/usr/bin/codesign",
+            &[
+                "--force",
+                "--sign",
+                "-",
+                app.to_str().ok_or("app path is not UTF-8")?,
+            ],
+            base,
+        )?;
+        run(
+            "/usr/bin/codesign",
+            &["--verify", "--strict", app.to_str().unwrap()],
+            base,
+        )?;
+        arguments.insert(0, executable.display().to_string());
+        let arguments_xml: String = arguments
+            .iter()
+            .map(|a| format!("<string>{}</string>", xml(a)))
+            .collect();
+        let keep = if keep_alive {
+            "<true/>"
+        } else {
+            "<dict><key>SuccessfulExit</key><false/></dict>"
+        };
+        // The guard completes an already-owned proxy rollback before exiting:
+        // lock 8s + mutation 30s + probe/runtime teardown and a small margin.
+        let exit_timeout = if label == "com.shaun.smartlb-guard" {
+            45
+        } else {
+            20
+        };
+        write_file(
+            &agents.join(format!("{label}.plist")),
+            &format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>AssociatedBundleIdentifiers</key><array><string>{label}.named</string></array><key>ProgramArguments</key><array>{arguments_xml}</array><key>RunAtLoad</key><true/><key>KeepAlive</key>{keep}<key>ThrottleInterval</key><integer>5</integer><key>ExitTimeOut</key><integer>{exit_timeout}</integer><key>StandardOutPath</key><string>{stdout}</string><key>StandardErrorPath</key><string>{stderr}</string></dict></plist>\n"
+            ),
+        )?;
+    }
+    println!(
+        "Prepared three named SmartLB Rust service bundles and launchd definitions; jobs were not started"
+    );
+    Ok(())
+}
+
+fn verify() -> Result<()> {
+    let base = root();
+    for args in [
+        vec![
+            "fmt",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "--all",
+            "--",
+            "--check",
+        ],
+        vec![
+            "clippy",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "--locked",
+            "--all-targets",
+            "--features",
+            "native-ui",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        vec![
+            "test",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "--locked",
+            "--features",
+            "native-ui",
+            "--lib",
+            "ui::",
+        ],
+        vec![
+            "test",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "--locked",
+            "--all-targets",
+        ],
+        vec![
+            "build",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "--release",
+            "--locked",
+            "--bins",
+        ],
+        vec![
+            "build",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "--release",
+            "--locked",
+            "--features",
+            "native-ui",
+            "--bin",
+            "smartlb-ui",
+        ],
+    ] {
+        run("cargo", &args, &base)?;
+    }
+    let app = target().join("release/smartlb-ui");
+    for flag in [
+        "--self-test-network-decision",
+        "--self-test-login",
+        "--self-test-downloads",
+        "--self-test-heartbeat",
+        "--self-test-monitor-activity",
+        "--self-test-portal-forms",
+        "--self-test-portal-coordinator",
+        "--self-test-ui-actions",
+    ] {
+        run(app.to_str().ok_or("app path is not UTF-8")?, &[flag], &base)?;
+    }
+    println!("SmartLB Rust verification passed; host network unchanged");
+    Ok(())
+}
+
+fn icon() -> Result<()> {
+    let base = root();
+    let directory = base.join("build/SmartLB.iconset");
+    fs::create_dir_all(&directory)?;
+    let artwork = base.join("menubar/SmartLB-art.png");
+    for size in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let pixels = (size * scale).to_string();
+            let suffix = if scale == 2 { "@2x" } else { "" };
+            let destination = directory.join(format!("icon_{size}x{size}{suffix}.png"));
+            run(
+                "/usr/bin/sips",
+                &[
+                    "-z",
+                    &pixels,
+                    &pixels,
+                    artwork.to_str().ok_or("icon path is not UTF-8")?,
+                    "--out",
+                    destination
+                        .to_str()
+                        .ok_or("icon destination is not UTF-8")?,
+                ],
+                &base,
+            )?;
+        }
+    }
+    run(
+        "/usr/bin/iconutil",
+        &[
+            "-c",
+            "icns",
+            directory.to_str().ok_or("iconset path is not UTF-8")?,
+            "-o",
+            base.join("menubar/SmartLB.icns")
+                .to_str()
+                .ok_or("icns path is not UTF-8")?,
+        ],
+        &base,
+    )?;
+    Ok(())
+}
+
+fn helper_job_absent(success: bool, stdout: &[u8], stderr: &[u8], label: &str) -> bool {
+    if success {
+        return false;
+    }
+    // A failed query alone is not absence: launchctl can also report a
+    // transient manager/permission error. Require its explicit missing-job
+    // verdict for this exact service before permitting replacement.
+    let diagnostic = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_ascii_lowercase();
+    diagnostic.contains(&format!("could not find service \"{label}\""))
+}
+
+fn helper_replacement_ready(job_absent: bool, old_pid_absent: bool, socket_absent: bool) -> bool {
+    job_absent && old_pid_absent && socket_absent
+}
+
+fn install_route_helper(source: &Path, uid: u32) -> Result<()> {
+    // SAFETY: geteuid has no pointer arguments and only reads this process ID.
+    if unsafe { libc::geteuid() } != 0 || uid < 501 || !source.is_absolute() {
+        return Err(
+            "route-helper installation requires root, an absolute binary and a regular user UID"
+                .into(),
+        );
+    }
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o022 != 0 {
+        return Err(
+            "route-helper source must be a regular file without group/world write permission"
+                .into(),
+        );
+    }
+    let label = "com.shaun.smartlb-route-helper";
+    let binary = Path::new("/Library/PrivilegedHelperTools/com.shaun.smartlb-route-helper");
+    let plist = Path::new("/Library/LaunchDaemons/com.shaun.smartlb-route-helper.plist");
+    let socket = PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"));
+    // Installation must remain fail-open with no owned rank lease. The core
+    // may remain active only with a compatible native supervisor that tolerates
+    // helper replacement without acquiring a lease during this operation.
+    // Otherwise stop the core/direct first. Wait for the old job, process and
+    // socket to disappear before replacing its executable or launchd settings.
+    let domain = format!("system/{label}");
+    let old = Command::new("/bin/launchctl")
+        .args(["print", &domain])
+        .output()?;
+    let old_pid = old
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&old.stdout)
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("pid = ")
+                        .and_then(|s| s.parse::<i32>().ok())
+                })
+        })
+        .flatten();
+    let stopped = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("system/{label}")])
+        .status()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let job = Command::new("/bin/launchctl")
+            .args(["print", &domain])
+            .output()?;
+        let job_absent = helper_job_absent(job.status.success(), &job.stdout, &job.stderr, label);
+        let old_pid_absent = old_pid.is_none_or(|pid| {
+            // SAFETY: signal zero checks existence of the recorded owned PID;
+            // no signal is delivered and no unrelated process is changed.
+            let result = unsafe { libc::kill(pid, 0) };
+            result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        });
+        let socket_absent = std::os::unix::net::UnixStream::connect(&socket).is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            )
+        });
+        // bootout's status is advisory: it may return nonzero after actually
+        // unloading the service. Only these independent live proofs authorize
+        // replacement; a transient print result is retried within the budget.
+        if helper_replacement_ready(job_absent, old_pid_absent, socket_absent) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("old privileged helper shutdown not confirmed (bootout={stopped}, job_absent={job_absent}, old_pid_absent={old_pid_absent}, socket_absent={socket_absent}); replacement cancelled").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    copy_open_file(&mut input, binary, 0o755)?;
+    write_file(
+        plist,
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{}</string><string>--uid</string><string>{uid}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Background</string><key>ThrottleInterval</key><integer>10</integer><key>StandardOutPath</key><string>/var/log/smartlb-route-helper.log</string><key>StandardErrorPath</key><string>/var/log/smartlb-route-helper.log</string></dict></plist>\n",
+            binary.display()
+        ),
+    )?;
+    fs::set_permissions(plist, fs::Permissions::from_mode(0o644))?;
+    run(
+        "/bin/launchctl",
+        &["bootstrap", "system", plist.to_str().unwrap()],
+        Path::new("/"),
+    )?;
+    println!("Installed and started the SmartLB Rust privileged route helper for UID {uid}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("bundle") if args.len() == 1 => bundle(),
+        Some("verify") if args.len() == 1 => verify(),
+        Some("icon") if args.len() == 1 => icon(),
+        Some("prepare-services") if args.len() == 4 => prepare_services(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3])),
+        Some("install-route-helper") if args.len() == 3 => args[2].parse::<u32>().map_err(Into::into).and_then(|uid| install_route_helper(Path::new(&args[1]), uid)),
+        _ => Err("usage: smartlb-maintenance bundle | verify | icon | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root)".into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("SmartLB maintenance: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn helper_shutdown_requires_all_live_proofs_regardless_of_bootout_status() {
+        // An initial registered/transient sample cannot authorize replacement;
+        // the next complete absence sample can, even after nonzero bootout.
+        let observed = [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ];
+        assert_eq!(
+            observed
+                .into_iter()
+                .position(|(job, pid, socket)| helper_replacement_ready(job, pid, socket)),
+            Some(3)
+        );
+    }
+    #[test]
+    fn helper_job_absence_requires_explicit_missing_service_diagnostic() {
+        let label = "com.shaun.smartlb-route-helper";
+        let absent = b"Bad request.\nCould not find service \"com.shaun.smartlb-route-helper\" in domain for system\n";
+        assert!(helper_job_absent(false, b"", absent, label));
+        assert!(!helper_job_absent(true, absent, b"", label));
+        assert!(!helper_job_absent(
+            false,
+            b"",
+            b"Could not find service \"com.shaun.smartlb-route-helper-other\" in domain for system",
+            label
+        ));
+        assert!(!helper_job_absent(
+            false,
+            b"",
+            b"Could not find service \"unrelated\" in domain for system",
+            label
+        ));
+        assert!(!helper_job_absent(
+            false,
+            b"",
+            b"Operation not permitted",
+            label
+        ));
+        assert!(!helper_job_absent(
+            false,
+            b"",
+            b"Could not connect to service manager",
+            label
+        ));
+        assert!(!helper_job_absent(false, b"", b"", label));
+    }
+    #[test]
+    fn source_symlinks_cannot_replace_an_existing_installation() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let alias = directory.path().join("alias");
+        let destination = directory.path().join("installed");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&destination, b"verified prior binary").unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        assert!(atomic_copy(&alias, &destination, 0o755).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"verified prior binary");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn owned_destination_replacement_does_not_follow_its_old_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let external = directory.path().join("unrelated");
+        let destination = directory.path().join("installed");
+        fs::write(&source, b"new binary").unwrap();
+        fs::write(&external, b"keep unrelated data").unwrap();
+        std::os::unix::fs::symlink(&external, &destination).unwrap();
+        atomic_copy(&source, &destination, 0o755).unwrap();
+        assert_eq!(fs::read(&external).unwrap(), b"keep unrelated data");
+        assert_eq!(fs::read(&destination).unwrap(), b"new binary");
+        assert!(
+            !fs::symlink_metadata(&destination)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+    }
+}

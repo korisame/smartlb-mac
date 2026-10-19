@@ -1,6 +1,6 @@
 [package]
 name = "smartlb"
-version = "3.1.0"
+version = "4.0.0"
 edition = "2024"
 default-run = "smartlbd-rust"
 
@@ -16,10 +16,19 @@ path = "src/main.rs"
 name = "smartlb-dl-rust"
 path = "src/bin/smartlb-dl.rs"
 
+[[bin]]
+name = "smartlb-ui"
+path = "src/bin/smartlb-ui.rs"
+required-features = ["native-ui"]
+
+[features]
+default = []
+native-ui = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2", "dep:dispatch2"]
+
 [dependencies]
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-util = "0.7.20"
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream", "json"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "socks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 axum = "0.8.9"
@@ -31,6 +40,14 @@ futures-util = "0.3.34"
 libc = "0.2.191"
 socket2 = { version = "0.6.5", features = ["all"] }
 url = "2.5.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+objc2-app-kit = { version = "0.3.2", optional = true }
+objc2-web-kit = { version = "0.3.2", optional = true }
+block2 = { version = "0.6.2", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

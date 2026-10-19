@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// Maximum age of authenticated health evidence accepted by the core.
+pub const HEALTH_PROOF_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(25);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Interface {
     pub name: String,

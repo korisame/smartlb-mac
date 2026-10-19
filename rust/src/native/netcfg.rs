@@ -1,0 +1,1314 @@
+//! Native route protection with exact ownership and a write-ahead journal.
+//! Temporary ranks are preferred; persistent split routes are used only when
+//! the helper is unavailable and an independently verified fallback exists.
+use super::{
+    routeassert::{self, Plan},
+    util,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, net::Ipv4Addr, path::PathBuf, time::Duration};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Service {
+    pub name: String,
+    pub device: String,
+    pub port: String,
+    pub disabled: bool,
+}
+impl Service {
+    pub fn tether(&self) -> bool {
+        let hay = format!("{} {}", self.name, self.port).to_lowercase();
+        ["iphone", "ipad", "cellular", "bluetooth pan", "modem"]
+            .iter()
+            .any(|s| hay.contains(s))
+    }
+}
+pub fn parse_order(output: &str) -> Vec<Service> {
+    let mut services: Vec<Service> = Vec::new();
+    let mut cur = None;
+    for line in output.lines().map(str::trim) {
+        if let Some(body) = line.strip_prefix("(Hardware Port:") {
+            if let Some(n) = cur.take() {
+                let s: &mut Service = &mut services[n];
+                for part in body.trim_end_matches(')').split(',').map(str::trim) {
+                    if let Some(dev) = part.strip_prefix("Device:") {
+                        s.device = dev.trim().into();
+                    } else if s.port.is_empty() {
+                        s.port = part.into();
+                    }
+                }
+            }
+        } else if line.starts_with('(')
+            && let Some(end) = line.find(')')
+        {
+            let tag = &line[1..end];
+            let name = line[end + 1..].trim();
+            if !name.is_empty() {
+                services.push(Service {
+                    name: name.into(),
+                    disabled: tag == "*",
+                    ..Default::default()
+                });
+                cur = Some(services.len() - 1);
+            }
+        }
+    }
+    services
+}
+pub fn non_tether_first(services: &[Service]) -> Option<Vec<String>> {
+    let mut normal = Vec::new();
+    let mut tether = Vec::new();
+    let mut misplaced = false;
+    let mut seen = false;
+    for s in services {
+        if s.tether() {
+            seen = true;
+            tether.push(s.name.clone());
+        } else {
+            misplaced |= seen;
+            normal.push(s.name.clone());
+        }
+    }
+    if !misplaced || normal.is_empty() {
+        None
+    } else {
+        normal.extend(tether);
+        Some(normal)
+    }
+}
+pub async fn list() -> io::Result<Vec<Service>> {
+    Ok(parse_order(
+        &util::command(
+            "/usr/sbin/networksetup",
+            &["-listnetworkserviceorder"],
+            Duration::from_secs(3),
+        )
+        .await?,
+    ))
+}
+pub async fn ensure_non_tether_first() -> io::Result<Option<Vec<String>>> {
+    let order = non_tether_first(&list().await?);
+    if let Some(names) = &order {
+        let args = std::iter::once("-ordernetworkservices")
+            .chain(names.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        util::command("/usr/sbin/networksetup", &args, Duration::from_secs(3)).await?;
+    }
+    Ok(order)
+}
+pub async fn ensure_tether_resolvers() -> io::Result<Vec<String>> {
+    let mut changed = Vec::new();
+    for service in list().await? {
+        if !service.tether() || service.disabled {
+            continue;
+        }
+        if let Ok(out) = util::command(
+            "/usr/sbin/networksetup",
+            &["-getdnsservers", &service.name],
+            Duration::from_secs(3),
+        )
+        .await
+            && out.contains("aren't any DNS Servers")
+            && util::command(
+                "/usr/sbin/networksetup",
+                &[
+                    "-setdnsservers",
+                    &service.name,
+                    "1.1.1.1",
+                    "8.8.8.8",
+                    "172.20.10.1",
+                ],
+                Duration::from_secs(3),
+            )
+            .await
+            .is_ok()
+        {
+            changed.push(service.name);
+        }
+    }
+    Ok(changed)
+}
+pub async fn default_route_iface() -> String {
+    default_route_iface_with_timeout(Duration::from_secs(3)).await
+}
+pub async fn default_route_iface_with_timeout(limit: Duration) -> String {
+    util::command("/sbin/route", &["-n", "get", "default"], limit)
+        .await
+        .ok()
+        .and_then(|out| {
+            out.lines().find_map(|s| {
+                s.trim()
+                    .strip_prefix("interface:")
+                    .map(|s| s.trim().to_owned())
+            })
+        })
+        .unwrap_or_default()
+}
+pub async fn system_resolvers() -> Vec<String> {
+    let Ok(out) = util::command("/usr/sbin/scutil", &["--dns"], Duration::from_secs(3)).await
+    else {
+        return Vec::new();
+    };
+    let mut servers = Vec::new();
+    for line in out
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("nameserver["))
+    {
+        if let Some((_, addr)) = line.split_once(':') {
+            let addr = addr.trim();
+            if !addr.is_empty() && !servers.iter().any(|s| s == addr) {
+                servers.push(addr.into());
+            }
+        }
+    }
+    servers
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoutePath {
+    pub device: String,
+    pub epoch: u64,
+    pub score: f64,
+    pub tether: bool,
+    pub verified: bool,
+    pub unusable: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RouteGuardStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub native_iface: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fallback_iface: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failed_iface: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mechanism: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ipv4Route {
+    #[serde(rename = "Destination")]
+    pub destination: String,
+    #[serde(rename = "Mask")]
+    pub mask: String,
+    #[serde(rename = "Gateway")]
+    pub gateway: String,
+}
+fn nullable_vec<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RouteJournal {
+    version: u32,
+    applied: bool,
+    #[serde(default, deserialize_with = "nullable_vec")]
+    original: Vec<Ipv4Route>,
+    #[serde(default, deserialize_with = "nullable_vec")]
+    managed: Vec<Ipv4Route>,
+    #[serde(default, deserialize_with = "nullable_vec")]
+    owned: Vec<Ipv4Route>,
+    service: String,
+    #[serde(default, rename = "failed_iface")]
+    failed: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    phone: String,
+    fallback: String,
+}
+pub fn bypass_routes(gateway: &str) -> Vec<Ipv4Route> {
+    ["0.0.0.0", "128.0.0.0"]
+        .iter()
+        .map(|d| Ipv4Route {
+            destination: (*d).into(),
+            mask: "128.0.0.0".into(),
+            gateway: gateway.into(),
+        })
+        .collect()
+}
+pub fn parse_routes(out: &str) -> io::Result<Vec<Ipv4Route>> {
+    let mut routes = Vec::new();
+    for line in out.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("There are no additional IPv4 routes on ") {
+            continue;
+        }
+        let f = line.split_whitespace().collect::<Vec<_>>();
+        if f.len() != 3 || f.iter().any(|s| s.parse::<Ipv4Addr>().is_err()) {
+            return Err(io::Error::other("invalid additional-route response"));
+        }
+        routes.push(Ipv4Route {
+            destination: f[0].into(),
+            mask: f[1].into(),
+            gateway: f[2].into(),
+        });
+    }
+    Ok(routes)
+}
+pub fn is_tunnel(device: &str) -> bool {
+    ["utun", "ppp", "ipsec"]
+        .iter()
+        .any(|p| device.starts_with(p))
+}
+pub fn has_default_tunnel(out: &str) -> bool {
+    out.lines().any(|line| {
+        let f = line.split_whitespace().collect::<Vec<_>>();
+        f.len() >= 4
+            && [
+                "default", "0/1", "128.0/1", "0/2", "64.0/2", "128.0/2", "192.0/2",
+            ]
+            .contains(&f[0])
+            && !f[2].contains('I')
+            && is_tunnel(f[3])
+    })
+}
+
+/// Generic adapters keep all tests wholly separate from host routing and the
+/// installed root helper. Callers serialize steps through &mut self.
+#[allow(async_fn_in_trait)]
+pub trait Backend {
+    async fn list(&mut self) -> io::Result<Vec<Service>>;
+    async fn read(&mut self, service: &str) -> io::Result<Vec<Ipv4Route>>;
+    async fn apply(&mut self, service: &str, routes: &[Ipv4Route]) -> io::Result<()>;
+    async fn gateway(&mut self, device: &str) -> io::Result<String>;
+    async fn tunnel(&mut self) -> io::Result<bool>;
+    /// None disables rank migration for controlled compatibility fixtures.
+    async fn ranks(&mut self, plan: Plan) -> Option<io::Result<()>>;
+}
+#[derive(Default)]
+pub struct SystemBackend;
+impl Backend for SystemBackend {
+    async fn list(&mut self) -> io::Result<Vec<Service>> {
+        list().await
+    }
+    async fn read(&mut self, s: &str) -> io::Result<Vec<Ipv4Route>> {
+        parse_routes(
+            &util::command(
+                "/usr/sbin/networksetup",
+                &["-getadditionalroutes", s],
+                Duration::from_secs(3),
+            )
+            .await?,
+        )
+    }
+    async fn apply(&mut self, s: &str, routes: &[Ipv4Route]) -> io::Result<()> {
+        let mut args = vec!["-setadditionalroutes", s];
+        for r in routes {
+            args.extend([r.destination.as_str(), r.mask.as_str(), r.gateway.as_str()]);
+        }
+        if !util::command("/usr/sbin/networksetup", &args, Duration::from_secs(3))
+            .await?
+            .trim()
+            .is_empty()
+        {
+            return Err(io::Error::other(
+                "additional-route helper rejected configuration",
+            ));
+        }
+        Ok(())
+    }
+    async fn gateway(&mut self, device: &str) -> io::Result<String> {
+        let out = util::command(
+            "/sbin/route",
+            &["-n", "get", "-ifscope", device, "default"],
+            Duration::from_secs(3),
+        )
+        .await?;
+        let mut gateway = String::new();
+        let mut actual = String::new();
+        for line in out.lines().map(str::trim) {
+            if let Some(v) = line.strip_prefix("gateway:") {
+                gateway = v.trim().into();
+            }
+            if let Some(v) = line.strip_prefix("interface:") {
+                actual = v.trim().into();
+            }
+        }
+        if actual != device
+            || gateway
+                .parse::<Ipv4Addr>()
+                .map_or(true, |ip| ip.is_unspecified())
+        {
+            return Err(io::Error::other(
+                "verified interface has no scoped IPv4 gateway",
+            ));
+        }
+        Ok(gateway)
+    }
+    async fn tunnel(&mut self) -> io::Result<bool> {
+        Ok(has_default_tunnel(
+            &util::command(
+                "/usr/sbin/netstat",
+                &["-rn", "-f", "inet"],
+                Duration::from_secs(3),
+            )
+            .await?,
+        ))
+    }
+    async fn ranks(&mut self, p: Plan) -> Option<io::Result<()>> {
+        Some(routeassert::client(p).await)
+    }
+}
+pub struct RouteGuard<B: Backend = SystemBackend> {
+    pub backend: B,
+    path: PathBuf,
+    journal: Option<RouteJournal>,
+    suppressed: String,
+    rank_active: bool,
+    // Only an acknowledged plan confers ownership. It may be renewed through
+    // provisional recovery in the same known epoch, but cannot authorize
+    // scoping a new uncertain NIC or a replacement network on the same NIC.
+    rank_plan: Option<Plan>,
+    rank_epochs: BTreeMap<String, u64>,
+    status: RouteGuardStatus,
+}
+impl RouteGuard<SystemBackend> {
+    pub fn new(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_backend(path, SystemBackend)
+    }
+}
+impl<B: Backend> RouteGuard<B> {
+    pub fn with_backend(path: impl Into<PathBuf>, backend: B) -> io::Result<Self> {
+        let path = path.into();
+        let journal = match std::fs::read(&path) {
+            Ok(data) => {
+                let mut j: RouteJournal = serde_json::from_slice(&data)
+                    .map_err(|e| io::Error::other(format!("invalid route journal: {e}")))?;
+                if j.version == 2 {
+                    j.version = 3;
+                    j.failed = std::mem::take(&mut j.phone);
+                }
+                let mut managed = j.original.clone();
+                managed.extend(j.owned.clone());
+                if j.version != 3
+                    || j.service.is_empty()
+                    || j.failed.is_empty()
+                    || j.fallback.is_empty()
+                    || j.owned.len() != 2
+                    || j.owned != bypass_routes(&j.owned[0].gateway)
+                    || j.managed != managed
+                {
+                    return Err(io::Error::other("invalid route journal contract"));
+                }
+                Some(j)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            backend,
+            path,
+            journal,
+            suppressed: String::new(),
+            rank_active: false,
+            rank_plan: None,
+            rank_epochs: BTreeMap::new(),
+            status: RouteGuardStatus {
+                enabled: true,
+                reason: "idle".into(),
+                ..Default::default()
+            },
+        })
+    }
+    pub fn status(&self) -> RouteGuardStatus {
+        self.status.clone()
+    }
+    fn save(&self, j: &RouteJournal) -> io::Result<()> {
+        util::atomic_write(&self.path, &serde_json::to_vec(j)?)
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.journal = None;
+        Ok(())
+    }
+    async fn release(&mut self) -> io::Result<()> {
+        let Some(j) = self.journal.clone() else {
+            return Ok(());
+        };
+        let current = self.backend.read(&j.service).await?;
+        let keep = current
+            .iter()
+            .filter(|r| !j.owned.contains(r))
+            .cloned()
+            .collect::<Vec<_>>();
+        if current != keep {
+            self.backend.apply(&j.service, &keep).await?;
+            if self.backend.read(&j.service).await? != keep {
+                return Err(io::Error::other("route removal did not persist"));
+            }
+        }
+        self.clear()
+    }
+    pub async fn close(&mut self) -> io::Result<()> {
+        if self.rank_active {
+            if let Some(result) = self.backend.ranks(Plan::default()).await {
+                result?;
+            }
+            self.rank_active = false;
+            self.rank_plan = None;
+            self.rank_epochs.clear();
+        }
+        self.release().await
+    }
+    pub async fn step(&mut self, paths: &[RoutePath], native: &str) -> io::Result<()> {
+        if let Some(result) = self.step_ranks(paths, native).await {
+            return result;
+        }
+        let mut st = RouteGuardStatus {
+            enabled: true,
+            native_iface: native.into(),
+            reason: "idle".into(),
+            ..Default::default()
+        };
+        let result = self.step_legacy(paths, native, &mut st).await;
+        if let Err(e) = &result {
+            st.error = e.to_string();
+        }
+        self.status = st;
+        result
+    }
+    async fn step_ranks(&mut self, paths: &[RoutePath], native: &str) -> Option<io::Result<()>> {
+        let services = self.backend.list().await.ok()?;
+        let by = paths
+            .iter()
+            .map(|p| (p.device.clone(), p))
+            .collect::<BTreeMap<_, _>>();
+        let mut failed = Vec::new();
+        let mut candidates = Vec::new();
+        let mut uncertain = Vec::new();
+        for s in services {
+            let Some(p) = by.get(&s.device) else {
+                continue;
+            };
+            if s.disabled || is_tunnel(&s.device) {
+                continue;
+            }
+            if p.verified && !p.unusable {
+                candidates.push(s);
+            } else if p.unusable {
+                failed.push(s.device);
+            } else {
+                uncertain.push(s.device);
+            }
+        }
+        // Retention is not a new negative verdict: a formerly failed NIC can
+        // be recovering before the engine has admitted its positive proofs.
+        // Preserve only assertions we already own, and never add uncertainty
+        // from another NIC to the plan.
+        if let Some(previous) = self.rank_plan.as_ref().filter(|_| self.rank_active) {
+            for device in &previous.failed {
+                if uncertain.contains(device)
+                    && !failed.contains(device)
+                    && by.get(device).is_some_and(|p| self.same_rank_epoch(p))
+                {
+                    failed.push(device.clone());
+                }
+            }
+        }
+        candidates
+            .sort_by(|a, b| score(by[&b.device].score).total_cmp(&score(by[&a.device].score)));
+        let tunnel = self.backend.tunnel().await.ok()?;
+        let mut plan = Plan::default();
+        if !tunnel && !is_tunnel(native) && !failed.is_empty() {
+            for s in candidates {
+                if self.backend.gateway(&s.device).await.is_ok() {
+                    plan.fallback = s.device;
+                    break;
+                }
+            }
+            if !plan.fallback.is_empty() {
+                plan.failed = failed.clone();
+            } else if self.rank_active
+                && let Some(previous) = self.rank_plan.as_ref()
+                && let Some(fallback) = by.get(&previous.fallback)
+                && !fallback.unusable
+                && self.same_rank_epoch(fallback)
+                && self.backend.gateway(&fallback.device).await.is_ok()
+            {
+                plan.fallback = fallback.device.clone();
+                plan.failed = failed
+                    .iter()
+                    .filter(|d| *d != &fallback.device)
+                    .cloned()
+                    .collect();
+                if plan.failed.is_empty() {
+                    plan = Plan::default();
+                }
+            }
+        }
+        // The helper has one UID-wide lease. An empty RPC is an owned release,
+        // never a harmless no-op: a cold guard must leave another writer's
+        // bridge lease alone, including when all links are healthy or on VPN.
+        if plan.fallback.is_empty() && (!self.rank_active || self.rank_plan.is_none()) {
+            return None;
+        }
+        // A prepared/owned legacy journal also remains protection owned by
+        // this process. Do not erase it through an empty rank migration while
+        // the previously failed primary is only provisionally recovering.
+        if plan.fallback.is_empty()
+            && !tunnel
+            && !is_tunnel(native)
+            && self.journal.as_ref().is_some_and(|j| {
+                by.get(&j.failed)
+                    .is_some_and(|p| !p.verified && !p.unusable)
+            })
+        {
+            return None;
+        }
+        let result = self.backend.ranks(plan.clone()).await?;
+        if result.is_err() {
+            self.rank_active = false;
+            self.rank_plan = None;
+            self.rank_epochs.clear();
+            return None;
+        }
+        self.rank_epochs = plan
+            .failed
+            .iter()
+            .chain(std::iter::once(&plan.fallback))
+            .filter_map(|device| {
+                by.get(device)
+                    .filter(|p| p.epoch > 0)
+                    .map(|p| (device.clone(), p.epoch))
+            })
+            .collect();
+        self.rank_plan = (!plan.fallback.is_empty()).then_some(plan.clone());
+        let mut st = RouteGuardStatus {
+            enabled: true,
+            native_iface: native.into(),
+            reason: "idle".into(),
+            mechanism: "interface_rank".into(),
+            ..Default::default()
+        };
+        if !plan.fallback.is_empty() {
+            st.active = true;
+            st.fallback_iface = plan.fallback;
+            st.failed_iface = plan.failed[0].clone();
+            st.reason = "protected".into();
+        }
+        if tunnel || is_tunnel(native) {
+            st.reason = "vpn_active".into();
+        }
+        let result = self.release().await;
+        if let Err(e) = &result {
+            st.error = format!("legacy route cleanup: {e}");
+        }
+        self.rank_active = st.active;
+        self.status = st;
+        Some(result)
+    }
+    fn same_rank_epoch(&self, path: &RoutePath) -> bool {
+        path.epoch > 0 && self.rank_epochs.get(&path.device) == Some(&path.epoch)
+    }
+    async fn step_legacy(
+        &mut self,
+        paths: &[RoutePath],
+        native: &str,
+        st: &mut RouteGuardStatus,
+    ) -> io::Result<()> {
+        let mut by = paths
+            .iter()
+            .map(|p| (p.device.clone(), p.clone()))
+            .collect::<BTreeMap<_, _>>();
+        if !self.suppressed.is_empty() {
+            if by.contains_key(&self.suppressed) {
+                st.reason = "user_routes_changed".into();
+                return Ok(());
+            }
+            self.suppressed.clear();
+        }
+        if self.journal.is_none() && by.get(native).is_none_or(|p| !p.unusable) {
+            return Ok(());
+        }
+        let tunnel = self.backend.tunnel().await?;
+        if let Some(mut j) = self.journal.clone() {
+            st.active = j.applied;
+            st.fallback_iface = j.fallback.clone();
+            st.failed_iface = j.failed.clone();
+            st.reason = "protected".into();
+            if by.get(&j.failed).is_none_or(|p| p.verified) || tunnel || is_tunnel(native) {
+                self.release().await?;
+                st.active = false;
+                st.fallback_iface.clear();
+                st.failed_iface.clear();
+                st.reason = "restored".into();
+                return Ok(());
+            }
+            let current = self.backend.read(&j.service).await?;
+            if current != j.managed && (j.applied || current != j.original) {
+                self.release().await?;
+                self.suppressed = j.failed;
+                st.active = false;
+                st.fallback_iface.clear();
+                st.reason = "user_routes_changed".into();
+                return Ok(());
+            }
+            if by.get(&j.fallback).is_none_or(|p| p.unusable) {
+                self.release().await?;
+                st.active = false;
+                st.fallback_iface.clear();
+                return self.choose_fallback(&by, &j.failed, st).await;
+            }
+            let gateway = match self.backend.gateway(&j.fallback).await {
+                Ok(g) => g,
+                Err(error) => {
+                    self.release().await?;
+                    if let Some(p) = by.get_mut(&j.fallback) {
+                        p.verified = false;
+                        p.unusable = true;
+                    }
+                    st.active = false;
+                    st.fallback_iface.clear();
+                    self.choose_fallback(&by, &j.failed, st).await?;
+                    if !st.active {
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+            };
+            if gateway != j.owned[0].gateway {
+                self.release().await?;
+                st.active = false;
+                st.fallback_iface.clear();
+                if by.get(&j.failed).is_none_or(|p| !p.unusable) {
+                    st.reason = "awaiting_primary_evidence".into();
+                    return Ok(());
+                }
+                return self
+                    .acquire(&j.service, &j.failed, &j.fallback, &gateway, st)
+                    .await;
+            }
+            if !j.applied {
+                let mut readback = current;
+                if readback == j.original {
+                    if by.get(&j.failed).is_none_or(|p| !p.unusable) {
+                        st.reason = "awaiting_primary_evidence".into();
+                        return Ok(());
+                    }
+                    self.backend.apply(&j.service, &j.managed).await?;
+                    readback = self.backend.read(&j.service).await?;
+                }
+                if readback != j.managed {
+                    return Err(io::Error::other("protected routes did not persist"));
+                }
+                j.applied = true;
+                self.save(&j)?;
+                self.journal = Some(j);
+                st.active = true;
+            }
+            return Ok(());
+        }
+        if tunnel || is_tunnel(native) {
+            st.reason = "vpn_active".into();
+            return Ok(());
+        }
+        self.choose_fallback(&by, native, st).await
+    }
+    async fn choose_fallback(
+        &mut self,
+        paths: &BTreeMap<String, RoutePath>,
+        failed: &str,
+        st: &mut RouteGuardStatus,
+    ) -> io::Result<()> {
+        // A provisional/suspect primary may still be admitted by the engine.
+        // Its lack of a *new* positive sample is not evidence to install global
+        // split routes, including after losing a previously owned fallback.
+        if paths.get(failed).is_none_or(|p| !p.unusable) {
+            st.reason = "awaiting_primary_evidence".into();
+            return Ok(());
+        }
+        let mut candidates = self
+            .backend
+            .list()
+            .await?
+            .into_iter()
+            .filter(|s| {
+                !s.disabled
+                    && s.device != failed
+                    && paths
+                        .get(&s.device)
+                        .is_some_and(|p| p.verified && !p.unusable)
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by(|a, b| {
+            score(paths[&b.device].score).total_cmp(&score(paths[&a.device].score))
+        });
+        st.failed_iface = failed.into();
+        let had_candidates = !candidates.is_empty();
+        let mut error = None;
+        for s in candidates {
+            match self.backend.gateway(&s.device).await {
+                Ok(gateway) => return self.acquire(&s.name, failed, &s.device, &gateway, st).await,
+                Err(e) => error = Some(e),
+            }
+        }
+        st.reason = if had_candidates {
+            "no_usable_gateway"
+        } else {
+            "no_verified_alternative"
+        }
+        .into();
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    async fn acquire(
+        &mut self,
+        service: &str,
+        failed: &str,
+        fallback: &str,
+        gateway: &str,
+        st: &mut RouteGuardStatus,
+    ) -> io::Result<()> {
+        if gateway
+            .parse::<Ipv4Addr>()
+            .map_or(true, |ip| ip.is_unspecified())
+        {
+            return Err(io::Error::other("no IPv4 gateway on verified fallback"));
+        }
+        let original = self.backend.read(service).await?;
+        let owned = bypass_routes(gateway);
+        if original.iter().any(|r| {
+            owned
+                .iter()
+                .any(|o| r.destination == o.destination && r.mask == o.mask)
+        }) {
+            st.reason = "existing_route_conflict".into();
+            return Ok(());
+        }
+        let mut managed = original.clone();
+        managed.extend(owned.clone());
+        let mut j = RouteJournal {
+            version: 3,
+            applied: false,
+            original,
+            managed,
+            owned,
+            service: service.into(),
+            failed: failed.into(),
+            phone: String::new(),
+            fallback: fallback.into(),
+        };
+        self.save(&j)?;
+        self.journal = Some(j.clone());
+        self.backend.apply(service, &j.managed).await?;
+        if self.backend.read(service).await? != j.managed {
+            return Err(io::Error::other("protected routes did not persist"));
+        }
+        j.applied = true;
+        self.save(&j)?;
+        self.journal = Some(j);
+        st.active = true;
+        st.fallback_iface = fallback.into();
+        st.failed_iface = failed.into();
+        st.reason = "protected".into();
+        Ok(())
+    }
+}
+fn score(n: f64) -> f64 {
+    if n.is_finite() && n >= 0.0 { n } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Default)]
+    struct Fake {
+        services: Vec<Service>,
+        routes: BTreeMap<String, Vec<Ipv4Route>>,
+        plans: Vec<Plan>,
+        lease: Option<Plan>,
+        ranks: bool,
+        rank_fail: bool,
+        tunnel: bool,
+        gateway_missing: Vec<String>,
+        apply_fail: bool,
+        no_persist: bool,
+        writes: usize,
+    }
+    impl Backend for Fake {
+        async fn list(&mut self) -> io::Result<Vec<Service>> {
+            Ok(self.services.clone())
+        }
+        async fn read(&mut self, s: &str) -> io::Result<Vec<Ipv4Route>> {
+            Ok(self.routes.get(s).cloned().unwrap_or_default())
+        }
+        async fn apply(&mut self, s: &str, r: &[Ipv4Route]) -> io::Result<()> {
+            if self.apply_fail {
+                return Err(io::Error::other("denied"));
+            }
+            self.writes += 1;
+            if !self.no_persist {
+                self.routes.insert(s.into(), r.into());
+            }
+            Ok(())
+        }
+        async fn gateway(&mut self, d: &str) -> io::Result<String> {
+            if self.gateway_missing.iter().any(|s| s == d) {
+                Err(io::Error::other("gateway gone"))
+            } else {
+                Ok("10.0.0.1".into())
+            }
+        }
+        async fn tunnel(&mut self) -> io::Result<bool> {
+            Ok(self.tunnel)
+        }
+        async fn ranks(&mut self, p: Plan) -> Option<io::Result<()>> {
+            if !self.ranks {
+                return None;
+            }
+            self.plans.push(p.clone());
+            Some(if self.rank_fail {
+                Err(io::Error::other("helper absent"))
+            } else {
+                self.lease = (!p.fallback.is_empty()).then_some(p);
+                Ok(())
+            })
+        }
+    }
+    fn fixture() -> (tempfile::TempDir, RouteGuard<Fake>) {
+        let d = tempfile::tempdir().unwrap();
+        let services = [("iPhone", "en7"), ("Wi-Fi", "en0"), ("LAN", "en8")]
+            .iter()
+            .map(|(n, d)| Service {
+                name: (*n).into(),
+                device: (*d).into(),
+                ..Default::default()
+            })
+            .collect();
+        let g = RouteGuard::with_backend(
+            d.path().join("route.json"),
+            Fake {
+                services,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (d, g)
+    }
+    fn paths() -> Vec<RoutePath> {
+        vec![
+            RoutePath {
+                device: "en7".into(),
+                epoch: 1,
+                unusable: true,
+                ..Default::default()
+            },
+            RoutePath {
+                device: "en0".into(),
+                epoch: 1,
+                verified: true,
+                score: 1.0,
+                ..Default::default()
+            },
+            RoutePath {
+                device: "en8".into(),
+                epoch: 1,
+                verified: true,
+                score: 0.5,
+                ..Default::default()
+            },
+        ]
+    }
+    #[tokio::test]
+    async fn uncertain_primary_never_creates_rank_or_legacy_bypass() {
+        for ranks in [false, true] {
+            let (d, mut g) = fixture();
+            g.backend.ranks = ranks;
+            let mut p = paths();
+            p[0].unusable = false;
+            for native in ["en7", "en0"] {
+                g.step(&p, native).await.unwrap();
+            }
+            assert!(
+                g.backend.plans.is_empty(),
+                "uncertainty reached the rank helper"
+            );
+            assert_eq!(g.backend.writes, 0);
+            assert!(!g.status().active);
+            assert!(!d.path().join("route.json").exists());
+            for path in &mut p {
+                path.verified = false;
+            }
+            g.step(&p, "en7").await.unwrap();
+            assert!(
+                g.backend.plans.is_empty(),
+                "cold startup cleared a bridge lease"
+            );
+            assert_eq!(g.backend.writes, 0);
+        }
+    }
+    #[tokio::test]
+    async fn confirmed_failure_scopes_only_failed_nics_after_verified_fallback() {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[0].unusable = false;
+        p[2].verified = false;
+        g.step(&p, "en7").await.unwrap();
+        assert!(g.backend.plans.is_empty());
+        p[0].unusable = true;
+        g.step(&p, "en7").await.unwrap();
+        assert_eq!(
+            g.backend.plans.last().unwrap(),
+            &Plan {
+                fallback: "en0".into(),
+                failed: vec!["en7".into()]
+            }
+        );
+        assert!(g.status().active);
+        assert_eq!(g.backend.writes, 0);
+    }
+    #[tokio::test]
+    async fn acknowledged_rank_ownership_survives_uncertain_recovery_without_new_scopes() {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[2].verified = false;
+        p[2].unusable = true;
+        g.step(&p, "en7").await.unwrap();
+        let held = g.backend.plans.last().unwrap().clone();
+        assert_eq!(held.failed, vec!["en7", "en8"]);
+        for path in &mut p {
+            path.verified = false;
+            path.unusable = false;
+        }
+        g.backend.services.push(Service {
+            name: "New WAN".into(),
+            device: "en12".into(),
+            ..Default::default()
+        });
+        p.push(RoutePath {
+            device: "en12".into(),
+            ..Default::default()
+        });
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last(), Some(&held));
+        assert!(g.status().active);
+        assert!(
+            !g.backend
+                .plans
+                .last()
+                .unwrap()
+                .failed
+                .contains(&"en12".into())
+        );
+        p[0].verified = true;
+        p[2].verified = true;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+        assert!(!g.status().active);
+    }
+    #[tokio::test]
+    async fn uncertain_fallback_requires_same_known_acknowledged_epoch() {
+        for (acknowledged, current) in [(1, 2), (1, 0), (0, 1), (0, 0)] {
+            let (_, mut g) = fixture();
+            g.backend.ranks = true;
+            let mut p = paths();
+            p[1].epoch = acknowledged;
+            p[2].verified = false;
+            g.step(&p, "en7").await.unwrap();
+            assert!(g.status().active);
+            p[1].verified = false;
+            p[1].epoch = current;
+            g.step(&p, "en0").await.unwrap();
+            assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+            assert!(!g.status().active);
+            assert!(g.rank_epochs.is_empty());
+        }
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        g.step(&p, "en7").await.unwrap();
+        p[1].epoch += 1;
+        p[1].verified = false;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.status().fallback_iface, "en8");
+        assert_eq!(g.backend.plans.last().unwrap().fallback, "en8");
+    }
+    #[tokio::test]
+    async fn uncertain_failed_nic_does_not_inherit_rank_across_epoch_or_removal() {
+        for (acknowledged, current) in [(1, 2), (1, 0), (0, 1), (0, 0)] {
+            let (_, mut g) = fixture();
+            g.backend.ranks = true;
+            let mut p = paths();
+            p[0].epoch = acknowledged;
+            g.step(&p, "en7").await.unwrap();
+            assert!(g.status().active);
+            p[0].unusable = false;
+            p[0].epoch = current;
+            g.step(&p, "en0").await.unwrap();
+            assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+            assert!(!g.status().active);
+        }
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        g.step(&p, "en7").await.unwrap();
+        p.remove(0);
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+        assert!(!g.status().active);
+    }
+    #[tokio::test]
+    async fn newly_verified_rank_roles_record_their_current_epoch() {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[2].verified = false;
+        g.step(&p, "en7").await.unwrap();
+        p[1].epoch += 1;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.rank_epochs.get("en0"), Some(&2));
+        p[1].verified = false;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last().unwrap().fallback, "en0");
+        assert!(g.status().active);
+    }
+    #[tokio::test]
+    async fn cold_healthy_and_vpn_guards_leave_unowned_bridge_lease_untouched() {
+        for vpn in [false, true] {
+            let (_, mut g) = fixture();
+            g.backend.ranks = true;
+            g.backend.tunnel = vpn;
+            let bridge = Plan {
+                fallback: "en8".into(),
+                failed: vec!["en7".into()],
+            };
+            g.backend.lease = Some(bridge.clone());
+            let mut p = paths();
+            p[0].unusable = false;
+            p[0].verified = true;
+            g.step(&p, if vpn { "utun4" } else { "en0" }).await.unwrap();
+            g.close().await.unwrap();
+            assert!(g.backend.plans.is_empty());
+            assert_eq!(g.backend.lease, Some(bridge));
+        }
+    }
+    #[tokio::test]
+    async fn cold_rank_guard_still_cleans_owned_legacy_journal_when_healthy_or_vpn() {
+        for vpn in [false, true] {
+            let (d, mut g) = fixture();
+            g.step(&paths(), "en7").await.unwrap();
+            assert!(g.journal.is_some());
+            g.backend.ranks = true;
+            g.backend.tunnel = vpn;
+            let bridge = Plan {
+                fallback: "en8".into(),
+                failed: vec!["en7".into()],
+            };
+            g.backend.lease = Some(bridge.clone());
+            let mut p = paths();
+            if !vpn {
+                p[0].verified = true;
+                p[0].unusable = false;
+            }
+            g.step(&p, if vpn { "utun4" } else { "en0" }).await.unwrap();
+            assert!(g.backend.plans.is_empty());
+            assert_eq!(g.backend.lease, Some(bridge));
+            assert!(!g.status().active);
+            assert!(g.journal.is_none());
+            assert!(g.backend.routes["Wi-Fi"].is_empty());
+            assert!(!d.path().join("route.json").exists());
+        }
+    }
+    #[tokio::test]
+    async fn uncertain_primary_keeps_owned_legacy_routes_without_empty_rank_migration() {
+        let (d, mut g) = fixture();
+        g.step(&paths(), "en7").await.unwrap();
+        let mut p = paths();
+        p[0].unusable = false;
+        g.backend.ranks = true;
+        g.step(&p, "en0").await.unwrap();
+        assert!(g.status().active);
+        assert!(g.backend.plans.is_empty());
+        assert_eq!(g.backend.writes, 1);
+        assert!(d.path().join("route.json").exists());
+        p[0].verified = true;
+        g.step(&p, "en0").await.unwrap();
+        assert!(!g.status().active);
+        assert!(g.backend.routes["Wi-Fi"].is_empty());
+        assert!(!d.path().join("route.json").exists());
+    }
+    #[tokio::test]
+    async fn prepared_legacy_write_waits_for_confirmed_failure() {
+        let (_, mut g) = fixture();
+        g.backend.apply_fail = true;
+        assert!(g.step(&paths(), "en7").await.is_err());
+        assert!(g.journal.is_some());
+        g.backend.apply_fail = false;
+        let mut p = paths();
+        p[0].unusable = false;
+        g.step(&p, "en7").await.unwrap();
+        assert_eq!(g.backend.writes, 0);
+        assert!(!g.status().active);
+        assert!(!g.journal.as_ref().unwrap().applied);
+        p[0].unusable = true;
+        g.step(&p, "en7").await.unwrap();
+        assert_eq!(g.backend.writes, 1);
+        assert!(g.status().active);
+    }
+    #[tokio::test]
+    async fn uncertain_primary_does_not_reacquire_bypass_after_owned_fallback_loss() {
+        let (_, mut g) = fixture();
+        g.step(&paths(), "en7").await.unwrap();
+        let mut p = paths();
+        p[0].unusable = false;
+        p[1].verified = false;
+        p[1].unusable = true;
+        g.step(&p, "en0").await.unwrap();
+        assert!(!g.status().active);
+        assert!(g.journal.is_none());
+        assert_eq!(g.backend.writes, 2);
+        assert!(g.backend.routes["Wi-Fi"].is_empty());
+        assert!(!g.backend.routes.contains_key("LAN"));
+    }
+    #[tokio::test]
+    async fn owned_routes_restart_user_changes_and_cleanup() {
+        let (d, mut g) = fixture();
+        let user = Ipv4Route {
+            destination: "10.2.0.0".into(),
+            mask: "255.255.0.0".into(),
+            gateway: "10.0.0.2".into(),
+        };
+        g.backend.routes.insert("Wi-Fi".into(), vec![user.clone()]);
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.status().active);
+        assert_eq!(g.backend.routes["Wi-Fi"].len(), 3);
+        g.step(&paths(), "en0").await.unwrap();
+        assert_eq!(g.backend.writes, 1);
+        let mut next = RouteGuard::with_backend(d.path().join("route.json"), g.backend).unwrap();
+        let mut cold = paths();
+        cold[1].verified = false;
+        next.step(&cold, "en0").await.unwrap();
+        assert!(next.status().active);
+        next.backend
+            .routes
+            .get_mut("Wi-Fi")
+            .unwrap()
+            .push(Ipv4Route {
+                destination: "10.3.0.0".into(),
+                ..user.clone()
+            });
+        next.step(&paths(), "en0").await.unwrap();
+        assert_eq!(next.status().reason, "user_routes_changed");
+        assert_eq!(next.backend.routes["Wi-Fi"].len(), 2);
+        next.step(&paths(), "en7").await.unwrap();
+        assert!(!next.status().active);
+    }
+    #[tokio::test]
+    async fn helper_migration_best_path_provisional_and_vpn() {
+        let (_, mut g) = fixture();
+        g.step(&paths(), "en7").await.unwrap();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[2].score = 2.0;
+        g.step(&p, "en7").await.unwrap();
+        assert_eq!(g.status().fallback_iface, "en8");
+        assert!(g.backend.routes["Wi-Fi"].is_empty());
+        assert_eq!(g.backend.plans.last().unwrap().failed, vec!["en7"]);
+        p[2].verified = false;
+        p[1].verified = false;
+        g.step(&p, "en8").await.unwrap();
+        assert_eq!(g.status().fallback_iface, "en8");
+        assert!(
+            !g.backend
+                .plans
+                .last()
+                .unwrap()
+                .failed
+                .contains(&"en8".to_string())
+        );
+        p[2].unusable = true;
+        p[1].verified = true;
+        g.step(&p, "en8").await.unwrap();
+        assert_eq!(g.status().fallback_iface, "en0");
+        g.backend.tunnel = true;
+        g.step(&p, "utun4").await.unwrap();
+        assert!(!g.status().active);
+        assert_eq!(g.status().reason, "vpn_active");
+    }
+    #[tokio::test]
+    async fn cold_rank_does_not_clear_bridge_and_missing_helper_falls_back() {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[1].verified = false;
+        p[2].verified = false;
+        g.step(&p, "en0").await.unwrap();
+        assert!(g.backend.plans.is_empty());
+        g.backend.rank_fail = true;
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.status().active);
+        assert!(g.status().mechanism.is_empty());
+    }
+    #[tokio::test]
+    async fn failed_journal_write_and_readback_never_claim_protection() {
+        let (d, mut g) = fixture();
+        g.backend.no_persist = true;
+        assert!(g.step(&paths(), "en7").await.is_err());
+        assert!(!g.status().active);
+        assert!(g.journal.is_some());
+        g.backend.no_persist = false;
+        g.step(&paths(), "en7").await.unwrap();
+        g.backend.apply_fail = true;
+        assert!(g.close().await.is_err());
+        assert!(g.journal.is_some());
+        g.backend.apply_fail = false;
+        g.close().await.unwrap();
+        assert!(!d.path().join("route.json").exists());
+    }
+    #[tokio::test]
+    async fn third_path_replaces_missing_gateway_same_round() {
+        let (_, mut g) = fixture();
+        g.step(&paths(), "en7").await.unwrap();
+        g.backend.gateway_missing.push("en0".into());
+        g.step(&paths(), "en0").await.unwrap();
+        assert_eq!(g.status().fallback_iface, "en8");
+        assert!(g.backend.routes["Wi-Fi"].is_empty());
+    }
+    #[tokio::test]
+    async fn v2_null_original_journal_migrates() {
+        let (d, mut g) = fixture();
+        g.step(&paths(), "en7").await.unwrap();
+        let p = d.path().join("route.json");
+        let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        j["version"] = 2.into();
+        j["phone"] = j["failed_iface"].take();
+        j.as_object_mut().unwrap().remove("failed_iface");
+        j["original"] = serde_json::Value::Null;
+        std::fs::write(&p, serde_json::to_vec(&j).unwrap()).unwrap();
+        let mut next = RouteGuard::with_backend(p, g.backend).unwrap();
+        next.close().await.unwrap();
+        assert!(next.backend.routes["Wi-Fi"].is_empty());
+    }
+    #[test]
+    fn route_parsers_and_scoped_vpn() {
+        assert!(parse_routes("invalid").is_err());
+        assert_eq!(
+            parse_routes("There are no additional IPv4 routes on Wi-Fi.\n").unwrap(),
+            vec![]
+        );
+        assert!(!has_default_tunnel("default link#24 UCSIg utun4"));
+        assert!(has_default_tunnel("0/1 link#24 UGSc utun4"));
+        let services = parse_order(
+            "(1) iPhone\n(Hardware Port: iPhone USB, Device: en7)\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(*) Off\n(Hardware Port: USB Ethernet, Device: en8)\n",
+        );
+        assert_eq!(services.len(), 3);
+        assert_eq!(services[0].device, "en7");
+        assert!(services[0].tether());
+        assert!(services[2].disabled);
+        assert_eq!(
+            non_tether_first(&services).unwrap(),
+            vec!["Wi-Fi", "Off", "iPhone"]
+        );
+    }
+}

@@ -2,6 +2,7 @@
 # Local runtime, credentials, generated files and historical copies
 .DS_Store
 .build/
+/rust/target/
 .swiftpm/
 node_modules/
 __pycache__/

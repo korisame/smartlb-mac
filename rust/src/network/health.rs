@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const FRESHNESS: Duration = Duration::from_secs(25);
+pub(super) const FRESHNESS: Duration = crate::model::HEALTH_PROOF_FRESHNESS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Family {
     V4,

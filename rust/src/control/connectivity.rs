@@ -1,0 +1,302 @@
+//! Authenticated end-to-end HTTPS proof shared by CLI, UI and guard. Local TLS
+//! root preparation is bounded separately; DNS, TLS and payload share five seconds.
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde::Serialize;
+use std::time::{Duration, Instant};
+use tokio::sync::{OnceCell, Semaphore};
+use tokio_util::sync::CancellationToken;
+const TIMEOUT: Duration = Duration::from_secs(5);
+static DIRECT: OnceCell<reqwest::Client> = OnceCell::const_new();
+static SOCKS: OnceCell<reqwest::Client> = OnceCell::const_new();
+static PREPARE: Semaphore = Semaphore::const_new(4);
+#[derive(Clone)]
+pub struct Target {
+    pub name: String,
+    pub url: String,
+    pub body: String,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ConnectivityResult {
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+fn targets() -> Vec<Target> {
+    vec![Target { name: "cloudflare-data".into(), url: "https://speed.cloudflare.com/__down?bytes=1024".into(), body: "0".repeat(1024) }, Target { name: "google-data".into(), url: "https://www.google.com/humans.txt".into(), body: "Google is built by a large team of engineers, designers, researchers, robots, and others in many different sites across the globe. It is updated continuously, and built with more tools and technologies than we can shake a stick at. If you'd like to help us out, see careers.google.com.\n".into() }]
+}
+fn builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .pool_max_idle_per_host(0)
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
+}
+async fn client(proxy: bool) -> Result<reqwest::Client, String> {
+    let cache = if proxy { &SOCKS } else { &DIRECT };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        cache.get_or_try_init(|| async move {
+            let permit = PREPARE.acquire().await.map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut b = builder();
+                if proxy {
+                    b = b.proxy(
+                        reqwest::Proxy::all("socks5h://127.0.0.1:1080")
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                b.build().map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }),
+    )
+    .await
+    .map_err(|_| "local TLS preparation deadline exceeded".to_string())?
+    .cloned()
+}
+pub async fn check(proxy: bool, cancellation: CancellationToken) -> ConnectivityResult {
+    let start = Instant::now();
+    let prepared = tokio::select! { _ = cancellation.cancelled() => Err("cancelled".into()), c = client(proxy) => c };
+    match prepared {
+        Ok(client) => check_with_client(client, targets(), cancellation).await,
+        Err(e) => ConnectivityResult {
+            failures: vec![e],
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.,
+            ..ConnectivityResult::default()
+        },
+    }
+}
+async fn payload(client: reqwest::Client, target: &Target) -> Result<(), String> {
+    if target.body.is_empty() || target.body.len() > 4096 {
+        return Err("missing or oversized payload contract".into());
+    }
+    let mut url = url::Url::parse(&target.url).map_err(|e| e.to_string())?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("HTTPS target required".into());
+    }
+    url.query_pairs_mut()
+        .append_pair("smartlb", &uuid::Uuid::new_v4().simple().to_string());
+    let mut response = client
+        .get(url)
+        .header("Cache-Control", "no-cache, no-store")
+        .header("Accept-Encoding", "identity")
+        .header("User-Agent", "smartlb-connectivity/1")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > target.body.len() {
+            return Err("unexpected HTTPS payload".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes != target.body.as_bytes() {
+        return Err("unexpected HTTPS payload".into());
+    }
+    Ok(())
+}
+async fn check_with_client(
+    client: reqwest::Client,
+    targets: Vec<Target>,
+    cancel: CancellationToken,
+) -> ConnectivityResult {
+    check_with_budget(client, targets, cancel, TIMEOUT).await
+}
+async fn check_with_budget(
+    client: reqwest::Client,
+    targets: Vec<Target>,
+    cancel: CancellationToken,
+    budget: Duration,
+) -> ConnectivityResult {
+    let start = Instant::now();
+    let mut out = ConnectivityResult::default();
+    if targets.is_empty() {
+        out.failures.push("no connectivity targets".into());
+        return out;
+    }
+    let mut checks = FuturesUnordered::new();
+    for target in targets {
+        let c = client.clone();
+        checks.push(async move {
+            let r = payload(c, &target).await;
+            (target.name, r)
+        });
+    }
+    let deadline = tokio::time::sleep(budget);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => { out.failures.push("cancelled".into()); break; },
+            _ = &mut deadline => { out.failures.push("connectivity deadline exceeded".into()); break; },
+            next = checks.next() => match next { None => break, Some((name,Ok(()))) => { out.reachable=true; out.target=name; out.failures.clear(); break; }, Some((name,Err(e))) => out.failures.push(format!("{name}: {e}")) }
+        }
+    }
+    out.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
+    out
+}
+pub async fn captive_state() -> &'static str {
+    // This diagnostic is HTTP only; it must not pay for a Keychain/TLS root
+    // lookup before its independent three-second captive-portal budget.
+    let Ok(client) = builder().tls_built_in_native_certs(false).build() else {
+        return "offline";
+    };
+    let future = async {
+        let mut response = client
+            .get("http://captive.apple.com/hotspot-detect.html")
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Some(false);
+        }
+        let mut body = vec![];
+        while let Some(chunk) = response.chunk().await.ok()? {
+            let available = 2048usize.saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..available.min(chunk.len())]);
+            if body.len() >= 2048 {
+                break;
+            }
+        }
+        Some(String::from_utf8_lossy(&body).contains("Success"))
+    };
+    match tokio::time::timeout(Duration::from_secs(3), future).await {
+        Ok(Some(true)) => "open",
+        Ok(Some(false)) => "captive",
+        _ => "offline",
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    async fn fixture(
+        response: Vec<u8>,
+        trusted: bool,
+    ) -> (reqwest::Client, Target, tokio::task::JoinHandle<()>) {
+        fixture_with_stall(response, trusted, Duration::ZERO).await
+    }
+    async fn fixture_with_stall(
+        response: Vec<u8>,
+        trusted: bool,
+        stall: Duration,
+    ) -> (reqwest::Client, Target, tokio::task::JoinHandle<()>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_cert = cert.cert.der().clone();
+        let key = tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
+            cert.signing_key.serialize_der(),
+        );
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![server_cert.clone()], key.into())
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            if let Ok(mut tls) = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(tcp)
+                .await
+            {
+                let mut req = [0; 2048];
+                let _ = tls.read(&mut req).await;
+                let _ = tls.write_all(&response).await;
+                tokio::time::sleep(stall).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        let mut b = builder().tls_built_in_native_certs(false);
+        if trusted {
+            b = b.add_root_certificate(
+                reqwest::Certificate::from_der(server_cert.as_ref()).unwrap(),
+            );
+        }
+        (
+            b.build().unwrap(),
+            Target {
+                name: "local".into(),
+                url: format!("https://localhost:{}/proof", address.port()),
+                body: "proof".into(),
+            },
+            task,
+        )
+    }
+    #[tokio::test]
+    async fn complete_authenticated_payload_required() {
+        for (status, body, trusted, reachable) in [
+            ("200 OK", "proof", true, true),
+            ("200 OK", "proo", true, false),
+            ("200 OK", "proof-extra", true, false),
+            ("302 Found", "proof", true, false),
+            ("200 OK", "proof", false, false),
+        ] {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes();
+            let (c, t, task) = fixture(response, trusted).await;
+            let result = check_with_client(c, vec![t], CancellationToken::new()).await;
+            assert_eq!(
+                result.reachable, reachable,
+                "{status} {body} trusted={trusted}"
+            );
+            task.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn truncated_content_length_and_cancel_are_not_success() {
+        let (c, t, task) = fixture(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nproof".to_vec(),
+            true,
+        )
+        .await;
+        assert!(
+            !check_with_client(c, vec![t], CancellationToken::new())
+                .await
+                .reachable
+        );
+        task.await.unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let (c, t, task) = fixture(vec![], true).await;
+        assert!(!check_with_client(c, vec![t], token).await.reachable);
+        task.abort();
+    }
+    #[tokio::test]
+    async fn complete_body_shares_the_total_deadline() {
+        assert_eq!(TIMEOUT, Duration::from_secs(5));
+        let (client, target, task) = fixture_with_stall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\npro".to_vec(),
+            true,
+            Duration::from_secs(5),
+        )
+        .await;
+        let start = Instant::now();
+        let result = check_with_budget(
+            client,
+            vec![target],
+            CancellationToken::new(),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(!result.reachable);
+        assert!(result.failures.iter().any(|s| s.contains("deadline")));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        task.abort();
+    }
+}

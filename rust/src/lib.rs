@@ -1,10 +1,14 @@
 pub mod api;
+pub mod control;
 pub mod dns;
 pub mod download;
 pub mod model;
+pub mod native;
 pub mod network;
 pub mod platform;
 pub mod proxy;
 pub mod rules;
 pub mod telemetry;
 mod traffic;
+#[cfg(all(target_os = "macos", feature = "native-ui"))]
+pub mod ui;

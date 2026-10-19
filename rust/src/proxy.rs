@@ -539,10 +539,10 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         let mut sent = 0;
         while sent < n {
-            if !network.can_transfer(iface) {
+            if !network.can_continue_stream(iface) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "path epoch or budget no longer admitted",
+                    "established stream interface epoch or budget no longer valid",
                 ));
             }
             let written = write.write(&buffer[sent..n]).await?;
@@ -815,7 +815,22 @@ mod tests {
     fn fixture(
         ifaces: Vec<Interface>,
     ) -> (tempfile::TempDir, Arc<Network>, Arc<Telemetry>, Arc<Server>) {
+        fixture_with_cap(ifaces, None)
+    }
+    fn fixture_with_cap(
+        ifaces: Vec<Interface>,
+        cap: Option<(&str, u64)>,
+    ) -> (tempfile::TempDir, Arc<Network>, Arc<Telemetry>, Arc<Server>) {
         let dir = tempfile::tempdir().unwrap();
+        if let Some((name, bytes)) = cap {
+            let caps = std::collections::BTreeMap::from([(name.to_owned(), bytes)]);
+            let usage = serde_json::json!({"month": chrono::Local::now().format("%Y-%m").to_string(), "used": {}, "caps": caps});
+            std::fs::write(
+                dir.path().join("usage.json"),
+                serde_json::to_vec(&usage).unwrap(),
+            )
+            .unwrap();
+        }
         let mut config = crate::model::NetworkConfig::new(dir.path().into());
         config.fixed_interfaces = Some(ifaces);
         config.allow_loopback_tests = true;
@@ -906,6 +921,96 @@ mod tests {
             assert_eq!(snapshot["down_bytes"], expected.len() as u64);
             assert_eq!(snapshot["failures"], 0);
         }
+    }
+    #[tokio::test]
+    async fn established_relay_survives_quarantine_while_new_admission_is_denied() {
+        use sha2::{Digest, Sha256};
+        let (_dir, network, stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, task) = establish(
+            server,
+            backend.local_addr().unwrap(),
+            CancellationToken::new(),
+        )
+        .await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        let iface = network.interfaces().remove(0);
+        client.write_all(b"ready").await.unwrap();
+        let mut ready = [0; 5];
+        upstream.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+        network.failed(
+            &iface,
+            "independent-proof.example",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        assert_eq!(network.snapshot()[0].health, "quarantined");
+        assert!(!network.can_transfer(&iface));
+        assert!(
+            network
+                .acquire_for("balanced", FlowDirection::Unknown, &[])
+                .is_none()
+        );
+        let uploaded = vec![0x6cu8; 384 * 1024 + 19];
+        let downloaded = vec![0xa7u8; 256 * 1024 + 7];
+        let upload_hash = Sha256::digest(&uploaded);
+        let download_hash = Sha256::digest(&downloaded);
+        let backend_task = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            upstream.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(Sha256::digest(bytes), upload_hash);
+            upstream.write_all(&downloaded).await.unwrap();
+            upstream.shutdown().await.unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            client.write_all(&uploaded).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(Sha256::digest(bytes), download_hash);
+            backend_task.await.unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(network.snapshot()[0].active_flows, 0);
+        assert!(
+            network
+                .acquire_for("balanced", FlowDirection::Unknown, &[])
+                .is_none()
+        );
+        assert_eq!(stats.snapshot()["up_bytes"], uploaded.len() as u64 + 5);
+    }
+    #[tokio::test]
+    async fn established_relay_still_cuts_off_at_the_monthly_quota() {
+        let (_dir, network, _stats, server) =
+            fixture_with_cap(vec![loopback_iface("fixture")], Some(("fixture", 1)));
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, task) = establish(
+            server,
+            backend.local_addr().unwrap(),
+            CancellationToken::new(),
+        )
+        .await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        let iface = network.interfaces().remove(0);
+        network.add_bytes(&iface, 1, 0);
+        client.write_all(b"over quota").await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), upstream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(network.snapshot()[0].used_bytes, 1);
+        assert_eq!(network.snapshot()[0].active_flows, 0);
     }
     #[tokio::test]
     async fn generic_tcp_transfers_use_both_paths_automatically_and_learn_upload() {
