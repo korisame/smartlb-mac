@@ -14,8 +14,8 @@ import (
 type Budget struct {
 	mu     sync.Mutex
 	month  string
-	used   map[string]int64   // iface -> bytes this month
-	caps   map[string]int64   // iface -> monthly cap bytes (0 = unlimited)
+	used   map[string]int64 // iface -> bytes this month
+	caps   map[string]int64 // iface -> monthly cap bytes (0 = unlimited)
 	path   string
 	nowKey func() string
 }
@@ -31,10 +31,15 @@ func New(monthKey func() string) *Budget {
 	if home == "" {
 		home = "/tmp"
 	}
+	return NewAtPath(monthKey, filepath.Join(home, ".config", "smartlb", "usage.json"))
+}
+
+// NewAtPath isolates state for controlled fixtures without changing HOME.
+func NewAtPath(monthKey func() string, path string) *Budget {
 	b := &Budget{
 		used:   map[string]int64{},
 		caps:   map[string]int64{},
-		path:   filepath.Join(home, ".config", "smartlb", "usage.json"),
+		path:   path,
 		nowKey: monthKey,
 	}
 	b.load()

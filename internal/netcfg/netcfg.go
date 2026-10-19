@@ -19,8 +19,10 @@
 package netcfg
 
 import (
+	"context"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Service is one entry of the macOS network service order.
@@ -147,7 +149,24 @@ func EnsureNonTetherFirst() ([]string, error) {
 // al telefono spiegava in una riga sia il DNS avvelenato sia il traffico non
 // proxato che spariva.
 func DefaultRouteIface() string {
-	out, err := exec.Command("/sbin/route", "-n", "get", "default").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return DefaultRouteIfaceContext(ctx)
+}
+
+// DefaultRouteIfaceContext reads the default route within the caller's lifetime.
+// A failed or cancelled lookup is unknown, represented by the existing empty value.
+func DefaultRouteIfaceContext(ctx context.Context) string {
+	return defaultRouteIfaceCommand(ctx, "/sbin/route", "-n", "get", "default")
+}
+
+// The command is explicit so controlled fixtures can exercise cancellation
+// without running a route tool or replacing a shared package-level variable.
+func defaultRouteIfaceCommand(ctx context.Context, path string, args ...string) string {
+	cmd := exec.CommandContext(ctx, path, args...)
+	// Also bound pipe draining if a misbehaving command leaves stdout inherited.
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

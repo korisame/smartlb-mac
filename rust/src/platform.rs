@@ -1,0 +1,590 @@
+//! Read-only discovery and explicitly scoped sockets. This module never changes
+//! routes, DNS, interface state or the system proxy.
+use crate::model::Interface;
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString},
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::fd::{AsRawFd, RawFd},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpSocket, TcpStream},
+    process::Command,
+    time::timeout,
+};
+
+/// Build native TLS clients away from Tokio workers. A cancelled waiter cannot
+/// release the permit while certificate/Keychain work still owns its thread.
+pub async fn build_http_client(builder: reqwest::ClientBuilder) -> io::Result<reqwest::Client> {
+    build_on_blocking(move || builder.build().map_err(io::Error::other)).await
+}
+async fn build_on_blocking<F, T>(build: F) -> io::Result<T>
+where
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    static BUILDERS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = BUILDERS
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        build()
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+pub fn bind_socket(fd: RawFd, index: u32, ipv6: bool) -> io::Result<()> {
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface index must be nonzero",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (level, option) = if ipv6 {
+            (libc::IPPROTO_IPV6, 125)
+        } else {
+            (libc::IPPROTO_IP, 25)
+        };
+        let value = index as libc::c_uint;
+        // SAFETY: the descriptor is borrowed, never closed here. `value` is a
+        // live, aligned c_uint and the supplied size matches it; setsockopt
+        // copies these bytes synchronously and retains no pointer to the stack.
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                option,
+                (&value as *const libc::c_uint).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ipv6;
+        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+        // SAFETY: this writable c_char buffer has IF_NAMESIZE bytes, as required
+        // by if_indextoname, and remains live for the complete synchronous call.
+        if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful if_indextoname wrote a NUL-terminated name within
+        // the live IF_NAMESIZE buffer; its storage has not been modified.
+        let bytes = unsafe { CStr::from_ptr(name.as_ptr()) }.to_bytes_with_nul();
+        // SAFETY: the borrowed descriptor is not closed here and `bytes` is a
+        // live NUL-terminated interface name. Its exact byte length is passed;
+        // setsockopt copies the buffer synchronously and cannot retain it.
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                bytes.as_ptr().cast(),
+                bytes.len() as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (fd, ipv6);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interface socket binding unsupported",
+        ))
+    }
+}
+
+pub async fn connect_bound(
+    iface: &Interface,
+    mut addr: SocketAddr,
+    deadline: Duration,
+) -> io::Result<TcpStream> {
+    let name = CString::new(iface.name.as_str())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    // Refuse a recycled name/index rather than connecting on a different NIC.
+    let controlled_alias = iface.network == "smartlb-controlled-loopback"
+        && addr.ip().is_loopback()
+        && (iface
+            .ipv4
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+            || iface
+                .ipv6
+                .iter()
+                .filter_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
+                .any(|ip| ip.is_loopback()));
+    // SAFETY: CString owns a valid NUL-terminated name through this call;
+    // if_nametoindex only reads it and retains no pointer.
+    if !controlled_alias && unsafe { libc::if_nametoindex(name.as_ptr()) } != iface.index {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    let socket = if addr.is_ipv6() {
+        TcpSocket::new_v6()?
+    } else {
+        TcpSocket::new_v4()?
+    };
+    bind_socket(socket.as_raw_fd(), iface.index, addr.is_ipv6())?;
+    let source = if addr.is_ipv4() {
+        iface.ipv4.parse::<IpAddr>().ok()
+    } else {
+        iface
+            .ipv6
+            .iter()
+            .filter_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
+            .find(|ip| matches!(ip, IpAddr::V6(v6) if !v6.is_unicast_link_local()))
+    };
+    if let Some(source) = source {
+        socket.bind(SocketAddr::new(source, 0))?;
+    }
+    if let SocketAddr::V6(v6) = &mut addr
+        && v6.ip().is_unicast_link_local()
+        && v6.scope_id() == 0
+    {
+        v6.set_scope_id(iface.index);
+    }
+    timeout(deadline, socket.connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bound connect timeout"))?
+}
+
+#[derive(Default)]
+struct Addresses {
+    index: u32,
+    v4: Vec<Ipv4Addr>,
+    v6: Vec<Ipv6Addr>,
+    masks: Vec<String>,
+    flags: u32,
+}
+
+fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
+    let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `first` is a valid writable output pointer. On success libc owns
+    // the returned list and its address/name storage until the single matching
+    // freeifaddrs below; this function does not await or expose those pointers.
+    if unsafe { libc::getifaddrs(&mut first) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out: BTreeMap<String, Addresses> = BTreeMap::new();
+    let mut cur = first;
+    while !cur.is_null() {
+        // SAFETY: cur is a non-null node obtained from this still-live list;
+        // following ifa_next preserves the allocation and alignment guarantee.
+        let i = unsafe { &*cur };
+        if !i.ifa_addr.is_null()
+            && i.ifa_flags & libc::IFF_UP as u32 != 0
+            && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
+        {
+            // SAFETY: each getifaddrs node supplies a valid NUL-terminated
+            // ifa_name that remains allocated until freeifaddrs below.
+            let name = unsafe { CStr::from_ptr(i.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            // SAFETY: the same live, NUL-terminated libc name is read only for
+            // the duration of this call; if_nametoindex retains no pointer.
+            let index = unsafe { libc::if_nametoindex(i.ifa_name) };
+            let entry = out.entry(name).or_default();
+            entry.index = index;
+            entry.flags = i.ifa_flags & (libc::IFF_RUNNING | libc::IFF_UP) as u32;
+            // SAFETY: ifa_addr was checked non-null and points to libc-owned,
+            // aligned sockaddr storage live for the whole list traversal.
+            let family = unsafe { (*i.ifa_addr).sa_family as i32 };
+            if !i.ifa_netmask.is_null() {
+                if family == libc::AF_INET {
+                    // SAFETY: getifaddrs supplies a netmask compatible with
+                    // this AF_INET address in aligned sockaddr_in storage;
+                    // the non-null allocation stays live until freeifaddrs.
+                    let mask = unsafe { &*i.ifa_netmask.cast::<libc::sockaddr_in>() };
+                    entry.masks.push(format!(
+                        "v4mask={}",
+                        Ipv4Addr::from(mask.sin_addr.s_addr.to_ne_bytes())
+                    ));
+                } else if family == libc::AF_INET6 {
+                    // SAFETY: the associated AF_INET6 netmask has correctly
+                    // aligned sockaddr_in6 storage owned by this live list;
+                    // ifa_netmask was checked non-null above.
+                    let mask = unsafe { &*i.ifa_netmask.cast::<libc::sockaddr_in6>() };
+                    entry
+                        .masks
+                        .push(format!("v6mask={}", Ipv6Addr::from(mask.sin6_addr.s6_addr)));
+                }
+            }
+
+            if family == libc::AF_INET {
+                // SAFETY: the checked AF_INET discriminator identifies a full,
+                // aligned sockaddr_in in the live libc address allocation.
+                let sa = unsafe { &*i.ifa_addr.cast::<libc::sockaddr_in>() };
+                let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
+                if !ip.is_unspecified() && !ip.is_link_local() && !ip.is_loopback() {
+                    entry.v4.push(ip);
+                }
+            } else if family == libc::AF_INET6 {
+                // SAFETY: the checked AF_INET6 discriminator identifies a full,
+                // aligned sockaddr_in6 in the live libc address allocation.
+                let sa = unsafe { &*i.ifa_addr.cast::<libc::sockaddr_in6>() };
+                let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+                    entry.v6.push(ip);
+                }
+            }
+        }
+        cur = i.ifa_next;
+    }
+    // SAFETY: first is exactly the head returned by successful getifaddrs,
+    // freed once after the final use of every borrowed node/name/address.
+    unsafe {
+        libc::freeifaddrs(first);
+    }
+    for a in out.values_mut() {
+        a.masks.sort();
+        a.masks.dedup();
+        a.v4.sort();
+        a.v4.dedup();
+        a.v6.sort();
+        a.v6.dedup();
+    }
+    Ok(out)
+}
+
+async fn read_command(command: &str, args: &[&str]) -> io::Result<String> {
+    let output = timeout(
+        Duration::from_secs(2),
+        Command::new(command).args(args).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "discovery command timeout"))??;
+    if !output.status.success() {
+        return Err(io::Error::other("discovery command unsuccessful"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn hardware_ports(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut port = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(p) = line.strip_prefix("Hardware Port:") {
+            port = p.trim();
+        }
+        if let Some(name) = line.strip_prefix("Device:")
+            && !port.is_empty()
+        {
+            out.insert(name.trim().to_owned(), port.to_owned());
+        }
+    }
+    out
+}
+
+/// Each resolver block is attributed only to its actual interface. Unscoped
+/// resolvers are retained as a bounded fallback by the DNS module, not silently
+/// advertised as a DHCP resolver of every NIC.
+fn scoped_dns(text: &str) -> BTreeMap<u32, Vec<String>> {
+    let mut out: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut index = None;
+    let mut servers = Vec::new();
+    let flush =
+        |index: Option<u32>, servers: &mut Vec<String>, out: &mut BTreeMap<u32, Vec<String>>| {
+            if let Some(index) = index {
+                out.entry(index).or_default().append(servers);
+            } else {
+                servers.clear();
+            }
+        };
+    for line in text
+        .lines()
+        .map(str::trim)
+        .chain(std::iter::once("resolver #end"))
+    {
+        if line.starts_with("resolver #") || line.starts_with("DNS configuration") {
+            flush(index, &mut servers, &mut out);
+            index = None;
+        } else if line.starts_with("if_index") {
+            index = line
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse().ok());
+        } else if line.starts_with("nameserver[")
+            && let Some(value) = line.split_once(':').map(|(_, s)| s.trim())
+            && value
+                .split('%')
+                .next()
+                .is_some_and(|v| v.parse::<IpAddr>().is_ok())
+        {
+            servers.push(value.to_owned());
+        }
+    }
+    for servers in out.values_mut() {
+        servers.sort();
+        servers.dedup();
+    }
+    out
+}
+
+fn gateway(text: &str) -> String {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("gateway:").map(str::trim))
+        .unwrap_or("")
+        .to_owned()
+}
+fn network_summary(text: &str) -> String {
+    // Address/DHCP changes, BSSID and SSID matter even when the IP is reused.
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            [
+                "SSID :",
+                "BSSID :",
+                "Router :",
+                "ServerIdentifier :",
+                "NetworkID :",
+            ]
+            .iter()
+            .any(|key| l.starts_with(key))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+pub async fn discover() -> io::Result<Vec<Interface>> {
+    let addrs = addresses()?;
+    #[cfg(target_os = "macos")]
+    {
+        let (ports, dns) = tokio::join!(
+            read_command("/usr/sbin/networksetup", &["-listallhardwareports"]),
+            read_command("/usr/sbin/scutil", &["--dns"])
+        );
+        let ports = hardware_ports(&ports?);
+        let dns = scoped_dns(&dns?);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (name, a) in addrs {
+            let Some(port) = ports.get(&name).cloned() else {
+                continue;
+            };
+            if a.index == 0
+                || (a.v4.is_empty() && a.v6.iter().all(Ipv6Addr::is_unicast_link_local))
+                || is_virtual(&name)
+            {
+                continue;
+            }
+            let resolvers = dns.get(&a.index).cloned().unwrap_or_default();
+            tasks.spawn(async move {
+                let v4_args = ["-n", "get", "-ifscope", &name, "default"];
+                let v6_args = ["-n", "get", "-inet6", "-ifscope", &name, "default"];
+                let summary_args = ["getsummary", &name];
+                let (v4, v6, summary) = tokio::join!(
+                    read_command("/sbin/route", &v4_args),
+                    read_command("/sbin/route", &v6_args),
+                    read_command("/usr/sbin/ipconfig", &summary_args)
+                );
+                let v4 = gateway(&v4.unwrap_or_default());
+                let v6 = gateway(&v6.unwrap_or_default());
+                let gateway = match (v4.is_empty(), v6.is_empty()) {
+                    (false, false) => format!("v4={v4};v6={v6}"),
+                    (false, true) => v4,
+                    _ => v6,
+                };
+                let cellular = port.to_lowercase().contains("iphone")
+                    || port.to_lowercase().contains("cellular")
+                    || port.to_lowercase().contains("android")
+                    || port.to_lowercase().contains("ipad")
+                    || port.to_lowercase().contains("bluetooth pan")
+                    || port.to_lowercase().contains("modem");
+                let extra_v4 =
+                    a.v4.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                Interface {
+                    name,
+                    hardware_port: port,
+                    index: a.index,
+                    ipv4: a.v4.first().map(ToString::to_string).unwrap_or_default(),
+                    ipv6: a.v6.iter().map(ToString::to_string).collect(),
+                    gateway,
+                    dns: resolvers,
+                    network: format!(
+                        "{};ipv4={extra_v4};{};link_flags={}",
+                        network_summary(&summary.unwrap_or_default()),
+                        a.masks.join(";"),
+                        a.flags
+                    ),
+                    epoch: 0,
+                    cellular,
+                }
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            out.push(result.map_err(io::Error::other)?);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = addrs;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "physical discovery requires macOS; use explicit fixed loopback fixtures",
+        ))
+    }
+}
+
+fn is_virtual(name: &str) -> bool {
+    [
+        "lo", "utun", "awdl", "llw", "anpi", "ap", "bridge", "gif", "stf", "vmnet", "vboxnet",
+        "ipsec", "ppp",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resolver_blocks_remain_scoped() {
+        let dns = scoped_dns(
+            "resolver #1\n nameserver[0] : 9.9.9.9\nresolver #2\n nameserver[0] : 192.168.1.1\n if_index : 4 (en0)\nresolver #3\n if_index : 9 (en7)\n nameserver[0] : fe80::1%en7\n",
+        );
+        assert_eq!(dns[&4], ["192.168.1.1"]);
+        assert_eq!(dns[&9], ["fe80::1%en7"]);
+        assert_eq!(dns.len(), 2);
+    }
+    #[tokio::test]
+    async fn nonexistent_interface_never_falls_back() {
+        let i = Interface {
+            name: "smartlb-missing".into(),
+            hardware_port: "fixture".into(),
+            index: u32::MAX,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: "".into(),
+            dns: vec![],
+            network: "".into(),
+            epoch: 1,
+            cellular: false,
+        };
+        assert!(
+            connect_bound(
+                &i,
+                "127.0.0.1:9".parse().unwrap(),
+                Duration::from_millis(100)
+            )
+            .await
+            .is_err()
+        );
+        assert!(bind_socket(-1, 0, false).is_err());
+    }
+    #[tokio::test]
+    async fn explicit_loopback_alias_binds_real_index_for_both_families() {
+        #[cfg(target_os = "macos")]
+        let name = "lo0";
+        #[cfg(target_os = "linux")]
+        let name = "lo";
+        // SAFETY: the temporary CString remains live through this complete
+        // expression; if_nametoindex reads the NUL-terminated name synchronously.
+        let index = unsafe { libc::if_nametoindex(CString::new(name).unwrap().as_ptr()) };
+        assert!(index > 0);
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let iface = Interface {
+                name: "controlled-alias".into(),
+                hardware_port: "fixture".into(),
+                index,
+                ipv4: if addr.is_ipv4() {
+                    "127.0.0.1".into()
+                } else {
+                    String::new()
+                },
+                ipv6: if addr.is_ipv6() {
+                    vec!["::1".into()]
+                } else {
+                    vec![]
+                },
+                gateway: String::new(),
+                dns: vec![],
+                network: "smartlb-controlled-loopback".into(),
+                epoch: 1,
+                cellular: false,
+            };
+            let stream = connect_bound(&iface, addr, Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), addr);
+            let (_, remote) = listener.accept().await.unwrap();
+            assert!(remote.ip().is_loopback());
+        }
+    }
+    #[tokio::test]
+    async fn cancelled_tls_build_waiters_keep_blocking_capacity_reserved_until_actual_completion() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let gate = Arc::new(AtomicBool::new(false));
+        let _release = Release(gate.clone());
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            let started = started.clone();
+            tasks.push(tokio::spawn(build_on_blocking(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                while !gate.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(())
+            })));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while started.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        let replacement = {
+            let started = started.clone();
+            tokio::spawn(build_on_blocking(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let before_release = started.load(Ordering::SeqCst);
+        gate.store(true, Ordering::SeqCst);
+        replacement.await.unwrap().unwrap();
+        assert_eq!(before_release, 4);
+        assert_eq!(started.load(Ordering::SeqCst), 5);
+    }
+}

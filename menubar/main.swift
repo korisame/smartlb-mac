@@ -31,7 +31,17 @@ struct IfaceStatus: Codable {
     let quarantined: Bool?
     let standby: Bool?
     let health: String?
+    let ipv4_health: String?
+    let ipv6_health: String?
+    let ipv4_probe_error: String?
+    let ipv6_probe_error: String?
     let sample_age_ms: Int?
+    let proof_age_ms: Int?
+    let reason: String?
+    let bandwidth_known: Bool?
+    let bulk_eligible: Bool?
+    let eligible: Bool?
+    let retry_after_ms: Int?
     // share_pct: quota storica delle SCELTE di policy (non necessariamente il
     // socket poi davvero stabilito). Vedi bytes_share_pct/conn_share_pct.
     let share_pct: Double?
@@ -68,8 +78,11 @@ struct Status: Codable {
     // previous activeIfaces count kept SOCKS on just because en0 still existed
     // during a DHCP roam, even though it had already measured 100% loss.
     var usableIfaces: [IfaceStatus] {
-        activeIfaces.filter { $0.samples >= 3 && $0.loss < 0.45 && !($0.quarantined ?? false)
-            && ($0.sample_age_ms == nil || (0...4000).contains($0.sample_age_ms!)) }
+        activeIfaces.filter { link in
+            if let bulk = link.bulk_eligible { return bulk && !(link.quarantined ?? false) }
+            return link.samples >= 3 && link.loss < 0.45 && !(link.quarantined ?? false)
+                && (link.sample_age_ms == nil || (0...4000).contains(link.sample_age_ms!))
+        }
     }
 }
 
@@ -349,6 +362,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     var captiveWiFiPending = false
     let networkQueue = DispatchQueue(label: "com.shaun.smartlb.network-control", qos: .utility)
     var evaluating = false
+    var downloadsController: SLBDownloadsWindowController?
     var timer: Timer?
     var hbTimer: Timer?
     /// Quando il proxy e' stato acceso o spento l'ultima volta: alimenta
@@ -401,7 +415,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             onAutoLoginChanged: { [weak self] value in self?.portalLogin.setEnabled(value) },
             onDashboard: { [weak self] in self?.openDash(NSMenuItem()) },
             onPanic: { [weak self] in self?.doPanic(NSMenuItem()) },
-            onQuit: { [weak self] in self?.quitClean(NSMenuItem()) }
+            onQuit: { [weak self] in self?.quitClean(NSMenuItem()) },
+            onDownloads: { [weak self] in self?.openDownloads() }
         ))
         panel.sizingOptions = [.preferredContentSize]
         popover.contentViewController = panel
@@ -422,7 +437,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         // Heartbeat ogni 2s: se l'app muore o si blocca, il watchdog lo rileva
         // (heartbeat non aggiornato) e spegne il proxy -> internet default.
-        hbTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        hbTimer = SLBHeartbeat.schedule { [weak self] in
             self?.writeHeartbeat()
         }
     }
@@ -659,12 +674,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         model.dnsFallback = last?.dns_fallback ?? false
         model.links = (last?.activeIfaces ?? [])
             .sorted { ($0.bw_mbps ?? 0) > ($1.bw_mbps ?? 0) }
-            .map { LinkInfo(name: $0.name, port: $0.hardware_port, ip: $0.ipv4,
-                            rtt: $0.rtt_ms, loss: $0.loss, mbps: $0.bw_mbps ?? 0,
-                            samples: $0.samples, quarantined: $0.quarantined ?? false,
-                            standby: $0.standby ?? false, health: $0.health ?? "", share: $0.share_pct ?? 0,
-                            upBytes: $0.up_bytes ?? 0, downBytes: $0.down_bytes ?? 0,
-                            bytesSharePct: $0.bytes_share_pct, connSharePct: $0.conn_share_pct) }
+            .map(\.linkInfo)
         // Totali di sessione: reali solo se almeno un'interfaccia porta la
         // telemetria byte; altrimenti restano assenti (daemon precedente).
         let haveByteTelemetry = last?.telemetry != nil
@@ -730,8 +740,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         if popover.isShown { closePanel() }
     }
 
+    @objc func openDownloads() {
+        Task { @MainActor in
+            self.closePanel()
+            if self.downloadsController == nil { self.downloadsController = SLBDownloadsWindowController(network: self.model) }
+            self.downloadsController?.present()
+        }
+    }
+
     func rebuildMenu() {
         menu.removeAllItems()
+        let downloadsItem = NSMenuItem(title: "Download con più reti…", action: #selector(openDownloads), keyEquivalent: "")
+        downloadsItem.target = self
+        menu.addItem(downloadsItem)
+        menu.addItem(.separator())
 
         let panic = NSMenuItem(title: "🚨 PANIC: ripristina internet",
                                action: #selector(doPanic(_:)), keyEquivalent: "p")
@@ -764,7 +786,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let bw = (i.bw_mbps ?? 0) > 0 ? String(format: "%.0fMbps", i.bw_mbps!) : "?"
                 var benched = String(format: " · %.0f%% traffico", i.share_pct ?? 0)
                 if i.quarantined ?? false { benched = " · IN QUARANTENA" }
-                else if i.standby ?? false { benched = " · IN RISERVA (troppo lento)" }
+                else if i.standby ?? false {
+                    benched = i.bulk_eligible == true ? " · PRONTA PER DOWNLOAD E RECUPERO" : " · IN RISERVA"
+                }
                 let it = NSMenuItem(
                     title: "\(port) · \(s.latencyLabel) \(rtt) · \(bw) · loss \(String(format: "%.0f%%", i.loss*100))\(benched)",
                     action: nil, keyEquivalent: "")
@@ -1030,6 +1054,16 @@ extension NSFont {
     }
 }
 
+if CommandLine.arguments.contains("--self-test-heartbeat") {
+    let failures = MainActor.assumeIsolated { SLBHeartbeat.selfTest() }
+    if failures.isEmpty {
+        print("main run-loop heartbeat self-test: PASS (default/eventTracking/modalPanel; blocked main stops heartbeat)")
+        exit(0)
+    }
+    fputs("main run-loop heartbeat self-test: FAIL -> \(failures.joined(separator: ", "))\n", stderr)
+    exit(1)
+}
+
 if CommandLine.arguments.contains("--self-test-network-decision")
     || CommandLine.arguments.contains("--self-test-network") {
     func signals(paths: Int = 2, daemon: Bool = true, proxy: Bool = false,
@@ -1260,6 +1294,65 @@ if CommandLine.arguments.contains("--self-test-login") {
     precondition(loginPortalURL("https://user:password@portal.example/\n302") == nil)
     precondition(loginPortalURL("https://portal.example/\n503") == nil)
     print("login URL self-test: PASS")
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--self-test-downloads") {
+    let sample = Data(#"{"id":"fixture","state":"running","url_host":"example.test","output":"/tmp/file.bin","total_bytes":100,"completed_bytes":40,"network_bytes":50,"retry_bytes":10,"speed_mbps":12.5,"per_interface":{"en0":{"completed_bytes":25,"network_bytes":30,"retry_bytes":5,"speed_mbps":8,"network_speed_mbps":9}},"error":null,"sha256":null,"transfer_mode":"parallel_ranges"}"#.utf8)
+    let job = try! JSONDecoder().decode(SLBDownloadJob.self, from: sample)
+    precondition(job.progress == 0.4 && !job.finished && job.title == "file.bin")
+    precondition(job.per_interface["en0"]?.completed_bytes == 25)
+    precondition(job.modeLabel?.contains("parallelo") == true)
+    let publishing = try! JSONDecoder().decode(SLBDownloadJob.self, from: Data(String(decoding: sample, as: UTF8.self).replacingOccurrences(of: "\"running\"", with: "\"publishing\"").utf8))
+    precondition(publishing.stateLabel == "Salvo il file verificato" && !publishing.finished)
+    let fresh = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en7","index":7,"hardware_port":"iPhone USB","ipv4":"172.20.10.3","rtt_ms":90,"loss":0,"samples":3,"sample_age_ms":5000,"proof_age_ms":5000,"bulk_eligible":true,"eligible":false,"health":"active","standby":true}]}"#.utf8))
+    precondition(fresh.usableIfaces.count == 1)
+    precondition(fresh.ifaces[0].ipv4_probe_error == nil && fresh.ifaces[0].linkInfo.probeErrorLabel == nil)
+    let failed = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en0","index":4,"hardware_port":"Wi-Fi","ipv4":"192.168.1.2","rtt_ms":0,"loss":1,"samples":3,"health":"quarantined","quarantined":true,"ipv4_health":"quarantined","ipv6_health":"suspect","ipv4_probe_error":"dns+timeout","ipv6_probe_error":"tls"}]}"#.utf8))
+    var diagnostic = failed.ifaces[0].linkInfo
+    precondition(diagnostic.probeErrorLabel == "Ultima prova fallita · IPv4: DNS non disponibile, tempo di attesa scaduto · IPv6: verifica TLS non riuscita")
+    diagnostic.health = "active"
+    diagnostic.quarantined = false
+    precondition(diagnostic.probeErrorLabel == nil) // Retained historical errors must disappear on a healthy link.
+    diagnostic.health = "probing"
+    diagnostic.ipv4Health = "active"
+    precondition(diagnostic.probeErrorLabel == "Ultima prova fallita · IPv6: verifica TLS non riuscita")
+    diagnostic.ipv6Health = "unavailable"
+    precondition(diagnostic.probeErrorLabel == nil)
+    diagnostic.ipv4Health = "suspect"
+    diagnostic.ipv4ProbeError = "https://example.invalid/private?secret=hidden"
+    precondition(diagnostic.probeErrorLabel == "Ultima prova fallita · IPv4: verifica non riuscita")
+    diagnostic.ipv4ProbeError = ""
+    precondition(diagnostic.probeErrorLabel == nil)
+    print("download UI contract self-test: PASS")
+    exit(0)
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--render-downloads"), CommandLine.arguments.count > index + 1 {
+    let output = CommandLine.arguments[index + 1]
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        let network = SLBModel()
+        network.links = [LinkInfo(name: "en0", port: "Wi-Fi", ip: "", rtt: 40, loss: 0, mbps: 110, samples: 5, health: "active"), LinkInfo(name: "en7", port: "iPhone USB", ip: "", rtt: 75, loss: 0, mbps: 65, samples: 5, health: "active")]
+        let model = SLBDownloadsModel()
+        model.url = "https://example.test/archivio.zip"
+        model.output = "/Users/example/Downloads/archivio.zip"
+        let data = Data(#"{"id":"preview","state":"running","url_host":"example.test","output":"/Users/example/Downloads/archivio.zip","total_bytes":104857600,"completed_bytes":62914560,"network_bytes":63963136,"retry_bytes":1048576,"speed_mbps":142.8,"per_interface":{"en0":{"completed_bytes":41943040,"network_bytes":42991616,"retry_bytes":1048576,"speed_mbps":95.2,"network_speed_mbps":97.5},"en7":{"completed_bytes":20971520,"network_bytes":20971520,"retry_bytes":0,"speed_mbps":47.6,"network_speed_mbps":47.6}},"error":null,"sha256":null,"transfer_mode":"parallel_ranges"}"#.utf8)
+        model.jobs = [try! JSONDecoder().decode(SLBDownloadJob.self, from: data)]
+        let view = NSHostingView(rootView: SLBDownloadsView(model: model, network: network).environment(\.colorScheme, .light).background(Color(nsColor: .windowBackgroundColor)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 720), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 660, height: 720)
+        window.layoutIfNeeded()
+        view.layoutSubtreeIfNeeded()
+        let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+        view.cacheDisplay(in: view.bounds, to: image)
+        try! image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output))
+    }
+    print("download UI preview rendered")
     exit(0)
 }
 

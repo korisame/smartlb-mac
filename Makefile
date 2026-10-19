@@ -1,8 +1,9 @@
 GO ?= /opt/homebrew/bin/go
+CARGO ?= cargo
 PWD := $(shell pwd)
 LA  := $(HOME)/Library/LaunchAgents
 
-.PHONY: all daemon ctl dl guard portal app icon clean install-agents uninstall-agents install-bin
+.PHONY: all daemon daemon-go native-supervisor ctl dl guard portal app icon clean install-agents uninstall-agents install-bin
 
 all: daemon ctl dl guard portal app
 
@@ -24,12 +25,21 @@ app: portal
 icon:
 	python3 scripts/make-icon.py menubar/SmartLB-art.png menubar/SmartLB.icns
 
-daemon:
-	$(GO) build -o bin/smartlbd ./cmd/smartlbd
+daemon: native-supervisor
+	$(CARGO) build --manifest-path rust/Cargo.toml --release --locked --bin smartlbd-rust
+	mkdir -p bin
+	cp rust/target/release/smartlbd-rust bin/smartlbd
+native-supervisor:
+	$(GO) build -o bin/smartlb-native-supervisor ./cmd/smartlb-native-supervisor
+# Retained only for comparison and rollback; production uses the Rust engine.
+daemon-go:
+	$(GO) build -o bin/smartlbd-go ./cmd/smartlbd
 ctl:
 	$(GO) build -o bin/smartlbctl ./cmd/smartlbctl
 dl:
-	$(GO) build -o bin/smartlb-dl ./cmd/smartlb-dl
+	$(CARGO) build --manifest-path rust/Cargo.toml --release --locked --bin smartlb-dl-rust
+	mkdir -p bin
+	cp rust/target/release/smartlb-dl-rust bin/smartlb-dl
 guard:
 	$(GO) build -o bin/smartlb-guard ./cmd/smartlb-guard
 
@@ -51,7 +61,7 @@ install-agents: all
 	'<plist version="1.0"><dict>' \
 	'  <key>Label</key><string>com.shaun.smartlbd</string>' \
 	'  <key>ProgramArguments</key><array>' \
-	'    <string>$(PWD)/bin/smartlbd</string><string>-print</string><string>0</string>' \
+	'    <string>$(PWD)/bin/smartlbd</string><string>--native-supervisor</string><string>$(PWD)/bin/smartlb-native-supervisor</string>' \
 	'  </array>' \
 	'  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' \
 	'  <key>StandardOutPath</key><string>/tmp/smartlbd.out.log</string>' \

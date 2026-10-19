@@ -1,0 +1,1992 @@
+//! Cancellable, interface-bound artifact downloads. Only verified ranges become progress.
+use crate::{
+    dns,
+    model::Interface,
+    network::{Network, PathLease},
+};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use reqwest::{Client, Response, StatusCode, header};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io,
+    net::{IpAddr, SocketAddr},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+const CHUNK_BYTES: u64 = 1024 * 1024;
+const ATTEMPTS: usize = 4;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_JOBS: usize = 128;
+const MAX_CLIENTS: usize = 32;
+const CLIENT_TTL: Duration = Duration::from_secs(30);
+const PATH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn default_streams() -> usize {
+    8
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRequest {
+    pub url: String,
+    pub output: String,
+    #[serde(default = "default_streams")]
+    pub streams: usize,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InterfaceProgress {
+    pub completed_bytes: u64,
+    pub network_bytes: u64,
+    pub retry_bytes: u64,
+    pub speed_mbps: f64,
+    pub network_speed_mbps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub id: String,
+    pub state: String,
+    pub url_host: String,
+    pub output: String,
+    pub total_bytes: u64,
+    pub completed_bytes: u64,
+    pub network_bytes: u64,
+    pub retry_bytes: u64,
+    pub speed_mbps: f64,
+    pub per_interface: BTreeMap<String, InterfaceProgress>,
+    pub error: Option<String>,
+    pub sha256: Option<String>,
+    pub transfer_mode: String,
+}
+
+struct Job {
+    status: Mutex<JobStatus>,
+    started: Instant,
+    ended: Mutex<Option<Instant>>,
+    cancel: CancellationToken,
+    clients: tokio::sync::Mutex<BTreeMap<ClientKey, CachedClient>>,
+    publication: Mutex<Publication>,
+}
+#[derive(PartialEq, Eq)]
+enum Publication {
+    Open,
+    Publishing,
+    Finished,
+}
+struct PreparedArtifact {
+    output: PathBuf,
+    part: PathBuf,
+    file: Option<File>,
+    cleanup: bool,
+}
+impl Drop for PreparedArtifact {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = std::fs::remove_file(&self.part);
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ClientKey {
+    name: String,
+    index: u32,
+    epoch: u64,
+    host: String,
+    port: u16,
+    families: u8,
+}
+struct CachedClient {
+    created: Instant,
+    client: Arc<tokio::sync::OnceCell<Client>>,
+}
+struct BoundClient {
+    http: Client,
+    families: u8,
+}
+impl Job {
+    fn request_cancel(&self) -> bool {
+        // This lock only arbitrates the decision. Native filesystem operations
+        // never hold it, and snapshots never acquire it.
+        let publication = self.publication.lock().unwrap();
+        if *publication != Publication::Open {
+            return false;
+        }
+        let mut status = self.status.lock().unwrap();
+        if matches!(
+            status.state.as_str(),
+            "queued" | "running" | "verifying" | "cancelling"
+        ) {
+            let fresh = !self.cancel.is_cancelled();
+            self.cancel.cancel();
+            self.clear_idle_clients();
+            status.state = "cancelling".into();
+            return fresh;
+        }
+        false
+    }
+    async fn invalidate_client(&self, iface: &Interface) {
+        self.clients
+            .lock()
+            .await
+            .retain(|key, _| key.name != iface.name);
+    }
+    fn clear_idle_clients(&self) {
+        if let Ok(mut clients) = self.clients.try_lock() {
+            clients.clear();
+        }
+    }
+    fn snapshot(&self) -> JobStatus {
+        let mut status = self.status.lock().unwrap().clone();
+        let end = self.ended.lock().unwrap().unwrap_or_else(Instant::now);
+        let seconds = end.duration_since(self.started).as_secs_f64().max(0.001);
+        status.speed_mbps = status.completed_bytes as f64 * 8.0 / seconds / 1e6;
+        for path in status.per_interface.values_mut() {
+            path.speed_mbps = path.completed_bytes as f64 * 8.0 / seconds / 1e6;
+            path.network_speed_mbps = path.network_bytes as f64 * 8.0 / seconds / 1e6;
+        }
+        status
+    }
+    fn received(&self, iface: &Interface, bytes: u64) {
+        let mut status = self.status.lock().unwrap();
+        status.network_bytes += bytes;
+        status
+            .per_interface
+            .entry(iface.name.clone())
+            .or_default()
+            .network_bytes += bytes;
+    }
+    fn retried(&self, iface: &Interface, bytes: u64) {
+        let mut status = self.status.lock().unwrap();
+        status.retry_bytes += bytes;
+        status
+            .per_interface
+            .entry(iface.name.clone())
+            .or_default()
+            .retry_bytes += bytes;
+    }
+    fn committed(&self, iface: &Interface, bytes: u64) {
+        let mut status = self.status.lock().unwrap();
+        status.completed_bytes += bytes;
+        status
+            .per_interface
+            .entry(iface.name.clone())
+            .or_default()
+            .completed_bytes += bytes;
+    }
+}
+
+pub struct DownloadManager {
+    network: Arc<Network>,
+    jobs: Mutex<JobRegistry>,
+    #[cfg(test)]
+    before_admission: Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    publication_delay: Mutex<Duration>,
+}
+struct JobRegistry {
+    accepting: bool,
+    jobs: BTreeMap<String, Arc<Job>>,
+}
+impl DownloadManager {
+    pub fn new(network: Arc<Network>) -> Arc<Self> {
+        Arc::new(Self {
+            network,
+            jobs: Mutex::new(JobRegistry {
+                accepting: true,
+                jobs: BTreeMap::new(),
+            }),
+            #[cfg(test)]
+            before_admission: Mutex::new(None),
+            #[cfg(test)]
+            publication_delay: Mutex::new(Duration::ZERO),
+        })
+    }
+    pub async fn start(
+        self: &Arc<Self>,
+        mut request: DownloadRequest,
+    ) -> Result<JobStatus, String> {
+        if !self.jobs.lock().unwrap().accepting {
+            return Err("download manager is shutting down".into());
+        }
+        let url = validate_url(&request.url, self.network.allow_loopback_tests())?;
+        if !(1..=16).contains(&request.streams) {
+            return Err("streams must be between 1 and 16".into());
+        }
+        if let Some(hash) = &mut request.sha256 {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("sha256 must contain 64 hexadecimal characters".into());
+            }
+            *hash = hash.to_ascii_lowercase();
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let requested_output = request.output.clone();
+        let file_id = id.clone();
+        let mut prepared = tokio::task::spawn_blocking(move || {
+            let output = absolute_output(&requested_output)?;
+            if output.symlink_metadata().is_ok() {
+                return Err("output already exists; choose a new filename".to_string());
+            }
+            let part = output.with_file_name(format!(
+                ".{}.{}.part",
+                output.file_name().unwrap().to_string_lossy(),
+                file_id
+            ));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&part)
+                .map_err(|_| "cannot create partial file in output directory".to_string())?;
+            Ok::<_, String>(PreparedArtifact {
+                output,
+                part,
+                file: Some(file),
+                cleanup: true,
+            })
+        })
+        .await
+        .map_err(|_| "artifact preparation task failed")??;
+        let output = prepared.output.clone();
+        let part = prepared.part.clone();
+        let job = Arc::new(Job {
+            status: Mutex::new(JobStatus {
+                id: id.clone(),
+                state: "queued".into(),
+                url_host: url.host_str().unwrap_or_default().into(),
+                output: output.to_string_lossy().into(),
+                total_bytes: 0,
+                completed_bytes: 0,
+                network_bytes: 0,
+                retry_bytes: 0,
+                speed_mbps: 0.0,
+                per_interface: BTreeMap::new(),
+                error: None,
+                sha256: None,
+                transfer_mode: "probing".into(),
+            }),
+            started: Instant::now(),
+            ended: Mutex::new(None),
+            cancel: CancellationToken::new(),
+            clients: tokio::sync::Mutex::new(BTreeMap::new()),
+            publication: Mutex::new(Publication::Open),
+        });
+        // Unit-only scheduling seam reproduces shutdown after file preparation
+        // and before admission without changing production timing or doing I/O.
+        #[cfg(test)]
+        if let Some(barrier) = self.before_admission.lock().unwrap().clone() {
+            barrier.wait();
+            barrier.wait();
+        }
+        let admission_error = {
+            let mut jobs = self.jobs.lock().unwrap();
+            // This final admission check shares the shutdown lock: even a start
+            // already preparing its file cannot escape the cancellation sweep.
+            if !jobs.accepting {
+                Some("download manager is shutting down")
+            } else if jobs.jobs.len() >= MAX_JOBS {
+                let old = jobs
+                    .jobs
+                    .iter()
+                    .filter(|(_, j)| j.ended.lock().unwrap().is_some())
+                    .min_by_key(|(_, j)| j.started)
+                    .map(|(id, _)| id.clone());
+                if let Some(old) = old {
+                    jobs.jobs.remove(&old);
+                    jobs.jobs.insert(id, job.clone());
+                    None
+                } else {
+                    Some("download queue is full")
+                }
+            } else {
+                jobs.jobs.insert(id, job.clone());
+                None
+            }
+        };
+        if let Some(error) = admission_error {
+            let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
+            return Err(error.into());
+        }
+        let file = prepared.file.take().unwrap();
+        prepared.cleanup = false;
+        let status = job.snapshot();
+        let manager = self.clone();
+        tokio::spawn(async move {
+            {
+                let mut status = job.status.lock().unwrap();
+                if !job.cancel.is_cancelled() {
+                    status.state = "running".into();
+                }
+            }
+            let result = manager
+                .execute(&job, &request, &url, Arc::new(file), &part, &output)
+                .await;
+            job.clients.lock().await.clear();
+            if result.is_err() {
+                let cleanup = part.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(cleanup)).await;
+            }
+            // Once committed, cancellation must not turn a verified published artifact into an error.
+            {
+                let mut status = job.status.lock().unwrap();
+                match result {
+                    Ok(hash) => {
+                        status.state = "completed".into();
+                        status.sha256 = Some(hash);
+                    }
+                    Err(error) => {
+                        status.state = if job.cancel.is_cancelled() {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        }
+                        .into();
+                        status.error = Some(error);
+                    }
+                }
+                *job.ended.lock().unwrap() = Some(Instant::now());
+            }
+            let network = manager.network.clone();
+            let _ = tokio::task::spawn_blocking(move || network.persist()).await;
+        });
+        Ok(status)
+    }
+    pub fn list(&self) -> Vec<JobStatus> {
+        let mut jobs: Vec<_> = self.jobs.lock().unwrap().jobs.values().cloned().collect();
+        jobs.sort_by_key(|job| job.started);
+        jobs.into_iter().map(|job| job.snapshot()).collect()
+    }
+    pub fn get(&self, id: &str) -> Option<JobStatus> {
+        let job = self.jobs.lock().unwrap().jobs.get(id).cloned();
+        job.map(|job| job.snapshot())
+    }
+    pub fn cancel(&self, id: &str) -> bool {
+        let job = self.jobs.lock().unwrap().jobs.get(id).cloned();
+        job.is_some_and(|job| job.request_cancel())
+    }
+
+    /// Permanently close admission atomically with `start` and cancel every job
+    /// whose irrevocable publication has not begun. Call before draining API
+    /// requests and persisting usage; a publishing job is drained, not cancelled.
+    pub fn close_and_cancel_all(&self) -> usize {
+        let jobs: Vec<_> = {
+            let mut registry = self.jobs.lock().unwrap();
+            registry.accepting = false;
+            registry.jobs.values().cloned().collect()
+        };
+        jobs.iter().filter(|job| job.request_cancel()).count()
+    }
+
+    async fn execute(
+        &self,
+        job: &Arc<Job>,
+        request: &DownloadRequest,
+        url: &Url,
+        file: Arc<File>,
+        part: &Path,
+        output: &Path,
+    ) -> Result<String, String> {
+        let metadata = self.probe(job, url).await?;
+        {
+            let mut status = job.status.lock().unwrap();
+            status.total_bytes = metadata.total.unwrap_or(0);
+            status.transfer_mode =
+                if metadata.ranges && (metadata.identity.is_strong() || request.sha256.is_some()) {
+                    "parallel_ranges"
+                } else if metadata.ranges {
+                    "single_stream_no_strong_validator"
+                } else {
+                    "single_stream_server_no_ranges"
+                }
+                .into();
+        }
+        if metadata.ranges && (metadata.identity.is_strong() || request.sha256.is_some()) {
+            self.parallel(job, request, url, &metadata, file.clone())
+                .await?;
+        } else {
+            self.single(job, url, &metadata, file.clone()).await?;
+        }
+        check_cancel(job)?;
+        job.status.lock().unwrap().state = "verifying".into();
+        let hash_file = file.clone();
+        let cancel = job.cancel.clone();
+        let hash = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            hash_file.sync_all().map_err(|_| "cannot sync artifact")?;
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0; 256 * 1024];
+            let mut offset = 0;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err("download cancelled".into());
+                }
+                let count = hash_file
+                    .read_at(&mut buffer, offset)
+                    .map_err(|_| "cannot hash artifact")?;
+                if count == 0 {
+                    break;
+                }
+                hash.update(&buffer[..count]);
+                offset += count as u64;
+            }
+            Ok(format!("{:x}", hash.finalize()))
+        })
+        .await
+        .map_err(|_| "artifact verification task failed")??;
+        if request
+            .sha256
+            .as_ref()
+            .is_some_and(|expected| *expected != hash)
+        {
+            return Err("SHA-256 mismatch; artifact was not committed".into());
+        }
+        {
+            let mut publication = job.publication.lock().unwrap();
+            check_cancel(job)?;
+            *publication = Publication::Publishing;
+            job.status.lock().unwrap().state = "publishing".into();
+        }
+        // Publication is the irrevocable phase: cancel returns false once it has
+        // begun. A slow native permission/filesystem call must not own an async
+        // worker or any status/registry lock used by the API.
+        let source = part.to_path_buf();
+        let destination = output.to_path_buf();
+        #[cfg(test)]
+        let delay = *self.publication_delay.lock().unwrap();
+        let result = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            std::thread::sleep(delay);
+            publish_no_replace(&source, &destination)
+        })
+        .await
+        .map_err(|_| "artifact publication task failed".to_string())?;
+        *job.publication.lock().unwrap() = Publication::Finished;
+        result.map_err(|_| "cannot commit artifact; output may already exist")?;
+        Ok(hash)
+    }
+
+    async fn probe(&self, job: &Job, url: &Url) -> Result<Metadata, String> {
+        let mut excluded = Vec::new();
+        let mut last = "no admitted healthy interface".to_string();
+        for attempt in 0..ATTEMPTS {
+            check_cancel(job)?;
+            let lease = self
+                .wait_for_path(job, &mut excluded, attempt, None)
+                .await
+                .map_err(|error| format!("{last}; {error}"))?;
+            let iface = &lease.iface;
+            let before = self.path_network_bytes(job, iface);
+            let result: Result<Metadata, String> = async {
+                let client = self.client(job, url, iface).await?;
+                let response = self
+                    .send(
+                        job,
+                        client
+                            .http
+                            .get(url.clone())
+                            .header(header::RANGE, "bytes=0-0")
+                            .header(header::ACCEPT_ENCODING, "identity"),
+                        iface,
+                        client.families,
+                    )
+                    .await?;
+                reject_redirect(&response)?;
+                if response.status() == StatusCode::OK {
+                    ensure_identity_encoding(&response)?;
+                    return Ok(Metadata {
+                        total: content_length(&response)?,
+                        identity: Identity::from_response(&response),
+                        ranges: false,
+                    });
+                }
+                if response.status() == StatusCode::RANGE_NOT_SATISFIABLE
+                    && header_text(&response, header::CONTENT_RANGE) == Some("bytes */0")
+                {
+                    return Ok(Metadata {
+                        total: Some(0),
+                        identity: Identity::from_response(&response),
+                        ranges: false,
+                    });
+                }
+                if response.status() != StatusCode::PARTIAL_CONTENT {
+                    return Err("server rejected range discovery".into());
+                }
+                ensure_identity_encoding(&response)?;
+                let (start, end, total) = parse_content_range(
+                    header_text(&response, header::CONTENT_RANGE).ok_or("missing Content-Range")?,
+                )?;
+                if start != 0 || end != 0 || total == 0 || content_length(&response)? != Some(1) {
+                    return Err("invalid discovery range or length".into());
+                }
+                let identity = Identity::from_response(&response);
+                self.read_range(job, response, iface, 1).await?;
+                Ok(Metadata {
+                    total: Some(total),
+                    identity,
+                    ranges: true,
+                })
+            }
+            .await;
+            match result {
+                Ok(metadata) => return Ok(metadata),
+                Err(error) => {
+                    self.failed_attempt(
+                        job,
+                        iface,
+                        before,
+                        url.host_str().unwrap_or_default(),
+                        &error,
+                    )
+                    .await;
+                    last = error;
+                    excluded.push(iface.name.clone());
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn choose(&self, excluded: &mut Vec<String>, attempt: usize) -> Option<PathLease> {
+        self.network
+            .acquire("bandwidth", true, excluded)
+            .or_else(|| {
+                if attempt > 0 {
+                    excluded.clear();
+                    self.network.acquire("bandwidth", true, excluded)
+                } else {
+                    None
+                }
+            })
+    }
+    async fn wait_for_path(
+        &self,
+        job: &Job,
+        excluded: &mut Vec<String>,
+        attempt: usize,
+        abort: Option<&CancellationToken>,
+    ) -> Result<PathLease, String> {
+        let deadline = tokio::time::Instant::now() + PATH_RECOVERY_TIMEOUT;
+        self.wait_for_path_until(job, excluded, attempt, abort, deadline)
+            .await
+    }
+    async fn wait_for_path_until(
+        &self,
+        job: &Job,
+        excluded: &mut Vec<String>,
+        attempt: usize,
+        abort: Option<&CancellationToken>,
+        deadline: tokio::time::Instant,
+    ) -> Result<PathLease, String> {
+        loop {
+            check_cancel(job)?;
+            if abort.is_some_and(CancellationToken::is_cancelled) {
+                return Err("download worker cancelled".into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("no healthy admitted path recovered within 30 seconds".into());
+            }
+            if let Some(lease) = self.choose(excluded, attempt) {
+                return Ok(lease);
+            }
+            let paths = self.network.snapshot();
+            if !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| path.cap_bytes > 0 && path.used_bytes >= path.cap_bytes)
+            {
+                return Err("all network paths reached their data budget".into());
+            }
+            // Waiting does not consume an HTTP retry or admit a stale epoch. A
+            // recovered path still has to pass Network.acquire before any I/O.
+            tokio::select! {
+                biased;
+                _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
+                _ = tokio::time::sleep_until(deadline) => return Err("no healthy admitted path recovered within 30 seconds".into()),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+            }
+        }
+    }
+    fn path_network_bytes(&self, job: &Job, iface: &Interface) -> u64 {
+        job.status
+            .lock()
+            .unwrap()
+            .per_interface
+            .get(&iface.name)
+            .map_or(0, |p| p.network_bytes)
+    }
+    async fn failed_attempt(
+        &self,
+        job: &Job,
+        iface: &Interface,
+        before: u64,
+        host: &str,
+        error: &str,
+    ) {
+        job.invalidate_client(iface).await;
+        // Concurrent attempts on one interface need attempt-local byte counts; callers which
+        // run parallel use their own counters instead of this discovery/single helper.
+        let bytes = self.path_network_bytes(job, iface).saturating_sub(before);
+        job.retried(iface, bytes);
+        if !job.cancel.is_cancelled() && error.starts_with("transport") {
+            self.network.failed(
+                iface,
+                host,
+                &io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "artifact transport failed",
+                ),
+            );
+        }
+    }
+
+    async fn parallel(
+        &self,
+        job: &Arc<Job>,
+        request: &DownloadRequest,
+        url: &Url,
+        metadata: &Metadata,
+        file: Arc<File>,
+    ) -> Result<(), String> {
+        let total = metadata.total.ok_or("missing range object size")?;
+        // A cursor is a bounded dynamic queue: O(worker_count) state even for huge files.
+        let cursor = Arc::new(Mutex::new(0u64));
+        let chunks = total.div_ceil(CHUNK_BYTES);
+        let worker_count = request
+            .streams
+            .min(usize::try_from(chunks).unwrap_or(usize::MAX))
+            .max(1);
+        let mut initial = Vec::new();
+        let mut excluded = Vec::new();
+        // Prime each admitted bulk path once before adding a second worker to any path.
+        for _ in 0..worker_count {
+            let lease = self.network.acquire("bandwidth", true, &excluded);
+            if let Some(lease) = lease {
+                excluded.push(lease.iface.name.clone());
+                initial.push(Some(lease));
+            } else {
+                break;
+            }
+        }
+        while initial.len() < worker_count {
+            initial.push(self.network.acquire("bandwidth", true, &[]));
+        }
+        let abort = CancellationToken::new();
+        let mut workers = FuturesUnordered::new();
+        for lease in initial {
+            let cursor = cursor.clone();
+            let file = file.clone();
+            let abort = abort.clone();
+            workers.push(async move {
+                let mut initial = lease;
+                loop {
+                    if abort.is_cancelled() {
+                        return Ok(());
+                    }
+                    check_cancel(job)?;
+                    let start = {
+                        let mut next = cursor.lock().unwrap();
+                        if *next >= total {
+                            return Ok(());
+                        }
+                        let start = *next;
+                        *next = (*next).saturating_add(CHUNK_BYTES).min(total);
+                        start
+                    };
+                    let end = start.saturating_add(CHUNK_BYTES - 1).min(total - 1);
+                    let mut last = "no admitted healthy interface".to_string();
+                    let mut excluded = Vec::new();
+                    let mut success = false;
+                    for attempt in 0..ATTEMPTS {
+                        check_cancel(job)?;
+                        if abort.is_cancelled() {
+                            return Ok(());
+                        }
+                        let lease = initial
+                            .take()
+                            .filter(|l| self.network.validate(&l.iface, true));
+                        let lease = match lease {
+                            Some(lease) => lease,
+                            None => self
+                                .wait_for_path(job, &mut excluded, attempt, Some(&abort))
+                                .await
+                                .map_err(|error| format!("{last}; {error}"))?,
+                        };
+                        let iface = &lease.iface;
+                        let started = Instant::now();
+                        let bytes_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                        let result = async {
+                            let client = self.client(job, url, iface).await?;
+                            let builder = metadata.identity.apply(
+                                client
+                                    .http
+                                    .get(url.clone())
+                                    .header(header::RANGE, format!("bytes={start}-{end}"))
+                                    .header(header::ACCEPT_ENCODING, "identity"),
+                            );
+                            let response = self.send(job, builder, iface, client.families).await?;
+                            validate_range_response(
+                                &response,
+                                start,
+                                end,
+                                total,
+                                &metadata.identity,
+                            )?;
+                            let body = self
+                                .read_range_counted(
+                                    job,
+                                    response,
+                                    iface,
+                                    end - start + 1,
+                                    &bytes_before,
+                                    Some(&abort),
+                                )
+                                .await?;
+                            if !self.network.validate(iface, true) {
+                                return Err("interface epoch, health or budget changed".into());
+                            }
+                            let length = body.len() as u64;
+                            let destination = file.clone();
+                            tokio::task::spawn_blocking(move || {
+                                write_all_at(&destination, &body, start)
+                            })
+                            .await
+                            .map_err(|_| "artifact write task failed")?
+                            .map_err(|_| "cannot write partial artifact".to_string())?;
+                            job.committed(iface, length);
+                            self.network
+                                .record_capacity(iface, length, started.elapsed());
+                            Ok::<(), String>(())
+                        }
+                        .await;
+                        match result {
+                            Ok(()) => {
+                                success = true;
+                                break;
+                            }
+                            Err(error) => {
+                                job.invalidate_client(iface).await;
+                                job.retried(
+                                    iface,
+                                    bytes_before.load(std::sync::atomic::Ordering::Relaxed),
+                                );
+                                if !job.cancel.is_cancelled()
+                                    && !abort.is_cancelled()
+                                    && error.starts_with("transport")
+                                {
+                                    self.network.failed(
+                                        iface,
+                                        url.host_str().unwrap_or_default(),
+                                        &io::Error::new(
+                                            io::ErrorKind::ConnectionAborted,
+                                            "artifact transport failed",
+                                        ),
+                                    );
+                                }
+                                last = error;
+                                excluded.push(iface.name.clone());
+                            }
+                        }
+                    }
+                    if !success {
+                        return Err(last);
+                    }
+                }
+            });
+        }
+        let mut first_error = None;
+        while let Some(result) = workers.next().await {
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+                abort.cancel();
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        if job.status.lock().unwrap().completed_bytes != total {
+            return Err("committed range total does not match object size".into());
+        }
+        Ok(())
+    }
+
+    async fn single(
+        &self,
+        job: &Job,
+        url: &Url,
+        metadata: &Metadata,
+        file: Arc<File>,
+    ) -> Result<(), String> {
+        let mut excluded = Vec::new();
+        let mut last = "no admitted healthy interface".to_string();
+        for attempt in 0..ATTEMPTS {
+            check_cancel(job)?;
+            let lease = self
+                .wait_for_path(job, &mut excluded, attempt, None)
+                .await
+                .map_err(|error| format!("{last}; {error}"))?;
+            let iface = &lease.iface;
+            let before = self.path_network_bytes(job, iface);
+            let started = Instant::now();
+            let result = async {
+                let reset = file.clone();
+                tokio::task::spawn_blocking(move || reset.set_len(0))
+                    .await
+                    .map_err(|_| "artifact reset task failed")?
+                    .map_err(|_| "cannot reset partial artifact")?;
+                let client = self.client(job, url, iface).await?;
+                let response = self
+                    .send(
+                        job,
+                        metadata.identity.apply(
+                            client
+                                .http
+                                .get(url.clone())
+                                .header(header::ACCEPT_ENCODING, "identity"),
+                        ),
+                        iface,
+                        client.families,
+                    )
+                    .await?;
+                reject_redirect(&response)?;
+                if response.status() != StatusCode::OK {
+                    return Err("server rejected complete artifact request".into());
+                }
+                ensure_identity_encoding(&response)?;
+                metadata.identity.validate(&response)?;
+                let response_length = content_length(&response)?;
+                if metadata.total.is_some()
+                    && response_length.is_some()
+                    && metadata.total != response_length
+                {
+                    return Err("complete artifact size changed".into());
+                }
+                let expected = metadata.total.or(response_length);
+                let remote = response
+                    .remote_addr()
+                    .ok_or("transport: missing bound artifact peer address")?;
+                let mut stream = response.bytes_stream();
+                let mut received = 0u64;
+                while let Some(bytes) = self
+                    .next_bytes(job, &mut stream, iface, remote, None)
+                    .await?
+                {
+                    self.account(job, iface, bytes.len() as u64);
+                    received = received
+                        .checked_add(bytes.len() as u64)
+                        .ok_or("artifact size overflow")?;
+                    if expected.is_some_and(|size| received > size) {
+                        return Err("complete artifact exceeded declared size".into());
+                    }
+                    if !self.network.validate_addr(iface, remote, true) {
+                        return Err("interface epoch, health or budget changed".into());
+                    }
+                    let destination = file.clone();
+                    let offset = received - bytes.len() as u64;
+                    tokio::task::spawn_blocking(move || write_all_at(&destination, &bytes, offset))
+                        .await
+                        .map_err(|_| "artifact write task failed")?
+                        .map_err(|_| "cannot write partial artifact")?;
+                }
+                if expected.is_some_and(|size| received != size) {
+                    return Err("complete artifact body is truncated".into());
+                }
+                if !self.network.validate_addr(iface, remote, true) {
+                    return Err("interface epoch, health or budget changed".into());
+                }
+                job.status.lock().unwrap().total_bytes = received;
+                job.committed(iface, received);
+                self.network
+                    .record_capacity(iface, received, started.elapsed());
+                Ok::<(), String>(())
+            }
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    self.failed_attempt(
+                        job,
+                        iface,
+                        before,
+                        url.host_str().unwrap_or_default(),
+                        &error,
+                    )
+                    .await;
+                    last = error;
+                    excluded.push(iface.name.clone());
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn admitted_families(&self, iface: &Interface) -> u8 {
+        let mut families = 0;
+        if let Ok(ip) = iface.ipv4.parse::<std::net::Ipv4Addr>()
+            && self
+                .network
+                .validate_addr(iface, SocketAddr::new(ip.into(), 0), true)
+        {
+            families |= 1;
+        }
+        if iface
+            .ipv6
+            .iter()
+            .filter_map(|value| value.split('%').next()?.parse::<std::net::Ipv6Addr>().ok())
+            .any(|ip| {
+                self.network
+                    .validate_addr(iface, SocketAddr::new(ip.into(), 0), true)
+            })
+        {
+            families |= 2;
+        }
+        families
+    }
+
+    async fn resolve_admitted(
+        &self,
+        cancel: &CancellationToken,
+        iface: &Interface,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, String> {
+        // Query each admitted family independently. An early unusable A answer
+        // must not cancel a later AAAA response on a healthy IPv6 path.
+        let families = self.admitted_families(iface);
+        let mut pending = FuturesUnordered::new();
+        for ipv6 in [false, true]
+            .into_iter()
+            .filter(|ipv6| families & if *ipv6 { 2 } else { 1 } != 0)
+        {
+            pending.push(dns::resolve_on_interface_family(
+                iface, host, port, IO_TIMEOUT, ipv6,
+            ));
+        }
+        let mut addresses = Vec::new();
+        while let Some(result) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("download cancelled".into()),
+            value = pending.next() => value,
+        } {
+            match result {
+                Ok(found) => addresses.extend(
+                    found
+                        .into_iter()
+                        .filter(|addr| self.network.validate_addr(iface, *addr, true)),
+                ),
+                Err(error) if dns::is_sinkhole(&error) => {
+                    return Err("transport: interface DNS blocked the artifact hostname".into());
+                }
+                Err(_) => {}
+            }
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        if addresses.is_empty() {
+            return Err("transport: no address on an admitted interface family".into());
+        }
+        Ok(addresses)
+    }
+
+    async fn client(&self, job: &Job, url: &Url, iface: &Interface) -> Result<BoundClient, String> {
+        check_cancel(job)?;
+        if !self.network.validate(iface, true) {
+            return Err("interface epoch, health or budget changed".into());
+        }
+        bound_interface_name(iface, self.network.allow_loopback_tests())?;
+        let host = url
+            .host_str()
+            .ok_or("URL has no hostname")?
+            .trim_matches(['[', ']']);
+        let port = url.port_or_known_default().ok_or("URL has no port")?;
+        let families = self.admitted_families(iface);
+        let key = ClientKey {
+            name: iface.name.clone(),
+            index: iface.index,
+            epoch: iface.epoch,
+            host: host.into(),
+            port,
+            families,
+        };
+        let cell = {
+            let mut cache = job.clients.lock().await;
+            cache.retain(|cached_key, entry| {
+                entry.created.elapsed() < CLIENT_TTL
+                    && (cached_key.name != iface.name || *cached_key == key)
+            });
+            if !cache.contains_key(&key) {
+                if cache.len() >= MAX_CLIENTS
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.created)
+                        .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&oldest);
+                }
+                cache.insert(
+                    key.clone(),
+                    CachedClient {
+                        created: Instant::now(),
+                        client: Arc::new(tokio::sync::OnceCell::new()),
+                    },
+                );
+            }
+            cache[&key].client.clone()
+        };
+        let client = tokio::select! {
+            biased;
+            _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+            result = cell.get_or_try_init(|| self.build_client(job, url, iface)) => result?.clone(),
+        };
+        if self.admitted_families(iface) != families || !self.network.validate(iface, true) {
+            job.invalidate_client(iface).await;
+            return Err("interface epoch, health or family admission changed".into());
+        }
+        bound_interface_name(iface, self.network.allow_loopback_tests())?;
+        Ok(BoundClient {
+            http: client,
+            families,
+        })
+    }
+
+    async fn build_client(
+        &self,
+        job: &Job,
+        url: &Url,
+        iface: &Interface,
+    ) -> Result<Client, String> {
+        let bound_name = bound_interface_name(iface, self.network.allow_loopback_tests())?;
+        let host = url
+            .host_str()
+            .ok_or("URL has no hostname")?
+            .trim_matches(['[', ']']);
+        let port = url.port_or_known_default().ok_or("URL has no port")?;
+        let addrs = self
+            .resolve_admitted(&job.cancel, iface, host, port)
+            .await?;
+        if url.scheme() == "http" && addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err("HTTP fixture resolved outside loopback".into());
+        }
+        let mut builder = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .interface(&bound_name)
+            .resolve_to_addrs(host, &addrs)
+            .connect_timeout(IO_TIMEOUT)
+            .read_timeout(IO_TIMEOUT)
+            .http1_only()
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(10))
+            .user_agent("SmartLB/3 artifact-client");
+        // Explicit test source addresses let fixtures distinguish paths; production uses
+        // the physical interface binding, including IPv6 scope, without a global resolver.
+        if self.network.allow_loopback_tests() {
+            if let Ok(ip) = iface.ipv4.parse::<IpAddr>() {
+                builder = builder.local_address(ip);
+            } else if let Some(ip) = iface
+                .ipv6
+                .iter()
+                .find_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
+            {
+                builder = builder.local_address(ip);
+            }
+        }
+        crate::platform::build_http_client(builder)
+            .await
+            .map_err(|_| "cannot build bound HTTPS client".into())
+    }
+    async fn send(
+        &self,
+        job: &Job,
+        builder: reqwest::RequestBuilder,
+        iface: &Interface,
+        families: u8,
+    ) -> Result<Response, String> {
+        if self.admitted_families(iface) != families || !self.network.validate(iface, true) {
+            return Err("interface epoch, health or family admission changed".into());
+        }
+        bound_interface_name(iface, self.network.allow_loopback_tests())?;
+        // Bound DNS/dial/headers and each idle body read, rather than the total
+        // response duration: a healthy slower admitted path must finish useful work.
+        let response = tokio::select! {
+            biased;
+            _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+            result = tokio::time::timeout(IO_TIMEOUT, builder.send()) => {
+                result.map_err(|_| "transport: artifact response headers stalled")?
+                    .map_err(|_| "transport: bound artifact request failed")?
+            }
+        };
+        bound_interface_name(iface, self.network.allow_loopback_tests())?;
+        let remote = response
+            .remote_addr()
+            .ok_or("transport: missing bound artifact peer address")?;
+        if !self.network.validate_addr(iface, remote, true) {
+            return Err("interface epoch, health or budget changed".into());
+        }
+        self.network.connected(iface);
+        Ok(response)
+    }
+    fn account(&self, job: &Job, iface: &Interface, bytes: u64) {
+        self.network.add_bytes(iface, 0, bytes);
+        job.received(iface, bytes);
+    }
+    async fn read_range(
+        &self,
+        job: &Job,
+        response: Response,
+        iface: &Interface,
+        expected: u64,
+    ) -> Result<Vec<u8>, String> {
+        self.read_range_counted(
+            job,
+            response,
+            iface,
+            expected,
+            &std::sync::atomic::AtomicU64::new(0),
+            None,
+        )
+        .await
+    }
+    async fn read_range_counted(
+        &self,
+        job: &Job,
+        response: Response,
+        iface: &Interface,
+        expected: u64,
+        count: &std::sync::atomic::AtomicU64,
+        abort: Option<&CancellationToken>,
+    ) -> Result<Vec<u8>, String> {
+        let mut buffer = Vec::with_capacity(
+            usize::try_from(expected).map_err(|_| "range exceeds memory bound")?,
+        );
+        let remote = response
+            .remote_addr()
+            .ok_or("transport: missing bound artifact peer address")?;
+        let mut stream = response.bytes_stream();
+        while let Some(bytes) = self
+            .next_bytes(job, &mut stream, iface, remote, abort)
+            .await?
+        {
+            self.account(job, iface, bytes.len() as u64);
+            count.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if buffer.len() as u64 + bytes.len() as u64 > expected {
+                return Err("range body exceeds declared range".into());
+            }
+            if !self.network.validate_addr(iface, remote, true) {
+                return Err("interface epoch, health or budget changed".into());
+            }
+            buffer.extend_from_slice(&bytes);
+        }
+        if buffer.len() as u64 != expected {
+            return Err("range body is truncated".into());
+        }
+        Ok(buffer)
+    }
+    async fn next_bytes<S, B>(
+        &self,
+        job: &Job,
+        stream: &mut S,
+        iface: &Interface,
+        remote: SocketAddr,
+        abort: Option<&CancellationToken>,
+    ) -> Result<Option<B>, String>
+    where
+        S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin,
+    {
+        let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+        let mut health = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                biased;
+                _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
+                _ = tokio::time::sleep_until(deadline) => return Err("transport: artifact body stalled".into()),
+                _ = health.tick() => { if !self.network.validate_addr(iface, remote, true) { return Err("interface epoch, health or budget changed".into()); } },
+                value = stream.next() => return value.transpose().map_err(|_| "transport: artifact body transfer failed".into()),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Identity {
+    Strong(String),
+    Modified(String),
+    None,
+}
+impl Identity {
+    fn from_response(response: &Response) -> Self {
+        if let Some(etag) = header_text(response, header::ETAG)
+            .filter(|v| v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+        {
+            Self::Strong(etag.into())
+        } else if let Some(modified) = header_text(response, header::LAST_MODIFIED) {
+            Self::Modified(modified.into())
+        } else {
+            Self::None
+        }
+    }
+    fn is_strong(&self) -> bool {
+        matches!(self, Self::Strong(_))
+    }
+    fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            Self::Strong(v) => builder.header(header::IF_MATCH, v),
+            Self::Modified(v) => builder.header(header::IF_UNMODIFIED_SINCE, v),
+            Self::None => builder,
+        }
+    }
+    fn validate(&self, response: &Response) -> Result<(), String> {
+        let valid = match self {
+            Self::Strong(v) => header_text(response, header::ETAG) == Some(v),
+            Self::Modified(v) => header_text(response, header::LAST_MODIFIED) == Some(v),
+            Self::None => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("artifact representation changed".into())
+        }
+    }
+}
+struct Metadata {
+    total: Option<u64>,
+    identity: Identity,
+    ranges: bool,
+}
+fn check_cancel(job: &Job) -> Result<(), String> {
+    if job.cancel.is_cancelled() {
+        Err("download cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+fn validate_url(value: &str, allow_loopback: bool) -> Result<Url, String> {
+    let mut url = Url::parse(value).map_err(|_| "invalid download URL")?;
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must have a hostname and no embedded credentials".into());
+    }
+    let loopback = url
+        .host_str()
+        .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    if url.scheme() != "https" && !(allow_loopback && url.scheme() == "http" && loopback) {
+        return Err("HTTPS required; HTTP is limited to explicit loopback fixtures".into());
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+fn absolute_output(value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err("output filename is required".into());
+    }
+    let path = PathBuf::from(value);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "cannot resolve output directory")?
+            .join(path)
+    };
+    if path.file_name().is_none() || !path.parent().is_some_and(Path::is_dir) {
+        return Err("output directory must already exist".into());
+    }
+    Ok(path)
+}
+fn header_text(response: &Response, name: header::HeaderName) -> Option<&str> {
+    response.headers().get(name)?.to_str().ok()
+}
+fn content_length(response: &Response) -> Result<Option<u64>, String> {
+    header_text(response, header::CONTENT_LENGTH)
+        .map(|v| v.parse().map_err(|_| "invalid Content-Length".into()))
+        .transpose()
+}
+fn ensure_identity_encoding(response: &Response) -> Result<(), String> {
+    let all_encodings = response.headers().get_all(header::CONTENT_ENCODING);
+    let mut encodings = all_encodings.iter();
+    let first = encodings.next();
+    if encodings.next().is_some()
+        || first.is_some_and(|value| {
+            !value
+                .to_str()
+                .is_ok_and(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
+        })
+    {
+        return Err("encoded artifact representation is unsupported".into());
+    }
+    Ok(())
+}
+fn reject_redirect(response: &Response) -> Result<(), String> {
+    if response.status().is_redirection() {
+        Err("redirect refused; supply the final HTTPS artifact URL".into())
+    } else {
+        Ok(())
+    }
+}
+fn parse_content_range(value: &str) -> Result<(u64, u64, u64), String> {
+    let invalid = || "invalid Content-Range".to_string();
+    let value = value.strip_prefix("bytes ").ok_or_else(invalid)?;
+    let (range, total) = value.split_once('/').ok_or_else(invalid)?;
+    let (start, end) = range.split_once('-').ok_or_else(invalid)?;
+    let (start, end, total): (u64, u64, u64) = (
+        start.parse().map_err(|_| invalid())?,
+        end.parse().map_err(|_| invalid())?,
+        total.parse().map_err(|_| invalid())?,
+    );
+    if start > end || end >= total {
+        return Err(invalid());
+    }
+    Ok((start, end, total))
+}
+fn validate_range_response(
+    response: &Response,
+    start: u64,
+    end: u64,
+    total: u64,
+    identity: &Identity,
+) -> Result<(), String> {
+    reject_redirect(response)?;
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Err("range request requires HTTP 206; full response was refused".into());
+    }
+    ensure_identity_encoding(response)?;
+    if parse_content_range(
+        header_text(response, header::CONTENT_RANGE).ok_or("missing Content-Range")?,
+    )? != (start, end, total)
+        || content_length(response)? != Some(end - start + 1)
+    {
+        return Err("range response does not match requested bytes and total".into());
+    }
+    identity.validate(response)
+}
+fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match file.write_at(bytes, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short artifact write",
+                ));
+            }
+            Ok(n) => {
+                bytes = &bytes[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn publish_no_replace(part: &Path, output: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source =
+            std::ffi::CString::new(part.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let destination =
+            std::ffi::CString::new(output.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: the owned CStrings stay live and NUL-terminated for this call;
+        // renamex_np does not retain their pointers. EXCL prevents replacement,
+        // and the native return value is checked before declaring success.
+        if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source =
+            std::ffi::CString::new(part.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let destination =
+            std::ffi::CString::new(output.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: these live CStrings are valid NUL-terminated paths borrowed
+        // only for the syscall. NOREPLACE preserves the target; errors are checked.
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::fs::hard_link(part, output)?;
+        let _ = std::fs::remove_file(part);
+    }
+    if let Some(parent) = output.parent()
+        && let Ok(directory) = File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+fn bound_interface_name(iface: &Interface, fixture: bool) -> Result<String, String> {
+    let controlled_alias = fixture && iface.network == "smartlb-controlled-loopback";
+    if !controlled_alias {
+        let name =
+            std::ffi::CString::new(iface.name.as_str()).map_err(|_| "invalid interface name")?;
+        // SAFETY: CString owns a live NUL-terminated name and libc only reads it.
+        // Zero and any mapping different from the lease index are rejected.
+        if iface.index == 0 || unsafe { libc::if_nametoindex(name.as_ptr()) } != iface.index {
+            return Err("interface name or index changed before artifact binding".into());
+        }
+        return Ok(iface.name.clone());
+    }
+    let mut name = [0i8; libc::IF_NAMESIZE];
+    // Test aliases retain a real loopback index. The binding still targets that index's
+    // actual interface rather than weakening the bind for simulated path names.
+    // SAFETY: the live writable buffer has IF_NAMESIZE elements as libc requires.
+    // A null result is checked before the initialized output is interpreted.
+    let result = unsafe { libc::if_indextoname(iface.index, name.as_mut_ptr()) };
+    if result.is_null() {
+        return Err("fixture interface index is invalid".into());
+    }
+    // SAFETY: successful if_indextoname wrote a terminating NUL in this live
+    // IF_NAMESIZE buffer; the string is copied before the buffer is dropped.
+    Ok(unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+        .to_string_lossy()
+        .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::NetworkConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn loopback() -> Interface {
+        let name = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let c_name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: c_name remains live and NUL-terminated; libc only borrows it.
+        let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        assert_ne!(index, 0);
+        Interface {
+            name: name.into(),
+            hardware_port: "controlled".into(),
+            index,
+            ipv4: String::new(),
+            ipv6: vec!["::1".into()],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: false,
+        }
+    }
+    fn controlled_network(dir: &Path) -> Arc<Network> {
+        let mut iface = loopback();
+        iface.ipv4 = "127.0.0.1".into();
+        iface.ipv6.clear();
+        let mut other = iface.clone();
+        iface.name = "first".into();
+        other.name = "late".into();
+        let mut config = NetworkConfig::new(dir.into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![iface, other]);
+        Network::new(config).unwrap()
+    }
+    async fn wait_terminal(manager: &DownloadManager, id: &str) -> JobStatus {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = manager.get(id).unwrap();
+                if matches!(status.state.as_str(), "completed" | "failed" | "cancelled") {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("job did not finish")
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_publication_keeps_http_status_health_and_cancel_responsive_without_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        let manager = DownloadManager::new(network.clone());
+        *manager.publication_delay.lock().unwrap() = Duration::from_secs(3);
+        let artifact_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let artifact_url = format!(
+            "http://{}/publication-fixture",
+            artifact_listener.local_addr().unwrap()
+        );
+        let data = Arc::new(vec![0x93; 32 * 1024]);
+        let served = data.clone();
+        let artifact_server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = artifact_listener.accept().await.unwrap();
+                let data = served.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|value| value == b"\r\n\r\n") {
+                        let mut buffer = [0; 1024];
+                        let Ok(count) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 || request.len() > 16384 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    let request = String::from_utf8_lossy(&request).to_string();
+                    let range = request
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (start, end) = range.trim().split_once('-').unwrap();
+                    let (start, end) = (
+                        start.parse::<usize>().unwrap(),
+                        end.parse::<usize>().unwrap(),
+                    );
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"stable-publication\"\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        end - start + 1
+                    );
+                    if socket.write_all(headers.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(&data[start..=end]).await;
+                    }
+                });
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let token = Arc::new("publication-fixture-token-keep-private".to_string());
+        let router = crate::api::router(crate::api::ApiState {
+            network,
+            downloads: manager.clone(),
+            stats: crate::telemetry::Telemetry::new(),
+            token: token.clone(),
+            config_dir: dir.path().into(),
+        });
+        let api_server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = crate::platform::build_http_client(Client::builder().no_proxy())
+            .await
+            .unwrap();
+        for conflict in [false, true] {
+            let output = dir.path().join(if conflict {
+                "racing.bin"
+            } else {
+                "published.bin"
+            });
+            let job: JobStatus = client
+                .post(format!("{api}/downloads"))
+                .bearer_auth(&*token)
+                .json(&DownloadRequest {
+                    url: artifact_url.clone(),
+                    output: output.to_string_lossy().into(),
+                    streams: 2,
+                    sha256: Some(format!("{:x}", Sha256::digest(&*data))),
+                })
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if manager.get(&job.id).unwrap().state == "publishing" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!output.exists());
+            let started = Instant::now();
+            let mut polls = FuturesUnordered::new();
+            for _ in 0..4 {
+                polls.push(
+                    client
+                        .get(format!("{api}/downloads/{}", job.id))
+                        .bearer_auth(&*token)
+                        .timeout(Duration::from_millis(500))
+                        .send(),
+                );
+            }
+            let health = client
+                .get(format!("{api}/healthz"))
+                .timeout(Duration::from_millis(500))
+                .send();
+            let list = client
+                .get(format!("{api}/downloads"))
+                .bearer_auth(&*token)
+                .timeout(Duration::from_millis(500))
+                .send();
+            let poll_results = async {
+                while let Some(result) = polls.next().await {
+                    assert_eq!(result.unwrap().status(), StatusCode::OK);
+                }
+            };
+            let (_, health, list) = tokio::join!(poll_results, health, list);
+            assert_eq!(health.unwrap().status(), StatusCode::OK);
+            assert_eq!(list.unwrap().status(), StatusCode::OK);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let cancelled = client
+                .post(format!("{api}/downloads/{}/cancel", job.id))
+                .bearer_auth(&*token)
+                .timeout(Duration::from_millis(500))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                cancelled.status(),
+                StatusCode::NOT_FOUND,
+                "publication already began; cancellation must not be accepted"
+            );
+            if conflict {
+                std::fs::write(&output, b"user-owned-file").unwrap();
+            }
+            let done = wait_terminal(&manager, &job.id).await;
+            assert_eq!(
+                done.state,
+                if conflict { "failed" } else { "completed" },
+                "{:?}",
+                done.error
+            );
+            assert_eq!(
+                std::fs::read(&output).unwrap(),
+                if conflict {
+                    b"user-owned-file".to_vec()
+                } else {
+                    data.to_vec()
+                }
+            );
+            if !conflict {
+                assert_eq!(done.sha256, Some(format!("{:x}", Sha256::digest(&*data))));
+            }
+        }
+        artifact_server.abort();
+        api_server.abort();
+    }
+    #[tokio::test]
+    async fn temporary_loss_of_all_admission_waits_then_retries_on_recovered_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        let manager = DownloadManager::new(network.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/recovery-fixture", listener.local_addr().unwrap());
+        let payload = Arc::new(vec![0x6d; 128 * 1024]);
+        let data = payload.clone();
+        let first_body = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let body = data.clone();
+                let first_body = first_body.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|value| value == b"\r\n\r\n") {
+                        let mut buffer = [0; 1024];
+                        let Ok(count) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 || request.len() > 16384 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    let request = String::from_utf8_lossy(&request).to_string();
+                    let range = request
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (start, end) = range.trim().split_once('-').unwrap();
+                    let (start, end) = (
+                        start.parse::<usize>().unwrap(),
+                        end.parse::<usize>().unwrap(),
+                    );
+                    let response = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"stable-recovery\"\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        end - start + 1
+                    );
+                    if socket.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if end > 0 && first_body.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = socket.write_all(&body[start..start + 8192]).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } else {
+                        let _ = socket.write_all(&body[start..=end]).await;
+                    }
+                });
+            }
+        });
+        let output = dir.path().join("recovered.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url,
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: Some(format!("{:x}", Sha256::digest(&*payload))),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.get(&job.id).unwrap().network_bytes <= 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(network.set_fixture_admitted("first", false));
+        assert!(network.set_fixture_admitted("late", false));
+        assert!(network.acquire("bandwidth", true, &[]).is_none());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = manager.get(&job.id).unwrap();
+                assert_eq!(
+                    status.state, "running",
+                    "job failed instead of waiting: {:?}",
+                    status.error
+                );
+                if status.retry_bytes > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(manager.get(&job.id).unwrap().state, "running");
+        assert!(!output.exists());
+        assert!(network.set_fixture_admitted("late", true));
+        let done = wait_terminal(&manager, &job.id).await;
+        server.abort();
+        assert_eq!(done.state, "completed", "{:?}", done.error);
+        assert_eq!(done.completed_bytes, payload.len() as u64);
+        assert_eq!(
+            done.per_interface["late"].completed_bytes,
+            payload.len() as u64
+        );
+        assert!(done.retry_bytes >= 8192);
+        assert_eq!(std::fs::read(output).unwrap(), *payload);
+    }
+    #[tokio::test]
+    async fn waiting_for_admission_is_immediately_cancellable() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        assert!(network.set_fixture_admitted("first", false));
+        assert!(network.set_fixture_admitted("late", false));
+        let manager = DownloadManager::new(network);
+        let output = dir.path().join("cancel-wait.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url: "http://127.0.0.1:9/never-requested".into(),
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(manager.cancel(&job.id));
+        let done =
+            tokio::time::timeout(Duration::from_millis(500), wait_terminal(&manager, &job.id))
+                .await
+                .unwrap();
+        assert_eq!(done.state, "cancelled");
+        assert_eq!(done.network_bytes, 0);
+        assert!(!output.exists());
+    }
+    #[tokio::test]
+    async fn recovery_wait_honors_its_fixed_deadline_without_sending_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        assert!(network.set_fixture_admitted("first", false));
+        assert!(network.set_fixture_admitted("late", false));
+        let manager = DownloadManager::new(network);
+        let job = manager
+            .start(DownloadRequest {
+                url: "http://127.0.0.1:9/never-requested".into(),
+                output: dir.path().join("deadline.bin").to_string_lossy().into(),
+                streams: 1,
+                sha256: None,
+            })
+            .await
+            .unwrap();
+        let internal = manager.jobs.lock().unwrap().jobs[&job.id].clone();
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            manager.wait_for_path_until(
+                &internal,
+                &mut Vec::new(),
+                0,
+                None,
+                started + Duration::from_millis(120),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(manager.cancel(&job.id));
+        assert_eq!(wait_terminal(&manager, &job.id).await.network_bytes, 0);
+    }
+    #[test]
+    fn binding_rejects_a_missing_or_recycled_interface_name() {
+        let mut iface = loopback();
+        assert_eq!(bound_interface_name(&iface, false).unwrap(), iface.name);
+        iface.index += 1;
+        assert!(bound_interface_name(&iface, false).is_err());
+        iface.name = "smartlb-missing-interface".into();
+        assert!(bound_interface_name(&iface, false).is_err());
+        iface.name = "bad\0name".into();
+        assert!(bound_interface_name(&iface, false).is_err());
+    }
+    #[test]
+    fn encoding_lists_and_repeated_fields_are_rejected_conservatively() {
+        for encodings in [vec![], vec!["identity"], vec!["Identity"]] {
+            let mut builder = axum::http::Response::builder();
+            for encoding in encodings {
+                builder = builder.header(header::CONTENT_ENCODING, encoding);
+            }
+            let response = Response::from(builder.body("body").unwrap());
+            assert!(ensure_identity_encoding(&response).is_ok());
+        }
+        for encodings in [
+            vec!["gzip"],
+            vec!["identity, gzip"],
+            vec!["identity", "gzip"],
+            vec!["identity", "identity"],
+            vec!["identity, identity"],
+            vec![""],
+        ] {
+            let mut builder = axum::http::Response::builder();
+            for encoding in encodings {
+                builder = builder.header(header::CONTENT_ENCODING, encoding);
+            }
+            let response = Response::from(builder.body("body").unwrap());
+            assert!(ensure_identity_encoding(&response).is_err());
+        }
+    }
+    #[test]
+    fn shutdown_rejects_a_start_already_past_its_initial_admission_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![loopback()]);
+        let manager = DownloadManager::new(Network::new(config).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        *manager.before_admission.lock().unwrap() = Some(barrier.clone());
+        let starter = manager.clone();
+        let output = dir.path().join("never-published.bin");
+        let request = DownloadRequest {
+            url: "http://[::1]:9/unused-fixture".into(),
+            output: output.to_string_lossy().into(),
+            streams: 1,
+            sha256: None,
+        };
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(starter.start(request))
+        });
+        barrier.wait();
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")
+        }));
+        assert_eq!(manager.close_and_cancel_all(), 0);
+        barrier.wait();
+        assert!(
+            thread
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .contains("shutting down")
+        );
+        assert!(manager.list().is_empty());
+        assert!(!output.exists());
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")
+        }));
+    }
+    #[tokio::test]
+    async fn an_unadmitted_fast_a_cannot_hide_a_later_admitted_aaaa() {
+        let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let mut iface = loopback();
+        iface.dns = vec![udp.local_addr().unwrap().to_string()];
+        let server = tokio::spawn(async move {
+            let mut query = [0; 512];
+            let (count, peer) = udp.recv_from(&mut query).await.unwrap();
+            assert_eq!(
+                u16::from_be_bytes([query[count - 4], query[count - 3]]),
+                28,
+                "unadmitted IPv4 must not be queried"
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut answer = query[..count].to_vec();
+            answer[2] = 0x81;
+            answer[3] = 0x80;
+            answer[6] = 0;
+            answer[7] = 1;
+            answer.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+            answer.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            udp.send_to(&answer, peer).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![iface]);
+        let network = Network::new(config).unwrap();
+        let iface = network.interfaces().pop().unwrap();
+        let manager = DownloadManager::new(network);
+        let addresses = manager
+            .resolve_admitted(
+                &CancellationToken::new(),
+                &iface,
+                "download-delay.local",
+                443,
+            )
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec!["[::1]:443".parse::<SocketAddr>().unwrap()]);
+        server.await.unwrap();
+    }
+}

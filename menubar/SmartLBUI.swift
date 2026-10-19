@@ -112,13 +112,69 @@ struct LinkInfo: Sendable, Equatable, Identifiable {
     /// finestra non ha ancora traffico misurabile, mai uno zero inventato.
     var bytesSharePct: Double? = nil
     var connSharePct: Double? = nil
+    var proofAgeMs: Int? = nil
+    var bandwidthKnown: Bool? = nil
+    var bulkEligible: Bool? = nil
+    var retryAfterMs: Int? = nil
+    var ipv4Health: String? = nil
+    var ipv6Health: String? = nil
+    var ipv4ProbeError: String? = nil
+    var ipv6ProbeError: String? = nil
     var id: String { name }
+    var evidenceLabel: String? {
+        if quarantined {
+            if let wait = retryAfterMs, wait > 0 { return "Verifica non riuscita. Riprovo tra \(max(1, (wait + 999) / 1000)) s" }
+            return "Verifica non riuscita, controllo il rientro"
+        }
+        if health == "probing" || health == "suspect" || health == "recovering" { return "Verifico Internet su questa rete" }
+        if standby && bulkEligible == true { return "Pronta per download e recupero" }
+        if let age = proofAgeMs, age >= 0 { return "Internet verificato \(age / 1000) s fa" }
+        return nil
+    }
+
+    /// Probe errors are historical until the next epoch. Show them only while
+    /// the link and the affected family are still being verified or excluded.
+    var probeErrorLabel: String? {
+        guard quarantined || (!health.isEmpty && health != "active") else { return nil }
+        let labels = ["dns": "DNS non disponibile", "tls": "verifica TLS non riuscita",
+                      "timeout": "tempo di attesa scaduto", "payload": "risposta Internet non valida",
+                      "interface": "interfaccia non disponibile", "transport": "connessione non riuscita"]
+        func family(_ name: String, _ state: String?, _ error: String?) -> String? {
+            guard state != "active", state != "unavailable", let error else { return nil }
+            let codes = error.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !codes.isEmpty else { return nil }
+            var reasons: [String] = []
+            for code in codes {
+                let reason = labels[code] ?? "verifica non riuscita"
+                if !reasons.contains(reason) { reasons.append(reason) }
+            }
+            return "\(name): \(reasons.joined(separator: ", "))"
+        }
+        let families = [family("IPv4", ipv4Health, ipv4ProbeError),
+                        family("IPv6", ipv6Health, ipv6ProbeError)].compactMap { $0 }
+        return families.isEmpty ? nil : "Ultima prova fallita · " + families.joined(separator: " · ")
+    }
 
     /// Qualita' 0...1: latenza e perdita pesano piu' della banda dichiarata.
     var quality: Double {
         let lat = rtt <= 0 ? 0.4 : max(0, min(1, 1 - (rtt - 10) / 300))
         let lossScore = max(0, 1 - loss * 2)
         return max(0, min(1, lat * 0.55 + lossScore * 0.45))
+    }
+}
+
+extension IfaceStatus {
+    var linkInfo: LinkInfo {
+        LinkInfo(name: name, port: hardware_port, ip: ipv4,
+                 rtt: rtt_ms, loss: loss, mbps: bw_mbps ?? 0,
+                 samples: samples, quarantined: quarantined ?? false,
+                 standby: standby ?? false, health: health ?? "", share: share_pct ?? 0,
+                 upBytes: up_bytes ?? 0, downBytes: down_bytes ?? 0,
+                 bytesSharePct: bytes_share_pct, connSharePct: conn_share_pct,
+                 proofAgeMs: proof_age_ms, bandwidthKnown: bandwidth_known,
+                 bulkEligible: bulk_eligible, retryAfterMs: retry_after_ms,
+                 ipv4Health: ipv4_health, ipv6Health: ipv6_health,
+                 ipv4ProbeError: ipv4_probe_error, ipv6ProbeError: ipv6_probe_error)
     }
 }
 
@@ -169,7 +225,7 @@ final class SLBModel {
     }
 
     /// Collegamenti considerati sani: pilotano le barre accese.
-    var healthy: Int { links.filter { $0.loss < 0.5 && $0.samples >= 3 && !$0.quarantined && !$0.standby && ($0.health == "" || $0.health == "active") }.count }
+    var healthy: Int { links.filter { $0.loss < 0.5 && $0.samples >= 3 && !$0.quarantined && ($0.health == "" || $0.health == "active") }.count }
 
     var stateLine: String {
         if mode == "manual-off" { return "Proxy spento da te, internet diretto" }
@@ -231,6 +287,7 @@ struct SLBPanel: View {
     var onDashboard: () -> Void
     var onPanic: () -> Void
     var onQuit: () -> Void
+    var onDownloads: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -251,6 +308,11 @@ struct SLBPanel: View {
                 }
             }
             trafficSection
+            Button(action: onDownloads) {
+                Label("Download con più reti…", systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(SLBButtonStyle(tint: SLBTheme.link))
             if !model.links.isEmpty { linksSection }
             loginSection
             footer
@@ -368,6 +430,15 @@ struct SLBPanel: View {
                             .font(.system(size: 9.5)).monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
+                    if let evidence = link.evidenceLabel {
+                        Text(evidence).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let problem = link.probeErrorLabel {
+                        Text(problem).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(problem)
+                    }
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(SLBTheme.track).frame(height: 4)
@@ -391,6 +462,7 @@ struct SLBPanel: View {
         var parts: [String] = []
         if link.rtt > 0 { parts.append("\(Int(link.rtt))ms") }
         if link.mbps > 0 { parts.append("~\(Int(link.mbps))Mbps") }
+        else if link.bandwidthKnown == false { parts.append("banda in misura") }
         if link.loss > 0 { parts.append("\(Int(link.loss * 100))% sonde fallite") }
         // Quota byte reale (nuova, misurata sul traffico davvero passato) e
         // quota delle scelte di policy (storica, non necessariamente il
