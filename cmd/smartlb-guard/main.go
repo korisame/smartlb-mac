@@ -43,6 +43,9 @@ const (
 	// end-to-end failures still fail open quickly, without turning a healthy
 	// proxy off because a single captive endpoint blinked.
 	l3FailuresRequired = 2
+	// Only an old, otherwise valid timestamp gets a short confirmation window.
+	// Missing/unreadable/malformed heartbeats and a dead listener fail open now.
+	l1StaleConfirmation = 2 * time.Second
 )
 
 // heartbeatPath is written by the menubar app every ~2s while it's healthy.
@@ -57,17 +60,75 @@ func heartbeatPath() string {
 	return filepath.Join(home, ".config", "smartlb", "app-heartbeat")
 }
 
-// appAlive reports whether the app heartbeat is fresh (updated within 6s).
-func appAlive() bool {
+type heartbeatState uint8
+
+const (
+	heartbeatInvalid heartbeatState = iota
+	heartbeatFresh
+	heartbeatStale
+)
+
+func readAppHeartbeat() heartbeatState {
 	b, err := os.ReadFile(heartbeatPath())
-	if err != nil {
-		return false
+	return classifyHeartbeat(b, err, time.Now())
+}
+
+func classifyHeartbeat(b []byte, readErr error, now time.Time) heartbeatState {
+	if readErr != nil {
+		return heartbeatInvalid
 	}
 	ts, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	if err != nil {
-		return false
+		return heartbeatInvalid
 	}
-	return time.Now().Unix()-ts <= 6
+	if now.Unix()-ts <= 6 {
+		return heartbeatFresh
+	}
+	return heartbeatStale
+}
+
+// appAlive keeps the existing six-second freshness check. It is read again
+// immediately before submitting an L1 safety intent, never synthesized from PID.
+func appAlive() bool { return readAppHeartbeat() == heartbeatFresh }
+
+type l1Debounce struct {
+	staleSince time.Time
+}
+
+func (l *l1Debounce) reset() { l.staleSince = time.Time{} }
+
+func (l *l1Debounce) confirmed(now time.Time, heartbeat heartbeatState) bool {
+	switch heartbeat {
+	case heartbeatFresh:
+		l.reset()
+		return false
+	case heartbeatStale:
+		if l.staleSince.IsZero() {
+			l.staleSince = now
+			return false
+		}
+		return now.Sub(l.staleSince) >= l1StaleConfirmation
+	default:
+		l.reset()
+		return true
+	}
+}
+
+// The stale-heartbeat grace never hides L2, and returning no safety reason lets
+// the caller continue its independent L3 checks. A final fresh heartbeat clears
+// the suspicion before safetyOff deposits its irreversible-to-this-loop intent;
+// it does not revoke a request already submitted to the proxy authority.
+func evaluateSafety(l1 *l1Debounce, now time.Time, heartbeat heartbeatState, recheckAppAlive, daemonAlive func() bool) string {
+	if l1.confirmed(now, heartbeat) {
+		if !recheckAppAlive() {
+			return "l1_app_down"
+		}
+		l1.reset()
+	}
+	if !daemonAlive() {
+		return "l2_daemon_down"
+	}
+	return ""
 }
 
 func main() {
@@ -140,6 +201,7 @@ func main() {
 
 	tick := 0
 	l3Failures := 0
+	var l1 l1Debounce
 	var l3Generation uint64
 	var pending *l3Check
 	cancelPending := func() {
@@ -156,24 +218,27 @@ func main() {
 		tick++
 		summarise()
 		if !sysproxy.AnySocksEnabled() {
+			l1.reset()
 			cancelPending()
 			report("proxy_off")
 			continue
 		}
-		// L1: app viva? (heartbeat fresco)
-		if !appAlive() {
+		// A single old timestamp may reflect a delayed UI timer. Confirm it
+		// across two observed seconds, while listener and payload safety stay
+		// active. Missing or invalid heartbeat data gets no grace.
+		heartbeat := readAppHeartbeat()
+		reason := evaluateSafety(&l1, time.Now(), heartbeat, appAlive,
+			func() bool { return sysproxy.IsListening(daemonAddr) })
+		if reason != "" {
 			cancelPending()
-			o := safetyOff(ctl, "l1_app_down")
-			report("l1_app_down", obs.F("action", o.action), obs.F("why", "heartbeat dell'app fermo"),
-				obs.F("err", o.errText()))
-			continue
-		}
-		// L2: daemon vivo?
-		if !sysproxy.IsListening(daemonAddr) {
-			cancelPending()
-			o := safetyOff(ctl, "l2_daemon_down")
-			report("l2_daemon_down", obs.F("action", o.action), obs.F("addr", daemonAddr),
-				obs.F("err", o.errText()))
+			o := safetyOff(ctl, reason)
+			if reason == "l1_app_down" {
+				report(reason, obs.F("action", o.action), obs.F("why", "heartbeat dell'app fermo"),
+					obs.F("err", o.errText()))
+			} else {
+				report(reason, obs.F("action", o.action), obs.F("addr", daemonAddr),
+					obs.F("err", o.errText()))
+			}
 			continue
 		}
 		if pending != nil {

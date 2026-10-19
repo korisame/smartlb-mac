@@ -123,6 +123,18 @@ fn failed_native_supervisor_causes_bounded_daemon_exit() {
 #[test]
 fn daemon_reaps_owned_supervisor_which_ignores_graceful_termination() {
     use std::os::unix::fs::PermissionsExt;
+    // Complete normal macOS first-launch validation before measuring helper
+    // startup/shutdown. That OS work precedes the daemon's first instruction
+    // and is independent of the owned-child termination contract below.
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_smartlbd-rust"))
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
     let dir = tempfile::tempdir().unwrap();
     let fixtures = dir.path().join("interfaces.json");
     std::fs::write(&fixtures, "[]").unwrap();

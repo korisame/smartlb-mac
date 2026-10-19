@@ -2,10 +2,11 @@
 use crate::{
     dns,
     model::Interface,
-    network::{Network, PathLease},
+    network::{FlowDirection, Network, PathLease},
     platform,
     rules::{Classifier, RuleSet},
     telemetry::{Outcome, Telemetry},
+    traffic::{Observation, TrafficMemory},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
@@ -23,6 +24,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+const MAX_ACTIVE_FLOWS: usize = 1024;
+const DESCRIPTOR_RESERVE: usize = 128;
+const DESCRIPTORS_PER_FLOW: usize = 4;
+const MAX_PENDING_CONNECTS: usize = 64;
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
 pub struct ProxyConfig {
     pub bind: SocketAddr,
     pub network: Arc<Network>,
@@ -35,6 +43,8 @@ struct Server {
     stats: Arc<Telemetry>,
     classifier: Classifier,
     rules: Mutex<(Instant, Arc<RuleSet>)>,
+    traffic: Arc<TrafficMemory>,
+    connect_slots: Arc<Semaphore>,
 }
 impl Server {
     fn new(c: ProxyConfig) -> Self {
@@ -45,6 +55,10 @@ impl Server {
             stats: c.stats,
             classifier: Classifier::default(),
             rules: Mutex::new((Instant::now(), Arc::new(rules))),
+            traffic: Arc::new(TrafficMemory::default()),
+            connect_slots: Arc::new(Semaphore::new(
+                active_flow_limit().min(MAX_PENDING_CONNECTS),
+            )),
         }
     }
     fn rules(&self) -> Arc<RuleSet> {
@@ -58,13 +72,68 @@ impl Server {
 pub async fn serve(config: ProxyConfig, cancel: CancellationToken) -> io::Result<()> {
     let listener = TcpListener::bind(config.bind).await?;
     let server = Arc::new(Server::new(config));
-    let slots = Arc::new(Semaphore::new(4096));
+    serve_listener(listener, server, cancel).await
+}
+fn active_flow_limit() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one correctly aligned, live rlimit value and
+    // changes no process or system limit. Startup owns the optional soft raise.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 32;
+    }
+    let soft = limit
+        .rlim_cur
+        .min((MAX_ACTIVE_FLOWS * DESCRIPTORS_PER_FLOW + DESCRIPTOR_RESERVE) as libc::rlim_t)
+        as usize;
+    (soft.saturating_sub(DESCRIPTOR_RESERVE) / DESCRIPTORS_PER_FLOW).clamp(1, MAX_ACTIVE_FLOWS)
+}
+async fn accept_reserved(
+    listener: &TcpListener,
+    slots: Arc<Semaphore>,
+) -> io::Result<(TcpStream, SocketAddr, tokio::sync::OwnedSemaphorePermit)> {
+    let permit = slots
+        .acquire_owned()
+        .await
+        .map_err(|_| io::Error::other("proxy admission closed"))?;
+    let (stream, peer) = listener.accept().await?;
+    Ok((stream, peer, permit))
+}
+async fn serve_listener(
+    listener: TcpListener,
+    server: Arc<Server>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let flow_limit = active_flow_limit();
+    eprintln!(
+        "smartlbd-rust ev=proxy_resource_budget active_flows={flow_limit} pending_connects={}",
+        flow_limit.min(MAX_PENDING_CONNECTS)
+    );
+    let slots = Arc::new(Semaphore::new(flow_limit));
     let mut tasks = JoinSet::new();
+    let mut accept_backoff = ACCEPT_BACKOFF_MIN;
     loop {
         tokio::select! {
             _=cancel.cancelled()=>break,
             Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-            accepted=listener.accept()=>{let (stream,peer)=accepted?;let Ok(permit)=slots.clone().try_acquire_owned()else{drop(stream);continue;};let server=server.clone();let cancel=cancel.clone();tasks.spawn(async move {let _permit=permit;let _=server.handle(stream,peer,cancel).await;});}
+            accepted=accept_reserved(&listener, slots.clone())=>{
+                match accepted {
+                    Ok((stream,peer,permit)) => {
+                        accept_backoff=ACCEPT_BACKOFF_MIN;
+                        let server=server.clone();let cancel=cancel.clone();
+                        tasks.spawn(async move {let _permit=permit;let _=server.handle(stream,peer,cancel).await;});
+                    }
+                    Err(error) if matches!(error.raw_os_error(),Some(libc::EMFILE | libc::ENFILE)) => {
+                        eprintln!("smartlbd-rust ev=proxy_accept_resource_pressure errno={} retry_ms={}",error.raw_os_error().unwrap_or(0),accept_backoff.as_millis());
+                        tokio::select! {_=cancel.cancelled()=>break,_=tokio::time::sleep(accept_backoff)=>{}}
+                        accept_backoff=(accept_backoff*2).min(ACCEPT_BACKOFF_MAX);
+                    }
+                    Err(error) if matches!(error.kind(),io::ErrorKind::Interrupted|io::ErrorKind::ConnectionAborted) => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
     }
     while tasks.join_next().await.is_some() {}
@@ -188,9 +257,10 @@ impl Server {
             self.rules()
                 .select(&app, &request.host, request.port, &self.network.strategy());
         let bulk = strategy == "bandwidth";
+        let direction = self.traffic.direction(&app, &request.host, request.port);
         self.stats.begin(probe, &strategy);
         let started = Instant::now();
-        let dial = self.dial(&request, &strategy, bulk);
+        let dial = self.dial(&request, &strategy, direction, bulk);
         let result = tokio::select! {_=cancel.cancelled()=>{self.stats.outcome(probe,Outcome::Cancelled,None,started.elapsed());return Ok(());},r=tokio::time::timeout(Duration::from_secs(5),dial)=>r.unwrap_or_else(|_|Err(io::Error::new(io::ErrorKind::TimedOut,"SOCKS dial deadline")))};
         let (mut upstream, lease, outcome) = match result {
             Ok(ok) => ok,
@@ -223,6 +293,7 @@ impl Server {
         // The owning lease remains here until BOTH copy directions complete.
         // A FIN from the client must not release the path while its response
         // is still downloading, or terminate that response prematurely.
+        let observation = (!probe).then(|| self.traffic.observe(&app, &request.host, request.port));
         relay(
             &mut client,
             &mut upstream,
@@ -230,6 +301,7 @@ impl Server {
             &self.network,
             &self.stats,
             probe,
+            observation.as_ref(),
             cancel,
         )
         .await
@@ -238,6 +310,7 @@ impl Server {
         &self,
         dst: &Destination,
         strategy: &str,
+        direction: FlowDirection,
         bulk: bool,
     ) -> io::Result<(TcpStream, PathLease, Outcome)> {
         let system = if let Ok(ip) = dst.host.parse::<IpAddr>() {
@@ -276,7 +349,7 @@ impl Server {
         let mut excluded = Vec::new();
         let primary = self
             .network
-            .acquire(strategy, bulk, &excluded)
+            .acquire_for(strategy, direction, &excluded)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NetworkUnreachable,
@@ -290,10 +363,16 @@ impl Server {
         let mut primary_failed = false;
         let mut last = io::Error::new(io::ErrorKind::NotConnected, "no usable network path");
         let mut exhausted = false;
-        let mut hedge = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_millis(150),
-            Duration::from_millis(150),
-        );
+        // Give a throughput-selected path a fair connection opportunity.
+        // Otherwise low-latency handshakes can repeatedly defeat the scheduler.
+        // An explicit error still starts the next path immediately.
+        let hedge_delay = if matches!(strategy, "balanced" | "bandwidth") {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_millis(150)
+        };
+        let mut hedge =
+            tokio::time::interval_at(tokio::time::Instant::now() + hedge_delay, hedge_delay);
         hedge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let mut advance = false;
@@ -317,7 +396,7 @@ impl Server {
             }
             if advance && !exhausted {
                 if excluded.len() < 8 {
-                    if let Some(next) = self.network.acquire(strategy, bulk, &excluded) {
+                    if let Some(next) = self.network.acquire_for(strategy, direction, &excluded) {
                         excluded.push(next.iface.name.clone());
                         pending.push(self.attempt(next, dst, &system, bulk));
                     } else {
@@ -391,8 +470,15 @@ impl Server {
             }
             pending.push(async move {
                 tokio::time::sleep(Duration::from_millis(position as u64 * 60)).await;
-                let result =
-                    platform::connect_bound(iface, addr, Duration::from_millis(1600)).await;
+                // The caller's existing five-second dial deadline includes
+                // this queue. Hold the permit only while a scoped connect can
+                // own a pending socket; the accepted relay has its flow budget.
+                let result = match self.connect_slots.clone().acquire_owned().await {
+                    Ok(_permit) => {
+                        platform::connect_bound(iface, addr, Duration::from_millis(1600)).await
+                    }
+                    Err(_) => Err(io::Error::other("proxy connect admission closed")),
+                };
                 (addr, result)
             });
         }
@@ -416,6 +502,7 @@ impl Server {
         Err(last)
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn relay(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
@@ -423,14 +510,16 @@ async fn relay(
     network: &Network,
     stats: &Telemetry,
     probe: bool,
+    observation: Option<&Observation>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
     let (cr, cw) = client.split();
     let (ur, uw) = upstream.split();
-    let upload = copy_direction(cr, uw, iface, network, stats, probe, true);
-    let download = copy_direction(ur, cw, iface, network, stats, probe, false);
+    let upload = copy_direction(cr, uw, iface, network, stats, probe, true, observation);
+    let download = copy_direction(ur, cw, iface, network, stats, probe, false, observation);
     tokio::select! {_=cancel.cancelled()=>Ok(()),result=async{tokio::try_join!(upload,download)?;Ok(())}=>result}
 }
+#[allow(clippy::too_many_arguments)]
 async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut read: R,
     mut write: W,
@@ -439,6 +528,7 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     stats: &Telemetry,
     probe: bool,
     upload: bool,
+    observation: Option<&Observation>,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -471,6 +561,9 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 network.add_probe_bytes(iface, up, down);
             } else {
                 network.add_bytes(iface, up, down);
+                if let Some(observation) = observation {
+                    observation.add(upload, written as u64);
+                }
             }
             stats.add_bytes(probe, &iface.name, up, down);
             sent += written;
@@ -481,6 +574,155 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn descriptor_exhaustion_recovers_and_cancels_in_an_isolated_process() {
+        const CHILD: &str = "SMARTLB_TEST_FD_PRESSURE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: only this disposable child changes its own soft limit.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            limit.rlim_cur = 64.min(limit.rlim_max);
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            assert_eq!(active_flow_limit(), 1);
+            fn exhaust_descriptors() -> Vec<std::fs::File> {
+                let mut files = Vec::new();
+                loop {
+                    match std::fs::File::open("/dev/null") {
+                        Ok(file) => files.push(file),
+                        Err(error) => {
+                            assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                            assert!(files.len() > 8);
+                            return files;
+                        }
+                    }
+                }
+            }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (_dir, _network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let pending = TcpStream::connect(address).await.unwrap();
+                    let files = exhaust_descriptors();
+                    let cancel = CancellationToken::new();
+                    let task = tokio::spawn(serve_listener(listener, server, cancel.clone()));
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    assert!(
+                        !task.is_finished(),
+                        "EMFILE must not stop the SOCKS listener"
+                    );
+                    drop(files);
+                    // BSD may consume/reset a queued connection when accept
+                    // cannot allocate its descriptor. Recovery must service a
+                    // fresh connection; replaying that old socket is invalid.
+                    drop(pending);
+                    let mut client = TcpStream::connect(address).await.unwrap();
+                    client.write_all(&[5, 1, 0]).await.unwrap();
+                    let mut greeting = [0; 2];
+                    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut greeting))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        greeting,
+                        [5, 0],
+                        "SOCKS must accept after descriptors are released"
+                    );
+                    drop(client);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // Do not yield between queueing this connection and
+                    // exhausting descriptors: accept must observe pressure,
+                    // rather than acquire the socket before the test fills FD.
+                    let _pending = std::net::TcpStream::connect(address).unwrap();
+                    let files = exhaust_descriptors();
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    assert!(!task.is_finished());
+                    cancel.cancel();
+                    tokio::time::timeout(Duration::from_millis(300), task)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    drop(files);
+                });
+            println!("isolated-emfile-recovery-and-cancellation");
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "proxy::tests::descriptor_exhaustion_recovers_and_cancels_in_an_isolated_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated descriptor-pressure fixture did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("isolated-emfile-recovery-and-cancellation"));
+        assert!(stderr.contains("ev=proxy_accept_resource_pressure"));
+    }
+    #[tokio::test]
+    async fn pending_connect_gate_is_cancel_safe_and_releases_after_connect() {
+        let (_dir, network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let iface = network.interfaces().remove(0);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = backend.local_addr().unwrap();
+        let capacity = server.connect_slots.available_permits();
+        let occupied = server
+            .connect_slots
+            .clone()
+            .acquire_many_owned(capacity as u32)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(30),
+                server.connect_addresses(&iface, &[destination], false)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(server.connect_slots.available_permits(), 0);
+        drop(occupied);
+        let stream = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.connect_addresses(&iface, &[destination], false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (_accepted, _) = backend.accept().await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), destination);
+        assert_eq!(
+            server.connect_slots.available_permits(),
+            capacity,
+            "a live relay must not retain a pending-connect permit"
+        );
+    }
     #[tokio::test]
     async fn protocol_rejects_reserved_byte_and_unsupported_command() {
         for (cmd, rsv, atyp, code) in [(2, 0, 1, 7), (1, 1, 1, 1), (1, 0, 2, 8)] {
@@ -666,6 +908,69 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn generic_tcp_transfers_use_both_paths_automatically_and_learn_upload() {
+        use sha2::{Digest, Sha256};
+        let (_dir, network, stats, server) =
+            fixture(vec![loopback_iface("one"), loopback_iface("two")]);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = backend.local_addr().unwrap();
+        let payload = vec![0xa7; 256 * 1024 + 19];
+        let digest = Sha256::digest(&payload);
+        // A generic host, arbitrary port, empty app: no bandwidth rule and no
+        // dedicated downloader. Serial transfers also exercise exploration.
+        for _ in 0..32 {
+            let (mut client, task) =
+                establish(server.clone(), destination, CancellationToken::new()).await;
+            let (mut upstream, _) = backend.accept().await.unwrap();
+            let expected = digest;
+            let body = payload.clone();
+            let backend_task = tokio::spawn(async move {
+                let mut uploaded = Vec::new();
+                upstream.read_to_end(&mut uploaded).await.unwrap();
+                assert_eq!(Sha256::digest(&uploaded), expected);
+                upstream.write_all(&body).await.unwrap();
+                upstream.shutdown().await.unwrap();
+            });
+            client.write_all(&payload).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut downloaded = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut downloaded))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(Sha256::digest(&downloaded), digest);
+            backend_task.await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+        let links = network.snapshot();
+        assert!(
+            links
+                .iter()
+                .all(|link| link.up_bytes > 0 && link.down_bytes > 0)
+        );
+        assert!(links.iter().all(|link| link.active_flows == 0));
+        assert_eq!(stats.snapshot()["successes"], 32);
+        assert_eq!(stats.snapshot()["failures"], 0);
+        // A predominantly uploading generic flow supplies a hint while it is
+        // still open, before a response or the flow's completion.
+        let (mut client, task) =
+            establish(server.clone(), destination, CancellationToken::new()).await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        client.write_all(&payload).await.unwrap();
+        let mut uploaded = vec![0; payload.len()];
+        upstream.read_exact(&mut uploaded).await.unwrap();
+        assert!(matches!(
+            server
+                .traffic
+                .direction("", &destination.ip().to_string(), destination.port()),
+            FlowDirection::Upload
+        ));
+        client.shutdown().await.unwrap();
+        upstream.shutdown().await.unwrap();
+        client.read_to_end(&mut Vec::new()).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
     async fn failed_primary_recovers_on_alternate_and_releases_all_leases() {
         let good = loopback_iface("good");
         let mut bad = loopback_iface("z-bad");
@@ -708,32 +1013,60 @@ mod tests {
         assert_eq!(network.snapshot()[0].active_flows, 0);
     }
     #[cfg(target_os = "macos")]
+    #[test]
+    fn loopback_probe_fixture_client_process() {
+        use std::io::Read;
+        let Ok(address) = std::env::var("SMARTLB_TEST_PROBE_ADDRESS") else {
+            return;
+        };
+        let address = address.parse::<SocketAddr>().unwrap();
+        assert!(address.ip().is_loopback());
+        let _connection = std::net::TcpStream::connect(address).unwrap();
+        // The parent owns the stdin pipe and keeps this socket alive until its
+        // real lsof attribution completes. No shell or external utility runs.
+        let mut byte = [0];
+        let _ = std::io::stdin().read(&mut byte);
+    }
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn complete_lsof_names_attribute_real_loopback_probes_without_user_counters() {
         let dir = tempfile::tempdir().unwrap();
-        let classifier = Classifier::default();
         let telemetry = Telemetry::new();
         for (position, name) in ["smartlbctl", "smartlb-guard", "smartlbguard"]
             .into_iter()
             .enumerate()
         {
             let command = dir.path().join(name);
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&command, std::fs::read("/usr/bin/nc").unwrap()).unwrap();
-            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // Apple platform binaries copied outside their sealed location are
-            // killed by macOS until locally signed. Only this temp fixture is signed.
-            let signed = tokio::process::Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&command)
-                .output()
-                .await
-                .unwrap();
-            assert!(signed.status.success());
+            // Copy our ordinary test executable rather than a sealed Apple
+            // platform binary. Its original signature remains valid, without
+            // nc re-signing, amfid revalidation or native trust-store work.
+            std::fs::copy(std::env::current_exe().unwrap(), &command).unwrap();
+            // macOS validates a newly copied executable before its first
+            // instruction (observed cold 2.02 s, warm 0.02 s). Let that normal
+            // OS check finish outside the socket/classifier deadlines. This
+            // test measures attribution, not first-launch code validation.
+            let checked = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(&command)
+                    .arg("--list")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(checked.success());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let mut child = tokio::process::Command::new(command)
-                .args(["127.0.0.1", &address.port().to_string()])
+                .args([
+                    "--exact",
+                    "proxy::tests::loopback_probe_fixture_client_process",
+                    "--nocapture",
+                ])
+                .env("SMARTLB_TEST_PROBE_ADDRESS", address.to_string())
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -745,7 +1078,46 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            let app = classifier.process(peer, address).await;
+            // First-launch OS validation of lsof is fixture setup too. Use a
+            // real full snapshot, without injecting its output into Classifier.
+            let warmed = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new("/usr/sbin/lsof")
+                    .args(["-nP", "+c0", "-a", "-sTCP:ESTABLISHED", "-Fpcn", "-iTCP"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(warmed.success());
+            let mut app = String::new();
+            // An overloaded host may legitimately exhaust the production
+            // 300 ms budget and return Unknown. This test proves complete-name
+            // attribution, so require exact real evidence from a bounded set
+            // of fresh production calls; never seed or reuse a cached answer.
+            for attempt in 1..=5 {
+                let classifier = Classifier::default();
+                let started = Instant::now();
+                let observed = classifier.process(peer, address).await;
+                assert!(
+                    observed.is_empty() || observed == name,
+                    "lsof attributed {name} to unrelated process {observed}"
+                );
+                if !observed.is_empty() {
+                    app = observed;
+                    break;
+                }
+                eprintln!(
+                    "probe attribution fixture: {name} attempt={attempt} unknown elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+                if attempt < 5 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
             child.kill().await.unwrap();
             let _ = child.wait().await;
             assert_eq!(app, name, "lsof must retain the complete process name");

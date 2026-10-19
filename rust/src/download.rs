@@ -1088,6 +1088,15 @@ impl DownloadManager {
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(10))
             .user_agent("SmartLB/3 artifact-client");
+        #[cfg(test)]
+        if self.network.allow_loopback_tests()
+            && url.scheme() == "http"
+            && addrs.iter().all(|addr| addr.ip().is_loopback())
+        {
+            // Controlled plaintext fixtures never use a TLS trust store. Keep
+            // their timing independent of native certificate enumeration.
+            builder = builder.tls_built_in_root_certs(false);
+        }
         // Explicit test source addresses let fixtures distinguish paths; production uses
         // the physical interface binding, including IPv6 scope, without a global resolver.
         if self.network.allow_loopback_tests() {
@@ -1587,9 +1596,11 @@ mod tests {
         let api_server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let client = crate::platform::build_http_client(Client::builder().no_proxy())
-            .await
-            .unwrap();
+        let client = crate::platform::build_http_client(
+            Client::builder().no_proxy().tls_built_in_root_certs(false),
+        )
+        .await
+        .unwrap();
         for conflict in [false, true] {
             let output = dir.path().join(if conflict {
                 "racing.bin"

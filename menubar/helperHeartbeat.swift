@@ -1,6 +1,66 @@
 import AppKit
 import Foundation
 
+/// The user keeps SmartLB open to monitor its proxy. Keep that monitor eligible
+/// to run while the app is a background UIElement, while allowing both display
+/// and idle system sleep. This mitigates possible App Nap timer throttling; it
+/// is not a guarantee of timer precision or proof of a prior App Nap event.
+@MainActor
+final class SLBMonitorActivity {
+    static let options: ProcessInfo.ActivityOptions = .userInitiatedAllowingIdleSystemSleep
+    private var token: (any NSObjectProtocol)?
+    var isActive: Bool { token != nil }
+
+    // Constructing the owner has no process-wide effect. Only start(), on the
+    // main actor, begins an activity when the monitor actually starts.
+    nonisolated init() {}
+
+    @discardableResult
+    func start() -> Bool {
+        guard token == nil else { return false }
+        token = ProcessInfo.processInfo.beginActivity(
+            options: Self.options, reason: "SmartLB: monitoraggio del proxy e heartbeat della UI")
+        return true
+    }
+
+    @discardableResult
+    func stop() -> Bool {
+        guard let token else { return false }
+        ProcessInfo.processInfo.endActivity(token)
+        self.token = nil
+        return true
+    }
+
+    static func selfTest() -> [String] {
+        precondition(Thread.isMainThread)
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        let windowsBefore = NSApp.windows.count
+        var failures: [String] = []
+        func check(_ name: String, _ condition: Bool) {
+            if !condition { failures.append(name) }
+        }
+        check("idle system sleep remains allowed", !options.contains(.idleSystemSleepDisabled))
+        check("display sleep remains allowed", !options.contains(.idleDisplaySleepDisabled))
+        check("no latency-critical activity", !options.contains(.latencyCritical))
+        let activity = SLBMonitorActivity()
+        defer { activity.stop() }
+        check("activity is inactive before monitoring", !activity.isActive)
+        check("stop before start is harmless", !activity.stop())
+        check("monitor starts one activity", activity.start() && activity.isActive)
+        let firstToken = activity.token as AnyObject?
+        check("repeated start is harmless", !activity.start())
+        check("repeated start retains the same token", activity.token as AnyObject? === firstToken)
+        check("monitor stop ends its activity", activity.stop() && !activity.isActive)
+        check("repeated stop is harmless", !activity.stop())
+        check("monitor can restart", activity.start() && activity.isActive)
+        check("restarted monitor releases its activity", activity.stop() && !activity.isActive)
+        check("headless test creates no windows", NSApp.windows.count == windowsBefore)
+        check("headless test never activates application", !NSRunningApplication.current.isActive)
+        return failures
+    }
+}
+
 /// The watchdog observes progress on the UI thread. Registering the same timer
 /// in AppKit's nested modes keeps ordinary menu tracking and modal panels from
 /// looking like a frozen UI; an actual blocked main thread still stops it.
@@ -28,6 +88,8 @@ enum SLBHeartbeat {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         let windowsBefore = NSApp.windows.count
+        let activity = SLBMonitorActivity()
+        activity.start()
         var failures: [String] = []
         var beats = 0
         var defaultOnlyBeats = 0
@@ -44,6 +106,7 @@ enum SLBHeartbeat {
         defer {
             timer.invalidate()
             defaultOnly.invalidate()
+            activity.stop()
         }
         func check(_ name: String, _ condition: Bool) {
             if !condition { failures.append(name) }

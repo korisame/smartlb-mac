@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -123,7 +124,9 @@ func EligibleServices(ctx context.Context) ([]string, error) {
 }
 
 // EnableSOCKS sets SOCKS5 on every eligible service and turns OFF any HTTP/
-// HTTPS web proxy. Returns the modified services.
+// HTTPS web proxy. Returns the configured/confirmed services. Current settings
+// are read from networksetup, never cached: a safety-off can retain the desired
+// endpoint and cleanup values, so rearming only needs to turn SOCKS back on.
 func EnableSOCKS(ctx context.Context, host string, port int) ([]string, error) {
 	services, err := EligibleServices(ctx)
 	if err != nil {
@@ -137,18 +140,128 @@ func EnableSOCKS(ctx context.Context, host string, port int) ([]string, error) {
 		if err := ctx.Err(); err != nil {
 			return modified, fmt.Errorf("enable interrotto prima di %q: %w", svc, err)
 		}
-		if err := runNS(ctx, "-setsocksfirewallproxy", svc, host, fmt.Sprint(port)); err != nil {
-			return modified, fmt.Errorf("set SOCKS on %q: %w", svc, err)
+		socks, socksKnown := currentProxySettings(ctx, "-getsocksfirewallproxy", svc)
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
 		}
-		if err := runNS(ctx, "-setsocksfirewallproxystate", svc, "on"); err != nil {
-			return modified, fmt.Errorf("enable SOCKS on %q: %w", svc, err)
+		if !socksKnown || socks.server != host || socks.port != port || socks.authenticated {
+			if err := runNS(ctx, "-setsocksfirewallproxy", svc, host, fmt.Sprint(port)); err != nil {
+				return modified, fmt.Errorf("set SOCKS on %q: %w", svc, err)
+			}
 		}
-		_ = runNS(ctx, "-setwebproxystate", svc, "off")
-		_ = runNS(ctx, "-setsecurewebproxystate", svc, "off")
-		_ = runNS(ctx, append([]string{"-setproxybypassdomains", svc}, BypassDomains...)...)
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
+		}
+		if !socksKnown || !socks.enabled {
+			if err := runNS(ctx, "-setsocksfirewallproxystate", svc, "on"); err != nil {
+				return modified, fmt.Errorf("enable SOCKS on %q: %w", svc, err)
+			}
+		}
+		// SOCKS is configured or confirmed. Accessory cleanup errors remain
+		// tolerated, and a preemption during cleanup must retain this receipt.
 		modified = append(modified, svc)
+		web, webKnown := currentProxySettings(ctx, "-getwebproxy", svc)
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
+		}
+		if !webKnown || web.enabled {
+			_ = runNS(ctx, "-setwebproxystate", svc, "off")
+		}
+		secureWeb, secureWebKnown := currentProxySettings(ctx, "-getsecurewebproxy", svc)
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
+		}
+		if !secureWebKnown || secureWeb.enabled {
+			_ = runNS(ctx, "-setsecurewebproxystate", svc, "off")
+		}
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
+		}
+		bypassOut, bypassErr := boundedRun(ctx, networksetupPath, "-getproxybypassdomains", svc)
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
+		}
+		if bypassErr != nil || !proxyBypassMatches(bypassOut, BypassDomains) {
+			_ = runNS(ctx, append([]string{"-setproxybypassdomains", svc}, BypassDomains...)...)
+		}
+		if err := ctx.Err(); err != nil {
+			return modified, fmt.Errorf("enable interrotto su %q: %w", svc, err)
+		}
 	}
 	return modified, nil
+}
+
+type proxySettings struct {
+	enabled       bool
+	server        string
+	port          int
+	authenticated bool
+}
+
+// A failed, incomplete or unfamiliar read is not evidence that a write can be
+// skipped. In that case EnableSOCKS retains the previous unconditional write.
+func currentProxySettings(ctx context.Context, getter, service string) (proxySettings, bool) {
+	if ctx.Err() != nil {
+		return proxySettings{}, false
+	}
+	out, err := boundedRun(ctx, networksetupPath, getter, service)
+	if err != nil {
+		return proxySettings{}, false
+	}
+	var settings proxySettings
+	seen := make(map[string]bool, 4)
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if !ok || seen[key] {
+			return proxySettings{}, false
+		}
+		seen[key] = true
+		switch key {
+		case "Enabled":
+			if value != "Yes" && value != "No" {
+				return proxySettings{}, false
+			}
+			settings.enabled = value == "Yes"
+		case "Server":
+			settings.server = value
+		case "Port":
+			port, err := strconv.Atoi(value)
+			if err != nil || port < 0 || port > 65535 {
+				return proxySettings{}, false
+			}
+			settings.port = port
+		case "Authenticated Proxy Enabled":
+			if value != "0" && value != "1" {
+				return proxySettings{}, false
+			}
+			settings.authenticated = value == "1"
+		default:
+			return proxySettings{}, false
+		}
+	}
+	if len(seen) != 4 || (settings.enabled && (settings.server == "" || settings.port == 0)) {
+		return proxySettings{}, false
+	}
+	return settings, true
+}
+
+func proxyBypassMatches(out []byte, domains []string) bool {
+	// An empty response (including a test runner's nil, nil response) carries
+	// no proof. An empty desired list keeps the previous clearing command.
+	if len(domains) == 0 || len(bytes.TrimSpace(out)) == 0 {
+		return false
+	}
+	current := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(current) != len(domains) {
+		return false
+	}
+	for i, domain := range current {
+		if strings.TrimSpace(domain) != domains[i] || len(strings.Fields(domain)) != 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // Disable turns off all proxy types on every eligible service and resets the

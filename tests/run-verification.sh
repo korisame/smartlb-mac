@@ -17,6 +17,7 @@ swiftc -O menubar/*.swift -o "$task_build/SmartLB"
 "$task_build/SmartLB" --self-test-login
 "$task_build/SmartLB" --self-test-downloads
 "$task_build/SmartLB" --self-test-heartbeat
+"$task_build/SmartLB" --self-test-monitor-activity
 bash tests/run-portal-coordinator-tests.sh
 bash tests/run-portal-form-tests.sh
 printf '%s\n' 'SmartLB verification: PASS (host network unchanged)'

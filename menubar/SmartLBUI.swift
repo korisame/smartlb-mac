@@ -98,8 +98,8 @@ struct LinkInfo: Sendable, Equatable, Identifiable {
     /// In panchina: ha fallito traffico vero e non riceve nuove connessioni
     /// finche' non scade la quarantena.
     var quarantined: Bool = false
-    /// In riserva: funziona, ma e' troppo peggiore del migliore per prendersi
-    /// traffico. Resta pronto per il failover.
+    /// In riserva per latenza/stabilita'. Puo' restare disponibile al traffico
+    /// automatico bilanciato/bandwidth quando il daemon lo conferma.
     var standby: Bool = false
     var health: String = ""
     /// Quota storica delle SCELTE di policy dell'ultimo minuto finite su
@@ -114,7 +114,12 @@ struct LinkInfo: Sendable, Equatable, Identifiable {
     var connSharePct: Double? = nil
     var proofAgeMs: Int? = nil
     var bandwidthKnown: Bool? = nil
+    var upMbps: Double? = nil
+    var downMbps: Double? = nil
+    var upBandwidthKnown: Bool? = nil
+    var downBandwidthKnown: Bool? = nil
     var bulkEligible: Bool? = nil
+    var automaticEligible: Bool? = nil
     var retryAfterMs: Int? = nil
     var ipv4Health: String? = nil
     var ipv6Health: String? = nil
@@ -127,9 +132,27 @@ struct LinkInfo: Sendable, Equatable, Identifiable {
             return "Verifica non riuscita, controllo il rientro"
         }
         if health == "probing" || health == "suspect" || health == "recovering" { return "Verifico Internet su questa rete" }
-        if standby && bulkEligible == true { return "Pronta per download e recupero" }
+        if standby && automaticEligible == true { return "Disponibile per traffico automatico" }
+        if standby && automaticEligible == nil && bulkEligible == true { return "Pronta per download e recupero" }
         if let age = proofAgeMs, age >= 0 { return "Internet verificato \(age / 1000) s fa" }
         return nil
+    }
+
+    /// Capacita' osservate: non sono la velocita' nominale del collegamento.
+    /// Un daemon precedente conserva la sua singola stima senza inventare
+    /// una suddivisione download/upload che non ha misurato.
+    var capacityLabel: String? {
+        func value(_ mbps: Double?, _ known: Bool?) -> String {
+            guard known != false, let mbps, mbps.isFinite, mbps > 0 else { return "in misura" }
+            return String(format: mbps >= 10 ? "%.0f Mbps" : "%.1f Mbps", mbps)
+        }
+        if upMbps != nil || downMbps != nil || upBandwidthKnown != nil || downBandwidthKnown != nil {
+            return "Capacità osservata · ↓ \(value(downMbps, downBandwidthKnown)) · ↑ \(value(upMbps, upBandwidthKnown))"
+        }
+        if mbps.isFinite && mbps > 0 && bandwidthKnown != false {
+            return "Capacità osservata · " + value(mbps, bandwidthKnown)
+        }
+        return bandwidthKnown == false ? "Capacità in misura" : nil
     }
 
     /// Probe errors are historical until the next epoch. Show them only while
@@ -172,7 +195,9 @@ extension IfaceStatus {
                  upBytes: up_bytes ?? 0, downBytes: down_bytes ?? 0,
                  bytesSharePct: bytes_share_pct, connSharePct: conn_share_pct,
                  proofAgeMs: proof_age_ms, bandwidthKnown: bandwidth_known,
-                 bulkEligible: bulk_eligible, retryAfterMs: retry_after_ms,
+                 upMbps: up_bw_mbps, downMbps: down_bw_mbps,
+                 upBandwidthKnown: up_bandwidth_known, downBandwidthKnown: down_bandwidth_known,
+                 bulkEligible: bulk_eligible, automaticEligible: automatic_eligible, retryAfterMs: retry_after_ms,
                  ipv4Health: ipv4_health, ipv6Health: ipv6_health,
                  ipv4ProbeError: ipv4_probe_error, ipv6ProbeError: ipv6_probe_error)
     }
@@ -309,10 +334,11 @@ struct SLBPanel: View {
             }
             trafficSection
             Button(action: onDownloads) {
-                Label("Download con più reti…", systemImage: "arrow.down.circle")
+                Label("Scarica un file…", systemImage: "arrow.down.circle")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(SLBButtonStyle(tint: SLBTheme.link))
+            .help("Strumento facoltativo per un singolo file: usa blocchi HTTP Range se il server li supporta. La distribuzione automatica delle app funziona con il proxy attivo.")
             if !model.links.isEmpty { linksSection }
             loginSection
             footer
@@ -383,6 +409,10 @@ struct SLBPanel: View {
     /// espone ancora questa telemetria, mai uno zero inventato.
     private var trafficSection: some View {
         VStack(alignment: .leading, spacing: 5) {
+            Text("Download e upload automatici")
+                .font(.system(size: 11, weight: .semibold))
+            Text("Per le app che usano SmartLB, con proxy attivo.")
+                .font(.system(size: 9.5)).foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 SLBTile(icon: "arrow.up.circle", label: "upload", value: model.upBytesLabel, tint: SLBTheme.link)
                 SLBTile(icon: "arrow.down.circle", label: "download", value: model.downBytesLabel, tint: SLBTheme.link)
@@ -392,7 +422,10 @@ struct SLBPanel: View {
                 Text(line).font(.system(size: 9.5)).foregroundStyle(.tertiary)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
-            Text("Solo traffico SOCKS · quote dell’ultimo minuto")
+            Text("Nuove connessioni TCP · UDP/QUIC esclusi")
+                .font(.system(size: 9)).foregroundStyle(.secondary)
+                .help("Le modalità bilanciata e banda distribuiscono le nuove connessioni SOCKS TCP sulle reti sane disponibili. Le connessioni già attive restano sulla rete scelta. Le app che ignorano il proxy e il traffico UDP/QUIC sono fuori copertura.")
+            Text("Traffico SOCKS dall’avvio · quote dell’ultimo minuto")
                 .font(.system(size: 9)).foregroundStyle(.secondary)
         }
     }
@@ -413,7 +446,7 @@ struct SLBPanel: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
                         if link.quarantined || link.standby || link.health == "suspect" || link.health == "recovering" || link.health == "probing" {
-                            Text(link.health == "recovering" ? "in recupero" : (link.health == "suspect" || link.health == "probing") ? "in verifica" : link.quarantined ? "in quarantena" : "in riserva")
+                            Text(link.health == "recovering" ? "in recupero" : (link.health == "suspect" || link.health == "probing") ? "in verifica" : link.quarantined ? "in quarantena" : link.automaticEligible == true ? "automatica" : "in riserva")
                                 .font(.system(size: 9, weight: .semibold))
                                 .padding(.horizontal, 5).padding(.vertical, 1.5)
                                 .background(Capsule().fill(SLBTheme.warn.opacity(0.18)))
@@ -424,6 +457,12 @@ struct SLBPanel: View {
                             .font(.system(size: 10, weight: .medium, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                    }
+                    if let capacity = link.capacityLabel {
+                        Text(capacity).font(.system(size: 9.5)).monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help("Stime basate sul traffico misurato, separate per download e upload quando disponibili.")
                     }
                     if model.telemetry != nil {
                         Text("↑ \(SLBFormat.bytes(link.upBytes)) · ↓ \(SLBFormat.bytes(link.downBytes))")
@@ -461,8 +500,6 @@ struct SLBPanel: View {
     private func detail(_ link: LinkInfo) -> String {
         var parts: [String] = []
         if link.rtt > 0 { parts.append("\(Int(link.rtt))ms") }
-        if link.mbps > 0 { parts.append("~\(Int(link.mbps))Mbps") }
-        else if link.bandwidthKnown == false { parts.append("banda in misura") }
         if link.loss > 0 { parts.append("\(Int(link.loss * 100))% sonde fallite") }
         // Quota byte reale (nuova, misurata sul traffico davvero passato) e
         // quota delle scelte di policy (storica, non necessariamente il

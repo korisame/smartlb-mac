@@ -263,6 +263,20 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
     Ok(out)
 }
 
+#[derive(Debug)]
+struct CommandFailure {
+    exit_code: Option<i32>,
+}
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.exit_code {
+            Some(code) => write!(f, "discovery command exited with code {code}"),
+            None => f.write_str("discovery command terminated without an exit code"),
+        }
+    }
+}
+impl std::error::Error for CommandFailure {}
+
 async fn read_command(command: &str, args: &[&str]) -> io::Result<String> {
     let output = timeout(
         Duration::from_secs(2),
@@ -270,10 +284,49 @@ async fn read_command(command: &str, args: &[&str]) -> io::Result<String> {
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "discovery command timeout"))??;
+    parse_command_output(output)
+}
+
+fn parse_command_output(output: std::process::Output) -> io::Result<String> {
     if !output.status.success() {
-        return Err(io::Error::other("discovery command unsuccessful"));
+        return Err(io::Error::other(CommandFailure {
+            exit_code: output.status.code(),
+        }));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn optional_command_output(result: io::Result<String>) -> io::Result<String> {
+    match result {
+        // route get can report no route for an absent address family, and
+        // ipconfig getsummary can report no configured service. Only a normal
+        // completed command's nonzero exit may mean this optional absence.
+        Err(error)
+            if error.kind() == io::ErrorKind::Other
+                && error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<CommandFailure>())
+                    .is_some_and(|failure| failure.exit_code.is_some()) =>
+        {
+            Ok(String::new())
+        }
+        other => other,
+    }
+}
+
+async fn collect_discovery(
+    mut tasks: tokio::task::JoinSet<io::Result<Interface>>,
+) -> io::Result<Vec<Interface>> {
+    let mut out = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        out.push(result.map_err(io::Error::other)??);
+    }
+    // A transient metadata read failure aborts the entire snapshot instead of
+    // publishing empty identity attributes or a partially discovered vector.
+    // Network retains its previous snapshot; independent health proofs still
+    // expire normally and no interface gains admission from this fallback.
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 fn hardware_ports(text: &str) -> BTreeMap<String, String> {
@@ -394,8 +447,9 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
                     read_command("/sbin/route", &v6_args),
                     read_command("/usr/sbin/ipconfig", &summary_args)
                 );
-                let v4 = gateway(&v4.unwrap_or_default());
-                let v6 = gateway(&v6.unwrap_or_default());
+                let v4 = gateway(&optional_command_output(v4)?);
+                let v6 = gateway(&optional_command_output(v6)?);
+                let summary = optional_command_output(summary)?;
                 let gateway = match (v4.is_empty(), v6.is_empty()) {
                     (false, false) => format!("v4={v4};v6={v6}"),
                     (false, true) => v4,
@@ -412,7 +466,7 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(",");
-                Interface {
+                Ok(Interface {
                     name,
                     hardware_port: port,
                     index: a.index,
@@ -422,21 +476,16 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
                     dns: resolvers,
                     network: format!(
                         "{};ipv4={extra_v4};{};link_flags={}",
-                        network_summary(&summary.unwrap_or_default()),
+                        network_summary(&summary),
                         a.masks.join(";"),
                         a.flags
                     ),
                     epoch: 0,
                     cellular,
-                }
+                })
             });
         }
-        let mut out = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            out.push(result.map_err(io::Error::other)?);
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        collect_discovery(tasks).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -460,6 +509,104 @@ fn is_virtual(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_metadata_accepts_normal_absence_but_preserves_transient_failures() {
+        let route = "route to: default\n gateway: fe80::1%en7\n";
+        assert_eq!(optional_command_output(Ok(route.into())).unwrap(), route);
+        assert_eq!(
+            optional_command_output(Err(io::Error::other(CommandFailure { exit_code: Some(1) })))
+                .unwrap(),
+            ""
+        );
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            let error =
+                optional_command_output(Err(io::Error::new(kind, "read failed"))).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), "read failed");
+        }
+        let signal =
+            optional_command_output(Err(io::Error::other(CommandFailure { exit_code: None })))
+                .unwrap_err();
+        assert!(signal.get_ref().unwrap().is::<CommandFailure>());
+    }
+    #[tokio::test]
+    async fn command_exit_failure_is_distinct_from_spawn_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        // Parse a completed output directly so loaded-host process scheduling
+        // cannot turn the regression fixture into an unrelated timeout.
+        let completed = parse_command_output(std::process::Output {
+            status: std::process::ExitStatus::from_raw(7 << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+        .unwrap_err();
+        assert_eq!(completed.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            completed
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<CommandFailure>()
+                .unwrap()
+                .exit_code,
+            Some(7)
+        );
+        // Required discovery commands retain this error; only explicitly
+        // optional metadata reads may reinterpret the completed exit.
+        assert_eq!(optional_command_output(Err(completed)).unwrap(), "");
+        let spawned = read_command("/smartlb-test-missing-discovery-command", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(spawned.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            optional_command_output(Err(spawned)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    fn discovery_fixture(name: &str) -> Interface {
+        Interface {
+            name: name.into(),
+            hardware_port: "fixture".into(),
+            index: 1,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: "127.0.0.2".into(),
+            dns: vec![],
+            network: "SSID : fixture".into(),
+            epoch: 0,
+            cellular: false,
+        }
+    }
+    #[tokio::test]
+    async fn discovery_snapshot_requires_every_interface_metadata_read_to_succeed() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async { Ok(discovery_fixture("first-complete")) });
+        tasks.spawn(async {
+            tokio::task::yield_now().await;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "other interface metadata timeout",
+            ))
+        });
+        assert_eq!(
+            collect_discovery(tasks).await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let mut complete = tokio::task::JoinSet::new();
+        complete.spawn(async { Ok(discovery_fixture("two")) });
+        complete.spawn(async { Ok(discovery_fixture("one")) });
+        let snapshot = collect_discovery(complete).await.unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].name, "one");
+        assert_eq!(snapshot[1].name, "two");
+        assert_eq!(snapshot[0].gateway, "127.0.0.2");
+        assert_eq!(snapshot[0].network, "SSID : fixture");
+    }
     #[test]
     fn resolver_blocks_remain_scoped() {
         let dns = scoped_dns(

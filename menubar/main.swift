@@ -39,7 +39,12 @@ struct IfaceStatus: Codable {
     let proof_age_ms: Int?
     let reason: String?
     let bandwidth_known: Bool?
+    let up_bw_mbps: Double?
+    let down_bw_mbps: Double?
+    let up_bandwidth_known: Bool?
+    let down_bandwidth_known: Bool?
     let bulk_eligible: Bool?
+    let automatic_eligible: Bool?
     let eligible: Bool?
     let retry_after_ms: Int?
     // share_pct: quota storica delle SCELTE di policy (non necessariamente il
@@ -79,6 +84,7 @@ struct Status: Codable {
     // during a DHCP roam, even though it had already measured 100% loss.
     var usableIfaces: [IfaceStatus] {
         activeIfaces.filter { link in
+            if let automatic = link.automatic_eligible { return automatic && !(link.quarantined ?? false) }
             if let bulk = link.bulk_eligible { return bulk && !(link.quarantined ?? false) }
             return link.samples >= 3 && link.loss < 0.45 && !(link.quarantined ?? false)
                 && (link.sample_age_ms == nil || (0...4000).contains(link.sample_age_ms!))
@@ -365,6 +371,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     var downloadsController: SLBDownloadsWindowController?
     var timer: Timer?
     var hbTimer: Timer?
+    private let monitorActivity = SLBMonitorActivity()
     /// Quando il proxy e' stato acceso o spento l'ultima volta: alimenta
     /// l'isteresi che impedisce di far oscillare la configurazione di rete.
     var lastSwitchAt = Date.distantPast
@@ -426,6 +433,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.syncWidth()
         }
+        monitorActivity.start()
         writeHeartbeat()
         logEvent("start", [("pid", "\(ProcessInfo.processInfo.processIdentifier)"),
                            ("dwell", "\(Int(proxyEnableDwell))s")])
@@ -444,6 +452,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     // applicationWillTerminate: chiusura pulita => spegni il proxy => internet default.
     func applicationWillTerminate(_ n: Notification) {
+        timer?.invalidate()
+        hbTimer?.invalidate()
+        monitorActivity.stop()
         portalLogin.stop()
         removeHeartbeat()
         // Intento AUTOMATICO, non manuale: chiudere l'app spegne il proxy per
@@ -750,7 +761,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func rebuildMenu() {
         menu.removeAllItems()
-        let downloadsItem = NSMenuItem(title: "Download con più reti…", action: #selector(openDownloads), keyEquivalent: "")
+        let downloadsItem = NSMenuItem(title: "Scarica un file…", action: #selector(openDownloads), keyEquivalent: "")
         downloadsItem.target = self
         menu.addItem(downloadsItem)
         menu.addItem(.separator())
@@ -783,14 +794,16 @@ final class AppController: NSObject, NSApplicationDelegate {
             for i in s.activeIfaces.sorted(by: { ($0.bw_mbps ?? 0) > ($1.bw_mbps ?? 0) }) {
                 let port = i.hardware_port.isEmpty ? i.name : i.hardware_port
                 let rtt = i.rtt_ms > 0 ? String(format: "%.0fms", i.rtt_ms) : "?"
-                let bw = (i.bw_mbps ?? 0) > 0 ? String(format: "%.0fMbps", i.bw_mbps!) : "?"
-                var benched = String(format: " · %.0f%% traffico", i.share_pct ?? 0)
+                let capacity = i.linkInfo.capacityLabel.map { " · " + $0 } ?? ""
+                var benched = i.bytes_share_pct.map { String(format: " · %.0f%% byte", $0) } ?? ""
                 if i.quarantined ?? false { benched = " · IN QUARANTENA" }
                 else if i.standby ?? false {
-                    benched = i.bulk_eligible == true ? " · PRONTA PER DOWNLOAD E RECUPERO" : " · IN RISERVA"
+                    if i.automatic_eligible == true { benched = " · DISPONIBILE PER TRAFFICO AUTOMATICO" }
+                    else if i.automatic_eligible == nil && i.bulk_eligible == true { benched = " · PRONTA PER DOWNLOAD E RECUPERO" }
+                    else { benched = " · IN RISERVA" }
                 }
                 let it = NSMenuItem(
-                    title: "\(port) · \(s.latencyLabel) \(rtt) · \(bw) · loss \(String(format: "%.0f%%", i.loss*100))\(benched)",
+                    title: "\(port) · \(s.latencyLabel) \(rtt)\(capacity) · loss \(String(format: "%.0f%%", i.loss*100))\(benched)",
                     action: nil, keyEquivalent: "")
                 it.isEnabled = false
                 menu.addItem(it)
@@ -1054,6 +1067,16 @@ extension NSFont {
     }
 }
 
+if CommandLine.arguments.contains("--self-test-monitor-activity") {
+    let failures = MainActor.assumeIsolated { SLBMonitorActivity.selfTest() }
+    if failures.isEmpty {
+        print("monitor activity self-test: PASS (idempotent lifecycle; idle/display sleep allowed; headless)")
+        exit(0)
+    }
+    fputs("monitor activity self-test: FAIL -> \(failures.joined(separator: ", "))\n", stderr)
+    exit(1)
+}
+
 if CommandLine.arguments.contains("--self-test-heartbeat") {
     let failures = MainActor.assumeIsolated { SLBHeartbeat.selfTest() }
     if failures.isEmpty {
@@ -1308,6 +1331,22 @@ if CommandLine.arguments.contains("--self-test-downloads") {
     let fresh = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en7","index":7,"hardware_port":"iPhone USB","ipv4":"172.20.10.3","rtt_ms":90,"loss":0,"samples":3,"sample_age_ms":5000,"proof_age_ms":5000,"bulk_eligible":true,"eligible":false,"health":"active","standby":true}]}"#.utf8))
     precondition(fresh.usableIfaces.count == 1)
     precondition(fresh.ifaces[0].ipv4_probe_error == nil && fresh.ifaces[0].linkInfo.probeErrorLabel == nil)
+    precondition(fresh.ifaces[0].automatic_eligible == nil)
+    precondition(fresh.ifaces[0].linkInfo.evidenceLabel == "Pronta per download e recupero")
+    let automatic = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en7","index":7,"hardware_port":"iPhone USB","ipv4":"172.20.10.3","rtt_ms":90,"loss":0,"samples":3,"bulk_eligible":true,"automatic_eligible":true,"eligible":false,"health":"active","standby":true,"bw_mbps":250,"up_bw_mbps":12.5,"down_bw_mbps":80,"up_bandwidth_known":true,"down_bandwidth_known":true}]}"#.utf8))
+    var automaticLink = automatic.ifaces[0].linkInfo
+    precondition(automatic.usableIfaces.count == 1)
+    precondition(automaticLink.evidenceLabel == "Disponibile per traffico automatico")
+    precondition(automaticLink.capacityLabel == "Capacità osservata · ↓ 80 Mbps · ↑ 12 Mbps")
+    automaticLink.upBandwidthKnown = false
+    precondition(automaticLink.capacityLabel == "Capacità osservata · ↓ 80 Mbps · ↑ in misura")
+    automaticLink.automaticEligible = false
+    precondition(automaticLink.evidenceLabel == nil)
+    automaticLink.quarantined = true
+    automaticLink.automaticEligible = true
+    precondition(automaticLink.evidenceLabel == "Verifica non riuscita, controllo il rientro")
+    let excluded = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en7","index":7,"hardware_port":"iPhone USB","ipv4":"172.20.10.3","rtt_ms":90,"loss":0,"samples":3,"bulk_eligible":true,"automatic_eligible":false,"health":"active"}]}"#.utf8))
+    precondition(excluded.usableIfaces.isEmpty)
     let failed = try! JSONDecoder().decode(Status.self, from: Data(#"{"ifaces":[{"name":"en0","index":4,"hardware_port":"Wi-Fi","ipv4":"192.168.1.2","rtt_ms":0,"loss":1,"samples":3,"health":"quarantined","quarantined":true,"ipv4_health":"quarantined","ipv6_health":"suspect","ipv4_probe_error":"dns+timeout","ipv6_probe_error":"tls"}]}"#.utf8))
     var diagnostic = failed.ifaces[0].linkInfo
     precondition(diagnostic.probeErrorLabel == "Ultima prova fallita · IPv4: DNS non disponibile, tempo di attesa scaduto · IPv6: verifica TLS non riuscita")
@@ -1325,6 +1364,41 @@ if CommandLine.arguments.contains("--self-test-downloads") {
     diagnostic.ipv4ProbeError = ""
     precondition(diagnostic.probeErrorLabel == nil)
     print("download UI contract self-test: PASS")
+    exit(0)
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--render-panel"), CommandLine.arguments.count > index + 1 {
+    let output = CommandLine.arguments[index + 1]
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        let model = SLBModel()
+        model.mode = "balanced"
+        model.netState = "open"
+        model.daemonUp = true
+        model.proxyOn = true
+        model.sessionStartedAt = Date().addingTimeInterval(-1260)
+        model.upBytesTotal = 104857600
+        model.downBytesTotal = 1258291200
+        model.telemetry = try! JSONDecoder().decode(Telemetry.self, from: Data(#"{"started_at":"2026-10-19T12:00:00Z","window_seconds":60,"attempts":128,"successes":125,"failures":3,"recovered":2,"hedge_wins":0,"cancelled":0,"blocked":0,"last_recovery_ms":120}"#.utf8))
+        model.links = [
+            LinkInfo(name: "en0", port: "Wi-Fi", ip: "", rtt: 24, loss: 0, mbps: 110, samples: 5, health: "active", upBytes: 62914560, downBytes: 838860800, bytesSharePct: 66, proofAgeMs: 1000, upMbps: 25, downMbps: 110, upBandwidthKnown: true, downBandwidthKnown: true, automaticEligible: true),
+            LinkInfo(name: "en7", port: "iPhone USB", ip: "", rtt: 75, loss: 0, mbps: 65, samples: 5, standby: true, health: "active", upBytes: 41943040, downBytes: 419430400, bytesSharePct: 34, proofAgeMs: 2000, upMbps: 12.5, downMbps: 65, upBandwidthKnown: false, downBandwidthKnown: true, automaticEligible: true)
+        ]
+        let view = NSHostingView(rootView: SLBPanel(model: model, onProxyToggle: {}, onRetryNow: {}, onLogin: {}, onAutoLoginChanged: { _ in }, onDashboard: {}, onPanic: {}, onQuit: {}).environment(\.colorScheme, .light).background(Color(nsColor: .windowBackgroundColor)))
+        let size = NSSize(width: 372, height: ceil(view.fittingSize.height))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = view
+        view.frame = NSRect(origin: .zero, size: size)
+        window.layoutIfNeeded()
+        view.layoutSubtreeIfNeeded()
+        let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+        view.cacheDisplay(in: view.bounds, to: image)
+        try! image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output))
+    }
+    print("automatic traffic panel preview rendered")
     exit(0)
 }
 

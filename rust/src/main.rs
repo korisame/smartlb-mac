@@ -35,6 +35,62 @@ struct Args {
 }
 
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const TARGET_NOFILE_SOFT_LIMIT: libc::rlim_t = 8192;
+
+#[derive(Debug)]
+struct FileDescriptorLimit {
+    soft_before: libc::rlim_t,
+    soft_after: libc::rlim_t,
+    hard: libc::rlim_t,
+}
+
+fn nofile_target_soft_limit(soft: libc::rlim_t, hard: libc::rlim_t) -> libc::rlim_t {
+    soft.max(hard.min(TARGET_NOFILE_SOFT_LIMIT))
+}
+
+fn raise_nofile_soft_limit() -> io::Result<FileDescriptorLimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes to a valid, initialized rlimit; this runs before
+    // Tokio starts worker threads and does not change another process's limits.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let soft_before = limit.rlim_cur;
+    let soft_after = nofile_target_soft_limit(soft_before, limit.rlim_max);
+    if soft_after > soft_before {
+        // Keep the inherited hard limit, including RLIM_INFINITY. On macOS,
+        // the finite 8192 target is below OPEN_MAX even when hard is unlimited.
+        limit.rlim_cur = soft_after;
+        // SAFETY: setrlimit reads a valid rlimit and only raises this process's
+        // soft limit within the inherited hard ceiling.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(FileDescriptorLimit {
+        soft_before,
+        soft_after,
+        hard: limit.rlim_max,
+    })
+}
+
+fn prepare_file_descriptor_limit() {
+    match raise_nofile_soft_limit() {
+        Ok(limit) => eprintln!(
+            "smartlbd-rust ev=nofile_limit soft_before={} soft={} hard={} target={}",
+            limit.soft_before, limit.soft_after, limit.hard, TARGET_NOFILE_SOFT_LIMIT
+        ),
+        Err(error) => eprintln!(
+            "smartlbd-rust ev=nofile_limit_failed kind={:?} errno={} target={}",
+            error.kind(),
+            error.raw_os_error().unwrap_or(0),
+            TARGET_NOFILE_SOFT_LIMIT
+        ),
+    }
+}
 
 fn build_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -51,6 +107,7 @@ fn shutdown_runtime(runtime: tokio::runtime::Runtime) {
 }
 
 fn main() {
+    prepare_file_descriptor_limit();
     let result = build_runtime().and_then(|runtime| {
         let result = runtime.block_on(run());
         shutdown_runtime(runtime);
@@ -255,6 +312,67 @@ mod tests {
         process::{Command, Stdio},
         time::Instant,
     };
+
+    #[test]
+    fn nofile_target_respects_hard_ceiling_and_preserves_higher_soft_limits() {
+        assert_eq!(nofile_target_soft_limit(64, 128), 128);
+        assert_eq!(nofile_target_soft_limit(256, libc::RLIM_INFINITY), 8192);
+        assert_eq!(nofile_target_soft_limit(16384, 32768), 16384);
+        assert_eq!(nofile_target_soft_limit(16384, libc::RLIM_INFINITY), 16384);
+    }
+
+    #[test]
+    fn nofile_limit_raises_to_inherited_hard_ceiling_in_real_process() {
+        const CHILD: &str = "SMARTLB_TEST_NOFILE_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let inherited = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 128,
+            };
+            // SAFETY: this exact test runs alone in a disposable subprocess.
+            // Lowering its hard limit cannot affect the parent test process.
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &inherited) },
+                0,
+                "cannot establish child limit: {}",
+                io::Error::last_os_error()
+            );
+            let changed = raise_nofile_soft_limit().unwrap();
+            assert_eq!(changed.soft_before, 64);
+            assert_eq!(changed.soft_after, 128);
+            assert_eq!(changed.hard, 128);
+            let mut actual = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: actual is a valid writable rlimit in this child process.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut actual) },
+                0
+            );
+            assert_eq!(actual.rlim_cur, 128);
+            assert_eq!(actual.rlim_max, 128);
+            println!("nofile-soft-raised-hard-preserved");
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::nofile_limit_raises_to_inherited_hard_ceiling_in_real_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child nofile adjustment failed: {stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("nofile-soft-raised-hard-preserved"));
+    }
 
     #[test]
     fn runtime_shutdown_bounds_inflight_blocking_work_in_real_process() {

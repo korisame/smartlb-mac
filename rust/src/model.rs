@@ -40,9 +40,26 @@ pub struct LinkStatus {
     pub bw_mbps: f64,
     pub bandwidth_known: bool,
     pub bandwidth_age_ms: i64,
+    /// Observed payload capacity, independently learned in each direction.
+    #[serde(default)]
+    pub up_bw_mbps: f64,
+    #[serde(default)]
+    pub down_bw_mbps: f64,
+    #[serde(default)]
+    pub up_bandwidth_known: bool,
+    #[serde(default)]
+    pub down_bandwidth_known: bool,
+    /// User payload averaged over the most recent two seconds.
+    #[serde(default)]
+    pub up_mbps: f64,
+    #[serde(default)]
+    pub down_mbps: f64,
     pub quarantined: bool,
     pub standby: bool,
     pub eligible: bool,
+    /// Healthy and within budget; automatic balancing may include standby.
+    #[serde(default)]
+    pub automatic_eligible: bool,
     pub bulk_eligible: bool,
     pub active_flows: u64,
     pub used_bytes: u64,

@@ -150,7 +150,7 @@ final class SLBDownloadsWindowController: NSWindowController {
     init(network: SLBModel) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 650),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "SmartLB · Download con più reti"
+        window.title = "SmartLB · Download parallelo di un file"
         window.minSize = NSSize(width: 540, height: 480)
         super.init(window: window)
         window.contentViewController = NSHostingController(rootView: SLBDownloadsView(model: downloadModel, network: network))
@@ -182,8 +182,8 @@ struct SLBDownloadsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Download con più reti").font(.system(size: 24, weight: .semibold))
-                    Text("Usa le connessioni verificate e rispetta il limite dati dell’iPhone. Il file è disponibile solo dopo la verifica.")
+                    Text("Download parallelo di un file").font(.system(size: 24, weight: .semibold))
+                    Text("Strumento facoltativo per un file tramite HTTP Range. Con il proxy attivo, SmartLB distribuisce già le nuove connessioni TCP delle app che lo usano.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 8) {
@@ -207,7 +207,7 @@ struct SLBDownloadsView: View {
                         TextField("64 caratteri esadecimali", text: $model.expectedHash).textFieldStyle(.roundedBorder)
                     }.font(.system(size: 11))
                     HStack {
-                        Text("Per i server compatibili, i blocchi sono distribuiti fra le reti disponibili.")
+                        Text("Con server HTTP Range compatibili, distribuisce i blocchi sulle reti verificate e rispetta il limite dati dell’iPhone. Il file è disponibile dopo la verifica.")
                             .font(.system(size: 10)).foregroundStyle(.secondary)
                         Spacer()
                         Button(model.starting ? "Avvio…" : "Scarica") { Task { await model.start() } }

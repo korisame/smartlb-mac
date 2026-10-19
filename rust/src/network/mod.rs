@@ -13,7 +13,7 @@ use budget::Budget;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use health::{Family, FamilyHealth, Phase};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::File,
     io,
     net::{IpAddr, SocketAddr},
@@ -27,11 +27,113 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const CAPACITY_TTL: Duration = Duration::from_secs(300);
+const PREPARATION_TIMEOUT: Duration = Duration::from_secs(30);
 const RATE_WINDOW: Duration = Duration::from_secs(2);
+const RATE_BUCKET: Duration = Duration::from_millis(250);
+const EXPLORATION_INTERVAL: u64 = 16;
 const CONTROLLED_LOOPBACK: &str = "smartlb-controlled-loopback";
 // DNS caches are process-wide; epochs must also be unique across isolated
 // Network instances used by fixtures or an in-process engine restart.
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Expected payload direction of a newly admitted flow. This never moves an
+/// existing connection; Unknown gives upload and download equal consideration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowDirection {
+    Unknown,
+    Download,
+    Upload,
+}
+impl FlowDirection {
+    fn index(self) -> usize {
+        match self {
+            Self::Unknown => 0,
+            Self::Download => 1,
+            Self::Upload => 2,
+        }
+    }
+}
+
+struct DirectionMetrics {
+    bw_mbps: f64,
+    capacity_at: Option<Instant>,
+    rate_start: Instant,
+    rate_bytes: u64,
+    // At most nine 250 ms buckets represent a two-second byte window. Socket
+    // occupancy is deliberately not a substitute for payload load.
+    recent: VecDeque<(Instant, u64)>,
+}
+impl DirectionMetrics {
+    fn new(now: Instant) -> Self {
+        Self {
+            bw_mbps: 0.0,
+            capacity_at: None,
+            rate_start: now,
+            rate_bytes: 0,
+            recent: VecDeque::new(),
+        }
+    }
+    fn capacity(&self, now: Instant) -> Option<f64> {
+        self.capacity_at
+            .filter(|at| now.saturating_duration_since(*at) <= CAPACITY_TTL)
+            .map(|_| self.bw_mbps)
+    }
+    fn set_capacity(&mut self, mbps: f64, now: Instant) {
+        if mbps.is_finite() && mbps > 0.0 {
+            self.bw_mbps = if self.capacity(now).is_some() {
+                self.bw_mbps * 0.65 + mbps * 0.35
+            } else {
+                mbps
+            };
+            self.capacity_at = Some(now);
+        }
+    }
+    fn record(&mut self, bytes: u64, now: Instant) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= RATE_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if bytes > 0 {
+            if let Some((at, total)) = self.recent.back_mut()
+                && now.saturating_duration_since(*at) < RATE_BUCKET
+            {
+                *total = total.saturating_add(bytes);
+            } else {
+                self.recent.push_back((now, bytes));
+            }
+        }
+        self.rate_bytes = self.rate_bytes.saturating_add(bytes);
+        let elapsed = now.saturating_duration_since(self.rate_start);
+        if elapsed >= RATE_WINDOW {
+            // A common interval per direction prevents overlapping flows from
+            // adding their individual measured rates. Idle samples teach no
+            // maximum capacity, and upload cannot train download or vice versa.
+            if self.rate_bytes >= 64 * 1024 {
+                self.set_capacity(
+                    self.rate_bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6,
+                    now,
+                );
+            }
+            self.rate_start = now;
+            self.rate_bytes = 0;
+        }
+    }
+    fn current_mbps(&self, now: Instant) -> f64 {
+        let bytes = self
+            .recent
+            .iter()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < RATE_WINDOW)
+            .map(|(_, bytes)| *bytes)
+            .fold(0, u64::saturating_add);
+        bytes as f64 * 8.0 / RATE_WINDOW.as_secs_f64() / 1e6
+    }
+    fn pressure(&self, now: Instant) -> f64 {
+        self.current_mbps(now) / self.capacity(now).unwrap_or(2.0).clamp(0.1, 10000.0)
+    }
+}
 
 pub struct Network {
     config: NetworkConfig,
@@ -128,6 +230,7 @@ struct State {
     budget: Budget,
     next_round: u64,
     sequence: u64,
+    automatic_sequence: [u64; 3],
     strategy: String,
     ssid: String,
 }
@@ -140,10 +243,10 @@ struct Link {
     connections: u64,
     up: u64,
     down: u64,
-    bw_mbps: f64,
-    capacity_at: Option<Instant>,
-    rate_start: Instant,
-    rate_bytes: u64,
+    up_metrics: DirectionMetrics,
+    down_metrics: DirectionMetrics,
+    automatic_credit: [f64; 3],
+    last_automatic_pick: [u64; 3],
     completed_start: Option<Instant>,
     completed_end: Option<Instant>,
     completed_bytes: u64,
@@ -168,10 +271,10 @@ impl Link {
             connections: 0,
             up: 0,
             down: 0,
-            bw_mbps: 0.0,
-            capacity_at: None,
-            rate_start: now,
-            rate_bytes: 0,
+            up_metrics: DirectionMetrics::new(now),
+            down_metrics: DirectionMetrics::new(now),
+            automatic_credit: [0.0; 3],
+            last_automatic_pick: [0; 3],
             completed_start: None,
             completed_end: None,
             completed_bytes: 0,
@@ -208,33 +311,31 @@ impl Link {
         }
     }
     fn capacity(&self, now: Instant) -> Option<f64> {
-        self.capacity_at
-            .filter(|at| now.saturating_duration_since(*at) <= CAPACITY_TTL)
-            .map(|_| self.bw_mbps)
+        self.down_metrics.capacity(now)
     }
     fn measure_rate(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.rate_start);
-        if elapsed >= RATE_WINDOW {
-            // Every flow contributes to one shared monotonic interval. Idle
-            // samples do not pretend to measure a link's maximum capacity.
-            if self.rate_bytes >= 64 * 1024 {
-                self.set_capacity(
-                    self.rate_bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6,
-                    now,
-                );
-            }
-            self.rate_start = now;
-            self.rate_bytes = 0;
-        }
+        self.up_metrics.record(0, now);
+        self.down_metrics.record(0, now);
     }
     fn set_capacity(&mut self, mbps: f64, now: Instant) {
-        if mbps.is_finite() && mbps > 0.0 {
-            self.bw_mbps = if self.capacity(now).is_some() {
-                self.bw_mbps * 0.65 + mbps * 0.35
-            } else {
-                mbps
-            };
-            self.capacity_at = Some(now);
+        self.down_metrics.set_capacity(mbps, now);
+    }
+    fn direction_capacity(&self, direction: FlowDirection, now: Instant) -> f64 {
+        let up = self.up_metrics.capacity(now).unwrap_or(2.0);
+        let down = self.down_metrics.capacity(now).unwrap_or(2.0);
+        match direction {
+            FlowDirection::Upload => up,
+            FlowDirection::Download => down,
+            FlowDirection::Unknown => (up * down).sqrt(),
+        }
+    }
+    fn pressure(&self, direction: FlowDirection, now: Instant) -> f64 {
+        match direction {
+            FlowDirection::Upload => self.up_metrics.pressure(now),
+            FlowDirection::Download => self.down_metrics.pressure(now),
+            FlowDirection::Unknown => {
+                self.up_metrics.pressure(now) + self.down_metrics.pressure(now)
+            }
         }
     }
 }
@@ -283,6 +384,7 @@ impl Network {
                 budget,
                 next_round: 0,
                 sequence: 0,
+                automatic_sequence: [0; 3],
                 strategy: config.strategy.clone(),
                 ssid: String::new(),
             }),
@@ -609,61 +711,113 @@ impl Network {
         target: &ProofTarget,
     ) -> io::Result<f64> {
         let start = Instant::now();
-        tokio::time::timeout(self.config.probe_timeout, async {
-            let real_index = std::ffi::CString::new(iface.name.as_str())
-                .ok()
-                .map(|name| unsafe { libc::if_nametoindex(name.as_ptr()) })
-                .unwrap_or(0);
-            if real_index != iface.index {
-                return Err(probe_failure("interface"));
-            }
-            let addrs = dns::resolve_on_interface_family(
-                iface,
-                target.host,
-                443,
-                self.config.probe_timeout,
-                family == Family::V6,
-            )
-            .await
-            .map_err(|error| {
-                probe_failure(if error.kind() == io::ErrorKind::TimedOut {
-                    "timeout"
-                } else {
-                    "dns"
-                })
-            })?;
-            let addrs: Vec<_> = addrs
-                .into_iter()
-                .filter(|addr| {
-                    public_internet_address(addr.ip()) && addr.is_ipv6() == (family == Family::V6)
-                })
-                .collect();
-            if addrs.is_empty() {
-                return Err(probe_failure("dns"));
-            }
-            let source = match family {
-                Family::V4 => iface.ipv4.parse::<IpAddr>().ok(),
-                Family::V6 => iface
-                    .ipv6
-                    .iter()
-                    .filter_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
-                    .find(|ip| public_internet_address(*ip)),
-            };
-            let client = self
-                .proof_client(iface, family, target.host, addrs, source)
-                .await?;
-            let url = format!(
-                "https://{}{}{}smartlb={}",
-                target.host,
-                target.path,
-                if target.path.contains('?') { "&" } else { "?" },
-                uuid::Uuid::new_v4().simple()
-            );
-            self.fetch_payload(iface, client, &url, target.body).await?;
-            Ok(start.elapsed().as_secs_f64() * 1000.0)
-        })
+        let real_index = std::ffi::CString::new(iface.name.as_str())
+            .ok()
+            .map(|name| unsafe { libc::if_nametoindex(name.as_ptr()) })
+            .unwrap_or(0);
+        if real_index != iface.index {
+            return Err(probe_failure("interface"));
+        }
+        let addrs = dns::resolve_on_interface_family(
+            iface,
+            target.host,
+            443,
+            self.config.probe_timeout,
+            family == Family::V6,
+        )
         .await
-        .map_err(|_| probe_failure("timeout"))?
+        .map_err(|error| {
+            probe_failure(if error.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "dns"
+            })
+        })?;
+        let addrs: Vec<_> = addrs
+            .into_iter()
+            .filter(|addr| {
+                public_internet_address(addr.ip()) && addr.is_ipv6() == (family == Family::V6)
+            })
+            .collect();
+        if addrs.is_empty() {
+            return Err(probe_failure("dns"));
+        }
+        let source = match family {
+            Family::V4 => iface.ipv4.parse::<IpAddr>().ok(),
+            Family::V6 => iface
+                .ipv6
+                .iter()
+                .filter_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
+                .find(|ip| public_internet_address(*ip)),
+        };
+        let url = format!(
+            "https://{}{}{}smartlb={}",
+            target.host,
+            target.path,
+            if target.path.contains('?') { "&" } else { "?" },
+            uuid::Uuid::new_v4().simple()
+        );
+        self.prepared_payload(
+            iface,
+            &url,
+            target.body,
+            start.elapsed(),
+            self.proof_client(iface, family, target.host, addrs, source),
+        )
+        .await
+    }
+    async fn prepared_payload<F>(
+        &self,
+        iface: &Interface,
+        url: &str,
+        expected: &str,
+        dns_elapsed: Duration,
+        prepare: F,
+    ) -> io::Result<f64>
+    where
+        F: std::future::Future<Output = io::Result<reqwest::Client>>,
+    {
+        self.prepared_payload_with_preparation_timeout(
+            iface,
+            url,
+            expected,
+            dns_elapsed,
+            prepare,
+            PREPARATION_TIMEOUT,
+        )
+        .await
+    }
+    async fn prepared_payload_with_preparation_timeout<F>(
+        &self,
+        iface: &Interface,
+        url: &str,
+        expected: &str,
+        dns_elapsed: Duration,
+        prepare: F,
+        preparation_timeout: Duration,
+    ) -> io::Result<f64>
+    where
+        F: std::future::Future<Output = io::Result<reqwest::Client>>,
+    {
+        let remaining = self
+            .config
+            .probe_timeout
+            .checked_sub(dns_elapsed)
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| probe_failure("timeout"))?;
+        // Local trust/Keychain work has its own deadline, so obsolete rounds
+        // cannot wait forever. Platform's four permits remain owned by native
+        // builds until their threads finish, even when this waiter times out.
+        // Preparation consumes neither WAN deadline nor RTT and admits no path;
+        // authenticated proofs retain their ordinary freshness TTL.
+        let client = tokio::time::timeout(preparation_timeout, prepare)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, ProbeFailure("preparation")))??;
+        let payload_start = Instant::now();
+        tokio::time::timeout(remaining, self.fetch_payload(iface, client, url, expected))
+            .await
+            .map_err(|_| probe_failure("timeout"))??;
+        Ok((dns_elapsed + payload_start.elapsed()).as_secs_f64() * 1000.0)
     }
     fn proof_client_builder(
         &self,
@@ -801,6 +955,92 @@ impl Network {
         }
         Ok(())
     }
+    /// Admit a new ordinary proxy flow. Balanced and bandwidth use every
+    /// healthy, under-budget path, including quality standby. Explicit latency
+    /// and stability retain their existing preferred-path and failover rules.
+    pub fn acquire_for(
+        self: &Arc<Self>,
+        strategy: &str,
+        direction: FlowDirection,
+        excluded: &[String],
+    ) -> Option<PathLease> {
+        let now = Instant::now();
+        let mut state = self.lock();
+        state.budget.roll(&Budget::current_month());
+        refresh_standby(&mut state, now);
+        let strategy = if valid_strategy(strategy) {
+            strategy.to_owned()
+        } else {
+            state.strategy.clone()
+        };
+        if matches!(strategy.as_str(), "latency" | "stability") {
+            drop(state);
+            return self.acquire(&strategy, false, excluded);
+        }
+        let mut candidates: Vec<_> = state
+            .links
+            .values()
+            .filter(|link| {
+                link.usable(now)
+                    && !state.budget.over(&link.iface.name)
+                    && !excluded.contains(&link.iface.name)
+            })
+            .map(|link| {
+                let score = direction_weight(link, &strategy, direction, now)
+                    / (1.0 + link.pressure(direction, now));
+                (link.iface.name.clone(), score)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let max = candidates.iter().map(|(_, w)| *w).fold(0.0, f64::max);
+        for (_, weight) in &mut candidates {
+            *weight = weight.max(max / 32.0);
+        }
+        let total: f64 = candidates.iter().map(|(_, weight)| *weight).sum();
+        let slot = direction.index();
+        state.automatic_sequence[slot] = state.automatic_sequence[slot].wrapping_add(1);
+        let sequence = state.automatic_sequence[slot];
+        for (name, weight) in &candidates {
+            let link = state.links.get_mut(name)?;
+            link.automatic_credit[slot] =
+                (link.automatic_credit[slot] + weight / total).clamp(-1.0, 1.0);
+        }
+        // Smooth weighted admission continues to work when serial flows drop
+        // their lease before the next request. Byte pressure discounts a busy
+        // direction; idle sockets carry no artificial capacity penalty.
+        let preferred = candidates.iter().max_by(|(a, _), (b, _)| {
+            let a = &state.links[a];
+            let b = &state.links[b];
+            a.automatic_credit[slot]
+                .total_cmp(&b.automatic_credit[slot])
+                .then_with(|| b.last_automatic_pick[slot].cmp(&a.last_automatic_pick[slot]))
+        });
+        // Exploration includes already measured links. For N continuously
+        // eligible paths in a fixed candidate set, a path waits at most 16+N-1
+        // admissions of this direction (oldest overdue first). This is a
+        // connection admission bound, never a guaranteed traffic percentage.
+        let overdue = candidates
+            .iter()
+            .filter(|(name, _)| {
+                sequence.wrapping_sub(state.links[name].last_automatic_pick[slot])
+                    >= EXPLORATION_INTERVAL
+            })
+            .min_by_key(|(name, _)| state.links[name].last_automatic_pick[slot]);
+        let selected = overdue.or(preferred)?.0.clone();
+        let link = state.links.get_mut(&selected)?;
+        link.automatic_credit[slot] -= 1.0;
+        link.last_automatic_pick[slot] = sequence;
+        link.active += 1;
+        link.connections += 1;
+        Some(PathLease {
+            iface: link.iface.clone(),
+            owner: Arc::downgrade(self),
+        })
+    }
+    /// Compatibility admission for explicit downloader jobs and older callers.
+    /// Bulk learns download capacity; non-bulk retains standby/lease preference.
     pub fn acquire(
         self: &Arc<Self>,
         strategy: &str,
@@ -999,8 +1239,8 @@ impl Network {
         {
             link.up = link.up.saturating_add(up);
             link.down = link.down.saturating_add(down);
-            link.rate_bytes = link.rate_bytes.saturating_add(up.saturating_add(down));
-            link.measure_rate(now);
+            link.up_metrics.record(up, now);
+            link.down_metrics.record(down, now);
         }
     }
     pub fn record_capacity(&self, iface: &Interface, bytes: u64, elapsed: Duration) {
@@ -1049,17 +1289,95 @@ impl Network {
             .filter(|l| l.usable(now) && !state.budget.over(&l.iface.name) && !l.standby)
             .map(|l| weight(l, &state.strategy, now))
             .sum();
-        state.links.values().map(|link| {
-            let h = link.best_health(now); let over = state.budget.over(&link.iface.name); let usable = link.usable(now); let eligible = usable && !over && !link.standby;
-            let stale = h.admitted && !usable;
-            let reason = if over { "monthly data cap reached".into() } else if stale { "authenticated payload proof expired; awaiting fresh round".into() } else if link.standby { "healthy standby: latency/jitter worse than preferred path; usable for bulk and failover".into() } else { h.reason.clone() };
-            LinkStatus { iface: link.iface.clone(), health: if stale { "probing".into() } else { h.phase.label().into() }, reason,
-                sample_age_ms: age(h.last_checked, now), proof_age_ms: age(h.last_proof, now), last_round_id: link.v4.last_round.max(link.v6.last_round), next_probe_ms: h.next_probe.saturating_duration_since(now).as_millis() as u64, retry_after_ms: h.until.map_or(0, |until| until.saturating_duration_since(now).as_millis() as u64),
-                rtt_ms: h.rtt(), jitter_ms: h.jitter(), loss: h.loss(), score: weight(link, &state.strategy, now), samples: h.samples.len(), bw_mbps: link.capacity(now).unwrap_or(0.0), bandwidth_known: link.capacity(now).is_some(), bandwidth_age_ms: age(link.capacity_at, now),
-                quarantined: !usable && (link.v4.phase == Phase::Quarantined || link.v6.phase == Phase::Quarantined), standby: link.standby, eligible, bulk_eligible: usable && !over, active_flows: link.active,
-                used_bytes: state.budget.used.get(&link.iface.name).copied().unwrap_or(0), cap_bytes: state.budget.caps.get(&link.iface.name).copied().unwrap_or(0), up_bytes: link.up, down_bytes: link.down,
-                share_pct: if eligible && total_weight > 0.0 {weight(link, &state.strategy, now) / total_weight * 100.0} else {0.0}, bytes_share_pct: (total_bytes > 0).then(|| (link.up.saturating_add(link.down)) as f64 / total_bytes as f64 * 100.0), conn_share_pct: (total_connections > 0).then(|| link.connections as f64 / total_connections as f64 * 100.0), ipv4_health: family_label(&link.v4, link.fixture, now), ipv6_health: family_label(&link.v6, link.fixture, now), ipv4_proof_age_ms: age(link.v4.last_proof, now), ipv6_proof_age_ms: age(link.v6.last_proof, now), ipv4_probe_error: link.v4.last_probe_error.clone(), ipv6_probe_error: link.v6.last_probe_error.clone() }
-        }).collect()
+        state
+            .links
+            .values()
+            .map(|link| {
+                let h = link.best_health(now);
+                let over = state.budget.over(&link.iface.name);
+                let usable = link.usable(now);
+                let eligible = usable && !over && !link.standby;
+                let stale = h.admitted && !usable;
+                let reason = if over {
+                    "monthly data cap reached".into()
+                } else if stale {
+                    "authenticated payload proof expired; awaiting fresh round".into()
+                } else if link.standby {
+                    "healthy quality standby; available to automatic balancing, bulk and failover"
+                        .into()
+                } else {
+                    h.reason.clone()
+                };
+                LinkStatus {
+                    iface: link.iface.clone(),
+                    health: if stale {
+                        "probing".into()
+                    } else {
+                        h.phase.label().into()
+                    },
+                    reason,
+                    sample_age_ms: age(h.last_checked, now),
+                    proof_age_ms: age(h.last_proof, now),
+                    last_round_id: link.v4.last_round.max(link.v6.last_round),
+                    next_probe_ms: h.next_probe.saturating_duration_since(now).as_millis() as u64,
+                    retry_after_ms: h.until.map_or(0, |until| {
+                        until.saturating_duration_since(now).as_millis() as u64
+                    }),
+                    rtt_ms: h.rtt(),
+                    jitter_ms: h.jitter(),
+                    loss: h.loss(),
+                    score: weight(link, &state.strategy, now),
+                    samples: h.samples.len(),
+                    bw_mbps: link.capacity(now).unwrap_or(0.0),
+                    bandwidth_known: link.capacity(now).is_some(),
+                    bandwidth_age_ms: age(link.down_metrics.capacity_at, now),
+                    up_bw_mbps: link.up_metrics.capacity(now).unwrap_or(0.0),
+                    down_bw_mbps: link.down_metrics.capacity(now).unwrap_or(0.0),
+                    up_bandwidth_known: link.up_metrics.capacity(now).is_some(),
+                    down_bandwidth_known: link.down_metrics.capacity(now).is_some(),
+                    up_mbps: link.up_metrics.current_mbps(now),
+                    down_mbps: link.down_metrics.current_mbps(now),
+                    quarantined: !usable
+                        && (link.v4.phase == Phase::Quarantined
+                            || link.v6.phase == Phase::Quarantined),
+                    standby: link.standby,
+                    eligible,
+                    automatic_eligible: usable && !over,
+                    bulk_eligible: usable && !over,
+                    active_flows: link.active,
+                    used_bytes: state
+                        .budget
+                        .used
+                        .get(&link.iface.name)
+                        .copied()
+                        .unwrap_or(0),
+                    cap_bytes: state
+                        .budget
+                        .caps
+                        .get(&link.iface.name)
+                        .copied()
+                        .unwrap_or(0),
+                    up_bytes: link.up,
+                    down_bytes: link.down,
+                    share_pct: if eligible && total_weight > 0.0 {
+                        weight(link, &state.strategy, now) / total_weight * 100.0
+                    } else {
+                        0.0
+                    },
+                    bytes_share_pct: (total_bytes > 0).then(|| {
+                        (link.up.saturating_add(link.down)) as f64 / total_bytes as f64 * 100.0
+                    }),
+                    conn_share_pct: (total_connections > 0)
+                        .then(|| link.connections as f64 / total_connections as f64 * 100.0),
+                    ipv4_health: family_label(&link.v4, link.fixture, now),
+                    ipv6_health: family_label(&link.v6, link.fixture, now),
+                    ipv4_proof_age_ms: age(link.v4.last_proof, now),
+                    ipv6_proof_age_ms: age(link.v6.last_proof, now),
+                    ipv4_probe_error: link.v4.last_probe_error.clone(),
+                    ipv6_probe_error: link.v6.last_probe_error.clone(),
+                }
+            })
+            .collect()
     }
 }
 async fn first_success<F: std::future::Future<Output = io::Result<f64>>>(
@@ -1124,8 +1442,11 @@ fn ssid_from_signature(signature: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 fn weight(link: &Link, strategy: &str, now: Instant) -> f64 {
+    direction_weight(link, strategy, FlowDirection::Download, now)
+}
+fn direction_weight(link: &Link, strategy: &str, direction: FlowDirection, now: Instant) -> f64 {
     let h = link.best_health(now);
-    let capacity = link.capacity(now).unwrap_or(2.0).clamp(0.1, 10000.0);
+    let capacity = link.direction_capacity(direction, now).clamp(0.1, 10000.0);
     let latency = h.rtt().max(5.0);
     let reliability = (1.0 - h.loss()).max(0.05);
     (match strategy {
@@ -1259,10 +1580,17 @@ mod tests {
         }
     }
     fn fixture(ifs: Vec<Interface>) -> (tempfile::TempDir, Arc<Network>) {
+        fixture_with_probe_timeout(ifs, Duration::from_secs(5))
+    }
+    fn fixture_with_probe_timeout(
+        ifs: Vec<Interface>,
+        probe_timeout: Duration,
+    ) -> (tempfile::TempDir, Arc<Network>) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = NetworkConfig::new(dir.path().into());
         config.allow_loopback_tests = true;
         config.fixed_interfaces = Some(ifs);
+        config.probe_timeout = probe_timeout;
         let network = Network::new(config).unwrap();
         (dir, network)
     }
@@ -1314,6 +1642,7 @@ mod tests {
                             else if path.starts_with("GET /partial ") { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\npr" }
                             else if path.starts_with("GET /wrong ") { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nwrong" }
                             else if path.starts_with("GET /oversized ") { "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nproofx" }
+                            else if path.starts_with("GET /budget ") { let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n").await; tokio::time::sleep(Duration::from_millis(90)).await; "proof" }
                             else if path.starts_with("GET /slow ") { let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n").await; tokio::time::sleep(Duration::from_millis(2100)).await; "proof" }
                             else if keep { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nproof" }
                             else { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproof" };
@@ -1334,6 +1663,9 @@ mod tests {
         fn client(&self, trusted: bool, deadline: Duration) -> reqwest::Client {
             let mut builder = reqwest::Client::builder()
                 .no_proxy()
+                // A private fixture CA is the complete trust boundary here.
+                // Native Keychain enumeration is unrelated to these TLS proofs.
+                .tls_built_in_root_certs(false)
                 .resolve(
                     "localhost",
                     SocketAddr::new("127.0.0.1".parse().unwrap(), 0),
@@ -1357,6 +1689,145 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn pending_local_preparation_times_out_and_drops_its_waiter() {
+        use std::sync::atomic::AtomicBool;
+        struct Dropped<'a>(&'a AtomicBool);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        let started = AtomicBool::new(false);
+        let dropped = AtomicBool::new(false);
+        let preparation_timeout = Duration::from_millis(30);
+        let before = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            n.prepared_payload_with_preparation_timeout(
+                &one,
+                "https://unused.invalid/",
+                "proof",
+                Duration::ZERO,
+                async {
+                    started.store(true, Ordering::SeqCst);
+                    let _guard = Dropped(&dropped);
+                    std::future::pending::<io::Result<reqwest::Client>>().await
+                },
+                preparation_timeout,
+            ),
+        )
+        .await
+        .expect("pending local preparation must have its own bounded wait")
+        .unwrap_err();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(before.elapsed() >= preparation_timeout);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(probe_class(&error), "preparation");
+        assert_eq!(n.snapshot()[0].used_bytes, 0);
+    }
+    #[tokio::test]
+    async fn local_client_preparation_is_excluded_from_network_deadline_and_rtt() {
+        let deadline = Duration::from_millis(150);
+        let (_dir, n) = fixture_with_probe_timeout(vec![iface("one")], deadline);
+        let one = n.interfaces().remove(0);
+        let server = TlsFixture::new().await;
+        let client = server.client(true, Duration::from_secs(2));
+        let start = Instant::now();
+        let rtt = n
+            .prepared_payload(
+                &one,
+                &format!("{}/ok", server.url),
+                "proof",
+                Duration::from_millis(20),
+                async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Ok(client)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert!(rtt >= 20.0, "DNS elapsed missing from RTT {rtt}");
+        assert!(rtt < deadline.as_secs_f64() * 1000.0, "RTT {rtt}");
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(n.snapshot()[0].used_bytes, 5);
+    }
+    #[tokio::test]
+    async fn prepared_payload_keeps_dns_in_the_remaining_full_payload_budget() {
+        let deadline = Duration::from_millis(150);
+        let (_dir, n) = fixture_with_probe_timeout(vec![iface("one")], deadline);
+        let one = n.interfaces().remove(0);
+        let server = TlsFixture::new().await;
+        let client = server.client(true, Duration::from_secs(2));
+        let url = format!("{}/budget", server.url);
+        let rtt = n
+            .prepared_payload(&one, &url, "proof", Duration::ZERO, async {
+                Ok(client.clone())
+            })
+            .await
+            .unwrap();
+        assert!((90.0..150.0).contains(&rtt), "RTT {rtt}");
+        // The same authenticated body fits 150 ms, but cannot fit the 50 ms
+        // remaining after 100 ms of scoped DNS. Local setup still costs 250 ms.
+        let error = n
+            .prepared_payload(&one, &url, "proof", Duration::from_millis(100), async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok(client.clone())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(probe_class(&error), "timeout");
+        let prepared_at = Mutex::new(None);
+        let error = n
+            .prepared_payload(
+                &one,
+                &format!("{}/blackhole", server.url),
+                "proof",
+                Duration::ZERO,
+                async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    *prepared_at.lock().unwrap() = Some(Instant::now());
+                    Ok(client)
+                },
+            )
+            .await
+            .unwrap_err();
+        let network_elapsed = prepared_at.lock().unwrap().unwrap().elapsed();
+        assert_eq!(probe_class(&error), "timeout");
+        assert!(network_elapsed >= deadline);
+        // Room for loaded-host scheduling, while detecting accidental use of
+        // the client's two-second deadline instead of the 150 ms probe budget.
+        assert!(network_elapsed < Duration::from_secs(1));
+    }
+    #[tokio::test]
+    async fn exhausted_dns_budget_does_not_prepare_or_fetch_a_client() {
+        let deadline = Duration::from_millis(150);
+        let (_dir, n) = fixture_with_probe_timeout(vec![iface("one")], deadline);
+        let one = n.interfaces().remove(0);
+        let prepared = std::sync::atomic::AtomicBool::new(false);
+        for dns_elapsed in [deadline, deadline + Duration::from_millis(1)] {
+            let error = n
+                .prepared_payload(
+                    &one,
+                    "https://unused.invalid/",
+                    "proof",
+                    dns_elapsed,
+                    async {
+                        prepared.store(true, Ordering::SeqCst);
+                        Err(probe_failure("tls"))
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(probe_class(&error), "timeout");
+        }
+        assert!(!prepared.load(Ordering::SeqCst));
+    }
+    #[tokio::test]
     async fn cached_tls_configuration_still_uses_a_fresh_connection_for_each_payload() {
         let (_dir, n) = fixture(vec![iface("one")]);
         let one = n.interfaces().remove(0);
@@ -1376,6 +1847,7 @@ mod tests {
         );
         let client = platform::build_http_client(
             n.proof_client_builder(&bound, "localhost", &[addr], Some(addr.ip()))
+                .tls_built_in_root_certs(false)
                 .add_root_certificate(server.cert.clone()),
         )
         .await
@@ -1440,15 +1912,11 @@ mod tests {
         let (_dir, n) = fixture(vec![iface("one")]);
         let one = n.interfaces().remove(0);
         let server = TlsFixture::new().await;
+        let client = server.client(true, Duration::from_secs(5));
         let start = Instant::now();
-        n.fetch_payload(
-            &one,
-            server.client(true, Duration::from_secs(5)),
-            &format!("{}/slow", server.url),
-            "proof",
-        )
-        .await
-        .unwrap();
+        n.fetch_payload(&one, client, &format!("{}/slow", server.url), "proof")
+            .await
+            .unwrap();
         assert!(start.elapsed() >= Duration::from_secs(2));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(n.snapshot()[0].down_bytes, 0);
@@ -1460,14 +1928,10 @@ mod tests {
         let one = n.interfaces().remove(0);
         let server = TlsFixture::new().await;
         for path in ["wrong", "partial", "redirect", "oversized", "blackhole"] {
+            let client = server.client(true, Duration::from_millis(350));
             let start = Instant::now();
             let error = n
-                .fetch_payload(
-                    &one,
-                    server.client(true, Duration::from_millis(350)),
-                    &format!("{}/{path}", server.url),
-                    "proof",
-                )
+                .fetch_payload(&one, client, &format!("{}/{path}", server.url), "proof")
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -1758,6 +2222,270 @@ mod tests {
         for h in [&mut link.v4, &mut link.v6] {
             h.samples = samples.iter().map(|rtt| (true, *rtt)).collect();
         }
+    }
+    #[test]
+    fn automatic_balancing_admits_healthy_standby_but_explicit_latency_does_not() {
+        let (_dir, n) = fixture(vec![iface("wifi"), iface("phone")]);
+        set_path_samples(&n, "wifi", &[20.0, 20.0]);
+        set_path_samples(&n, "phone", &[600.0, 600.0]);
+        let phone = n
+            .snapshot()
+            .into_iter()
+            .find(|link| link.iface.name == "phone")
+            .unwrap();
+        assert!(phone.standby && phone.automatic_eligible && !phone.eligible);
+        for strategy in ["balanced", "bandwidth"] {
+            assert!((0..32).any(|_| {
+                n.acquire_for(strategy, FlowDirection::Unknown, &[])
+                    .unwrap()
+                    .iface
+                    .name
+                    == "phone"
+            }));
+        }
+        for strategy in ["latency", "stability"] {
+            for _ in 0..32 {
+                assert_eq!(
+                    n.acquire_for(strategy, FlowDirection::Upload, &[])
+                        .unwrap()
+                        .iface
+                        .name,
+                    "wifi"
+                );
+            }
+            assert_eq!(
+                n.acquire_for(strategy, FlowDirection::Upload, &["wifi".into()])
+                    .unwrap()
+                    .iface
+                    .name,
+                "phone"
+            );
+        }
+    }
+    fn set_direction_capacities(n: &Network, name: &str, up: f64, down: f64) {
+        let mut state = n.lock();
+        let link = state.links.get_mut(name).unwrap();
+        let now = Instant::now();
+        link.up_metrics.set_capacity(up, now);
+        link.down_metrics.set_capacity(down, now);
+    }
+    #[test]
+    fn inverse_directional_capacities_choose_different_links_for_serial_flows() {
+        let (_dir, n) = fixture(vec![iface("up"), iface("down")]);
+        set_direction_capacities(&n, "up", 100.0, 10.0);
+        set_direction_capacities(&n, "down", 10.0, 100.0);
+        for (direction, preferred) in [
+            (FlowDirection::Upload, "up"),
+            (FlowDirection::Download, "down"),
+        ] {
+            let mut count = 0;
+            let mut last_other = 0;
+            for sequence in 1..=330 {
+                let lease = n.acquire_for("bandwidth", direction, &[]).unwrap();
+                if lease.iface.name == preferred {
+                    count += 1;
+                } else {
+                    assert!(sequence - last_other <= 17, "serial starvation");
+                    last_other = sequence;
+                }
+                drop(lease);
+            }
+            assert!((290..=310).contains(&count), "{direction:?}: {count}");
+            assert!(330 - last_other <= 17);
+        }
+    }
+    #[test]
+    fn bounded_exploration_also_revisits_previously_measured_paths() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("slow"), iface("slower")]);
+        for (name, mbps) in [("fast", 10000.0), ("slow", 1.0), ("slower", 0.1)] {
+            set_direction_capacities(&n, name, mbps, mbps);
+        }
+        let mut last = BTreeMap::from([
+            ("fast".to_owned(), 0),
+            ("slow".into(), 0),
+            ("slower".into(), 0),
+        ]);
+        for sequence in 1..=1000 {
+            let name = n
+                .acquire_for("bandwidth", FlowDirection::Download, &[])
+                .unwrap()
+                .iface
+                .name
+                .clone();
+            let previous = last.insert(name.clone(), sequence).unwrap();
+            assert!(sequence - previous <= 18, "{name} starved");
+        }
+        assert!(last.values().all(|previous| 1000 - previous <= 18));
+    }
+    #[test]
+    fn idle_leases_do_not_monopolize_automatic_admission() {
+        let (_dir, n) = fixture(vec![iface("one"), iface("two")]);
+        set_direction_capacities(&n, "one", 100.0, 100.0);
+        set_direction_capacities(&n, "two", 100.0, 100.0);
+        let held: Vec<_> = (0..100)
+            .map(|_| {
+                n.acquire_for("bandwidth", FlowDirection::Upload, &["two".into()])
+                    .unwrap()
+            })
+            .collect();
+        let count = (0..40)
+            .filter(|_| {
+                n.acquire_for("bandwidth", FlowDirection::Upload, &[])
+                    .unwrap()
+                    .iface
+                    .name
+                    == "one"
+            })
+            .count();
+        assert!(
+            (19..=21).contains(&count),
+            "idle leases diverted {count}/40"
+        );
+        assert_eq!(held.len(), 100);
+        assert_eq!(
+            n.snapshot()
+                .iter()
+                .map(|link| link.active_flows)
+                .sum::<u64>(),
+            100
+        );
+    }
+    #[test]
+    fn recent_byte_pressure_is_directional_and_expires() {
+        let (_dir, n) = fixture(vec![iface("busy"), iface("idle")]);
+        set_direction_capacities(&n, "busy", 100.0, 100.0);
+        set_direction_capacities(&n, "idle", 100.0, 100.0);
+        let busy = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "busy")
+            .unwrap();
+        n.add_bytes(&busy, 0, 100_000_000);
+        let down_count = (0..100)
+            .filter(|_| {
+                n.acquire_for("bandwidth", FlowDirection::Download, &[])
+                    .unwrap()
+                    .iface
+                    .name
+                    == "busy"
+            })
+            .count();
+        assert!(down_count < 25, "busy direction received {down_count}/100");
+        let up_count = (0..100)
+            .filter(|_| {
+                n.acquire_for("bandwidth", FlowDirection::Upload, &[])
+                    .unwrap()
+                    .iface
+                    .name
+                    == "busy"
+            })
+            .count();
+        assert!((49..=51).contains(&up_count));
+        let status = n.snapshot();
+        let status = status
+            .iter()
+            .find(|link| link.iface.name == "busy")
+            .unwrap();
+        assert!(status.down_mbps >= 399.0);
+        assert_eq!(status.up_mbps, 0.0);
+        let state = n.lock();
+        let link = &state.links["busy"];
+        assert_eq!(
+            link.down_metrics.current_mbps(Instant::now() + RATE_WINDOW),
+            0.0
+        );
+    }
+    #[test]
+    fn directional_observations_and_downloader_never_train_the_other_direction() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            link.up_metrics.rate_start = Instant::now() - RATE_WINDOW;
+            link.down_metrics.rate_start = Instant::now() - RATE_WINDOW;
+        }
+        n.add_bytes(&one, 2_000_000, 0);
+        let before = n.snapshot().remove(0);
+        assert!(before.up_bandwidth_known);
+        assert!(!before.down_bandwidth_known);
+        assert_eq!(before.bw_mbps, 0.0);
+        n.record_capacity(&one, 1_000_000, Duration::from_secs(1));
+        let after = n.snapshot().remove(0);
+        assert!(after.down_bandwidth_known && after.bandwidth_known);
+        assert_eq!(after.up_bw_mbps, before.up_bw_mbps);
+        assert_eq!(after.bw_mbps, after.down_bw_mbps);
+        assert!(after.up_bw_mbps > 7.0 && after.down_bw_mbps > 7.0);
+        let mut metrics = DirectionMetrics::new(Instant::now());
+        let start = Instant::now();
+        metrics.set_capacity(50.0, start);
+        for index in 0..10000 {
+            metrics.record(1, start + Duration::from_millis(index));
+            assert!(metrics.recent.len() <= 9);
+        }
+        assert_eq!(
+            metrics.capacity(start + Duration::from_secs(10)),
+            Some(50.0)
+        );
+        assert!(
+            metrics
+                .capacity(start + CAPACITY_TTL + RATE_WINDOW)
+                .is_none()
+        );
+    }
+    #[test]
+    fn automatic_admission_keeps_quota_health_exclusion_and_epoch_boundaries() {
+        let (_dir, n) = fixture(vec![iface("quota"), iface("unproven"), iface("good")]);
+        {
+            let mut state = n.lock();
+            state.budget.caps.insert("quota".into(), 100);
+            state.budget.used.insert("quota".into(), 100);
+        }
+        assert!(n.set_fixture_admitted("unproven", false));
+        for direction in [
+            FlowDirection::Unknown,
+            FlowDirection::Download,
+            FlowDirection::Upload,
+        ] {
+            for _ in 0..50 {
+                assert_eq!(
+                    n.acquire_for("balanced", direction, &[])
+                        .unwrap()
+                        .iface
+                        .name,
+                    "good"
+                );
+            }
+            assert!(
+                n.acquire_for("balanced", direction, &["good".into()])
+                    .is_none()
+            );
+        }
+        let stale = n
+            .acquire_for("balanced", FlowDirection::Upload, &[])
+            .unwrap();
+        let mut changed = n.interfaces();
+        changed
+            .iter_mut()
+            .find(|i| i.name == "good")
+            .unwrap()
+            .dns
+            .push("127.0.0.2".into());
+        n.refresh(changed);
+        assert!(!n.can_transfer(&stale.iface));
+        n.add_bytes(&stale.iface, 1_000_000, 1_000_000);
+        n.record_capacity(&stale.iface, 1_000_000, Duration::from_secs(1));
+        drop(stale);
+        let good = n
+            .snapshot()
+            .into_iter()
+            .find(|link| link.iface.name == "good")
+            .unwrap();
+        assert_eq!(good.active_flows, 0);
+        assert_eq!(good.up_bytes, 0);
+        assert_eq!(good.down_bytes, 0);
+        assert!(!good.up_bandwidth_known && !good.down_bandwidth_known);
+        assert_eq!(good.used_bytes, 2_000_000);
     }
     #[test]
     fn high_jitter_on_every_link_still_has_an_ordinary_preferred_path() {
