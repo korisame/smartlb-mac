@@ -279,7 +279,7 @@ async fn evaluate(paths: &Paths, client: &reqwest::Client, h: &mut History) -> S
     };
     let paths_count = status
         .as_ref()
-        .map(|s| s.ifaces.iter().filter(|i| i.active()).count())
+        .map(|s| s.ifaces.iter().filter(|i| i.usable()).count())
         .unwrap_or(0);
     let mut proxy = socks_enabled().await;
     let (key, device, wifi_state, captive) = wifi(status.as_ref(), &h.snapshot).await;

@@ -96,15 +96,27 @@ impl FamilyHealth {
     pub fn quarantine(&mut self, now: Instant, reason: &str) {
         self.inflight = false;
         self.streak = (self.streak + 1).min(5);
-        let delay = [8, 20, 45, 90, 180][self.streak - 1];
-        self.until = Some(now + Duration::from_secs(delay));
-        self.next_probe = now + Duration::from_secs(delay);
+        // Keep recovery evidence strict, but do not wait through exponential
+        // quarantine timers before testing whether the connection has returned.
+        self.until = Some(now);
+        self.next_probe = now + Duration::from_secs(1);
         self.phase = Phase::Quarantined;
         self.reason = reason.into();
         self.admitted = false;
         self.good = 0;
         self.bad = 0;
         self.recovery_since = None;
+    }
+    /// No alternate path exists: keep monitoring, but do not quarantine the
+    /// user's last interface. An unproven path is still not admitted to SOCKS.
+    pub fn protect_last_path(&mut self, now: Instant) {
+        if self.phase == Phase::Quarantined {
+            self.phase = Phase::Suspect;
+            self.reason = "only connection; monitoring without quarantine".into();
+            self.until = None;
+            self.next_probe = now + Duration::from_secs(1);
+            self.bad = 0;
+        }
     }
     /// The caller assigns one ID at actual dispatch. Cached, duplicate and old
     /// results can never affect evidence, including failures.
@@ -234,6 +246,34 @@ mod tests {
         assert_eq!(h.phase, Phase::Quarantined);
         assert_eq!(h.until, until);
         assert_eq!(h.streak, 1);
+    }
+    #[test]
+    fn quarantined_path_is_retested_without_long_backoff() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        for cycle in 0..5 {
+            let now = t + Duration::from_secs(cycle * 10);
+            h.quarantine(now, "hard local");
+            assert!(h.next_probe <= now + Duration::from_secs(1));
+            assert!(h.until.is_none_or(|until| until <= now));
+        }
+    }
+    #[test]
+    fn repeated_quarantine_recovers_after_fresh_stable_proofs() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        for i in 0..5 {
+            h.quarantine(t + Duration::from_secs(i), "failure");
+        }
+        for id in 1..=9 {
+            let now = t + Duration::from_secs(4 + id);
+            h.observe(id, 1, 1, 20.0, now);
+            if id < 9 {
+                assert!(!h.usable(now, false));
+            }
+        }
+        assert!(h.usable(t + Duration::from_secs(13), false));
+        assert_eq!(h.phase, Phase::Active);
     }
     #[test]
     fn recovery_needs_independent_rounds_and_stability() {

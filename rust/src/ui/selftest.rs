@@ -209,8 +209,8 @@ fn network() -> Result<(), String> {
             },
         )
         .action
-            == Transition::Enable,
-        "manual on preserves one path",
+            == Transition::Keep,
+        "manual on cannot enable proxy with one path",
     )?;
     check(
         &mut n,

@@ -43,6 +43,38 @@ pub fn parse_intent(args: &[String], reason: &str) -> Result<Request, String> {
     }
     Ok(r)
 }
+fn sufficient_verified_paths(value: &serde_json::Value) -> bool {
+    value
+        .get("ifaces")
+        .and_then(|v| v.as_array())
+        .is_some_and(|ifaces| {
+            ifaces
+                .iter()
+                .filter(|i| i.get("automatic_eligible").and_then(|v| v.as_bool()) == Some(true))
+                .take(2)
+                .count()
+                >= 2
+        })
+}
+async fn enough_verified_paths() -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(response) = client.get("http://127.0.0.1:8473/status").send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(value) = response.json::<serde_json::Value>().await else {
+        return false;
+    };
+    sufficient_verified_paths(&value)
+}
 fn fail(message: impl std::fmt::Display) -> i32 {
     eprintln!("errore: {message}");
     1
@@ -255,6 +287,11 @@ pub async fn run(mut args: Vec<String>) -> i32 {
                     "smartlbd NON in ascolto su 127.0.0.1:1080. Non attivo il proxy per non bloccarti internet.",
                 );
             }
+            if on && !enough_verified_paths().await {
+                return fail(
+                    "proxy non attivato: servono almeno due connessioni Internet verificate",
+                );
+            }
             let result = if on {
                 ctl.enable(req).await
             } else {
@@ -329,6 +366,20 @@ pub async fn run(mut args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_requires_two_verified_paths_even_when_one_is_quarantined() {
+        use serde_json::json;
+        assert!(!sufficient_verified_paths(&json!({})));
+        assert!(!sufficient_verified_paths(
+            &json!({"ifaces":[{"automatic_eligible":true}]} )
+        ));
+        assert!(!sufficient_verified_paths(
+            &json!({"ifaces":[{"automatic_eligible":true},{"automatic_eligible":false}]})
+        ));
+        assert!(sufficient_verified_paths(
+            &json!({"ifaces":[{"automatic_eligible":true},{"automatic_eligible":true,"eligible":false}]})
+        ));
+    }
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }

@@ -684,6 +684,11 @@ impl Network {
             error,
         } = result;
         let mut state = self.lock();
+        let no_alternative = !state.links.values().any(|other| {
+            other.iface.name != iface.name
+                && other.usable(now)
+                && !state.budget.over(&other.iface.name)
+        });
         if let Some(link) = state
             .links
             .get_mut(&iface.name)
@@ -697,6 +702,9 @@ impl Network {
                 h.last_probe_error = if successes == 0 { error } else { String::new() };
             }
             h.observe(round, successes, total, latency, now);
+            if no_alternative {
+                h.protect_last_path(now);
+            }
         }
         refresh_standby(&mut state, now);
     }
@@ -1199,6 +1207,11 @@ impl Network {
         // cannot quarantine a separately proven family. Physical removal can.
         let hard = physical_hard || family_hard;
         let mut state = self.lock();
+        let no_alternative = !state.links.values().any(|other| {
+            other.iface.name != iface.name
+                && other.usable(now)
+                && !state.budget.over(&other.iface.name)
+        });
         let dispatched_round = state.next_round;
         if let Some(link) = state
             .links
@@ -1220,6 +1233,9 @@ impl Network {
                         health.last_round = health.last_round.max(dispatched_round);
                         health.last_probe_error = "interface".into();
                         health.quarantine(now, "hard local bound-path failure");
+                        if no_alternative {
+                            health.protect_last_path(now);
+                        }
                     }
                 } else {
                     if health.phase != Phase::Quarantined {
@@ -1474,6 +1490,13 @@ fn direction_weight(link: &Link, strategy: &str, direction: FlowDirection, now: 
     }) * reliability
 }
 fn refresh_standby(state: &mut State, now: Instant) {
+    // A previously quarantined link may become the only remaining interface
+    // when another interface disappears, without a new probe result arriving.
+    if state.links.len() == 1 {
+        let link = state.links.values_mut().next().unwrap();
+        link.v4.protect_last_path(now);
+        link.v6.protect_last_path(now);
+    }
     let healthy: Vec<_> = state
         .links
         .values()
@@ -2726,7 +2749,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(n.snapshot()[0].health, "quarantined");
+        assert_eq!(n.snapshot()[0].health, "suspect");
         assert!(!n.can_transfer(&path));
         assert!(!n.validate_addr(&path, "127.0.0.1:443".parse().unwrap(), false));
         assert!(!n.validate_addr(&path, "[::1]:443".parse().unwrap(), false));
@@ -2736,6 +2759,61 @@ mod tests {
         );
         assert!(n.can_continue_stream(&path));
         assert_eq!(n.snapshot()[0].active_flows, 1);
+    }
+    #[test]
+    fn quarantined_link_becomes_last_path_without_readmitting_traffic() {
+        let (_dir, n) = fixture(vec![iface("one"), iface("two")]);
+        let one = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "one")
+            .unwrap();
+        n.failed(
+            &one,
+            "example.invalid",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        assert_eq!(
+            n.snapshot()
+                .into_iter()
+                .find(|s| s.iface.name == "one")
+                .unwrap()
+                .health,
+            "quarantined"
+        );
+        n.refresh(vec![one.clone()]);
+        assert_eq!(n.snapshot()[0].health, "suspect");
+        assert!(!n.can_transfer(&one));
+        assert!(
+            n.acquire_for("balanced", FlowDirection::Unknown, &[])
+                .is_none()
+        );
+    }
+    #[test]
+    fn hard_failure_quarantines_one_of_two_without_cutting_existing_stream() {
+        let (_dir, n) = fixture(vec![iface("one"), iface("two")]);
+        let lease = n
+            .acquire_for("balanced", FlowDirection::Unknown, &[])
+            .unwrap();
+        let path = lease.iface.clone();
+        n.failed(
+            &path,
+            "example.invalid",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        let status = n
+            .snapshot()
+            .into_iter()
+            .find(|s| s.iface.name == path.name)
+            .unwrap();
+        assert_eq!(status.health, "quarantined");
+        assert!(!n.can_transfer(&path));
+        assert!(!n.validate_addr(&path, "127.0.0.1:443".parse().unwrap(), false));
+        assert!(n.can_continue_stream(&path));
+        let replacement = n
+            .acquire_for("balanced", FlowDirection::Unknown, &[])
+            .unwrap();
+        assert_ne!(replacement.iface.name, path.name);
     }
     #[test]
     fn established_stream_continuation_survives_stale_proofs_without_new_admission() {

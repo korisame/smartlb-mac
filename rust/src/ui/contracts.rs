@@ -388,6 +388,16 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
             },
         );
     }
+    // With fewer than two proven paths, never enable balancing. If direct
+    // access is verified, return to it; otherwise preserve the existing path
+    // rather than interrupting the user's only potential connectivity.
+    if s.paths < 2 && s.daemon {
+        return if s.direct_ok {
+            off("direct", "open")
+        } else {
+            keep("verifica", if s.captive { "captive" } else { "unknown" })
+        };
+    }
     if s.captive {
         if i.preference == Preference::On && s.daemon && s.proxy_ok {
             let mut d = on("balanced");
@@ -405,7 +415,7 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
             if s.direct_ok { "open" } else { "offline" },
         );
     }
-    if s.paths < 2 && s.direct_ok && i.preference != Preference::On {
+    if s.paths < 2 && s.direct_ok {
         return off("direct", "open");
     }
     if s.proxy_ok {

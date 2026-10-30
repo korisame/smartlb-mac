@@ -923,7 +923,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn established_relay_survives_quarantine_while_new_admission_is_denied() {
+    async fn established_relay_survives_last_path_failure_while_new_admission_is_denied() {
         use sha2::{Digest, Sha256};
         let (_dir, network, stats, server) = fixture(vec![loopback_iface("fixture")]);
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -944,7 +944,7 @@ mod tests {
             "independent-proof.example",
             &io::Error::from_raw_os_error(libc::ENETDOWN),
         );
-        assert_eq!(network.snapshot()[0].health, "quarantined");
+        assert_eq!(network.snapshot()[0].health, "suspect");
         assert!(!network.can_transfer(&iface));
         assert!(
             network
