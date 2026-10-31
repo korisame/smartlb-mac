@@ -2567,6 +2567,27 @@ mod tests {
         );
     }
     #[test]
+    fn bulk_scheduler_keeps_fast_path_after_light_background_traffic() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("slow")]);
+        let start = Instant::now() - Duration::from_secs(20);
+        {
+            let mut state = n.lock();
+            let fast = &mut state.links.get_mut("fast").unwrap().down_metrics;
+            *fast = DirectionMetrics::new(start);
+            fast.set_capacity(20.0, start);
+            for i in 1..=10 {
+                fast.record(64 * 1024, start + Duration::from_secs(i * 2));
+            }
+            state
+                .links
+                .get_mut("slow")
+                .unwrap()
+                .set_capacity(2.0, Instant::now());
+        }
+        let lease = n.acquire("bandwidth", true, &[]).unwrap();
+        assert_eq!(lease.iface.name, "fast");
+    }
+    #[test]
     fn automatic_admission_keeps_quota_health_exclusion_and_epoch_boundaries() {
         let (_dir, n) = fixture(vec![iface("quota"), iface("unproven"), iface("good")]);
         {
