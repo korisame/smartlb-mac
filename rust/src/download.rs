@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const CHUNK_BYTES: u64 = 1024 * 1024;
+const EARLY_PROBE_BYTES: u64 = 64 * 1024;
+const EARLY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_JOBS: usize = 128;
@@ -589,17 +591,28 @@ impl DownloadManager {
         Err(last)
     }
 
-    fn choose(&self, excluded: &mut Vec<String>, attempt: usize) -> Option<PathLease> {
-        self.network
-            .acquire("bandwidth", true, excluded)
-            .or_else(|| {
-                if attempt > 0 {
-                    excluded.clear();
-                    self.network.acquire("bandwidth", true, excluded)
-                } else {
-                    None
-                }
-            })
+    fn choose(
+        &self,
+        excluded: &mut Vec<String>,
+        attempt: usize,
+        early_probe_backlog: Option<u64>,
+    ) -> Option<PathLease> {
+        let acquire = |excluded: &[String]| {
+            if let Some(backlog) = early_probe_backlog {
+                self.network
+                    .acquire_for_range(excluded, backlog, EARLY_PROBE_TIMEOUT)
+            } else {
+                self.network.acquire("bandwidth", true, excluded)
+            }
+        };
+        acquire(excluded).or_else(|| {
+            if attempt > 0 {
+                excluded.clear();
+                acquire(excluded)
+            } else {
+                None
+            }
+        })
     }
     async fn wait_for_path(
         &self,
@@ -637,7 +650,7 @@ impl DownloadManager {
             if tokio::time::Instant::now() >= deadline {
                 return Err("no healthy admitted path recovered within 30 seconds".into());
             }
-            if let Some(lease) = self.choose(excluded, attempt) {
+            if let Some(lease) = self.choose(excluded, attempt, None) {
                 return Ok(lease);
             }
             // Subscribe only when actually waiting, then recheck admission.
@@ -745,25 +758,48 @@ impl DownloadManager {
                         return Ok(());
                     }
                     check_cancel(job)?;
+                    let probe_backlog = {
+                        let next = cursor.lock().unwrap();
+                        if *next >= total {
+                            return Ok(());
+                        }
+                        let remaining = total.saturating_sub(*next);
+                        (remaining >= CHUNK_BYTES * (worker_count as u64 + 1)).then_some(remaining)
+                    };
+                    let mut excluded = Vec::new();
+                    // Acquire immediately when possible, but reserve a normal
+                    // range before waiting for admission. Otherwise another
+                    // worker could finish the remaining work while this one
+                    // waits unnecessarily for a path that is no longer needed.
+                    let lease = initial
+                        .take()
+                        .filter(|l| self.network.validate(&l.iface, true))
+                        .or_else(|| self.choose(&mut excluded, 0, probe_backlog));
+                    let chunk_bytes = if lease.as_ref().is_some_and(|lease| lease.early_bulk_probe)
+                    {
+                        EARLY_PROBE_BYTES
+                    } else {
+                        CHUNK_BYTES
+                    };
                     let start = {
                         let mut next = cursor.lock().unwrap();
                         if *next >= total {
                             return Ok(());
                         }
                         let start = *next;
-                        *next = (*next).saturating_add(CHUNK_BYTES).min(total);
+                        *next = (*next).saturating_add(chunk_bytes).min(total);
                         start
                     };
-                    let end = start.saturating_add(CHUNK_BYTES - 1).min(total - 1);
+                    let end = start.saturating_add(chunk_bytes - 1).min(total - 1);
                     let mut last = "no admitted healthy interface".to_string();
-                    let mut excluded = Vec::new();
+                    let mut pending_lease = lease;
                     let mut success = false;
                     for attempt in 0..ATTEMPTS {
                         check_cancel(job)?;
                         if abort.is_cancelled() {
                             return Ok(());
                         }
-                        let lease = initial
+                        let lease = pending_lease
                             .take()
                             .filter(|l| self.network.validate(&l.iface, true));
                         let lease = match lease {
@@ -776,7 +812,7 @@ impl DownloadManager {
                         let iface = &lease.iface;
                         let started = Instant::now();
                         let bytes_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                        let result = async {
+                        let read = async {
                             let client = self.client(job, url, iface).await?;
                             let builder = metadata.identity.apply(
                                 client
@@ -793,16 +829,30 @@ impl DownloadManager {
                                 total,
                                 &metadata.identity,
                             )?;
-                            let body = self
-                                .read_range_counted(
-                                    job,
-                                    response,
-                                    iface,
-                                    end - start + 1,
-                                    &bytes_before,
-                                    Some(&abort),
-                                )
-                                .await?;
+                            self.read_range_counted(
+                                job,
+                                response,
+                                iface,
+                                end - start + 1,
+                                &bytes_before,
+                                Some(&abort),
+                            )
+                            .await
+                        };
+                        // Only the new, small exploratory request has a total
+                        // deadline. A slow sample is retried on another path;
+                        // it cannot quarantine that path or cancel existing work.
+                        let body = if lease.early_bulk_probe {
+                            tokio::time::timeout(EARLY_PROBE_TIMEOUT, read)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err("early range sample exceeded deadline".into())
+                                })
+                        } else {
+                            read.await
+                        };
+                        let result = async {
+                            let body = body?;
                             if !self.network.can_continue_stream(iface) {
                                 return Err("interface epoch or budget changed".into());
                             }
@@ -815,6 +865,13 @@ impl DownloadManager {
                             .map_err(|_| "artifact write task failed")?
                             .map_err(|_| "cannot write partial artifact".to_string())?;
                             job.committed(iface, length);
+                            if lease.early_bulk_probe && length == EARLY_PROBE_BYTES {
+                                self.network.record_early_range_sample(
+                                    iface,
+                                    length,
+                                    started.elapsed(),
+                                );
+                            }
                             self.network
                                 .record_capacity(iface, length, started.elapsed());
                             Ok::<(), String>(())
@@ -1775,6 +1832,160 @@ mod tests {
         }
         artifact_server.abort();
         api_server.abort();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn recovered_unknown_path_is_sampled_without_stalling_a_download() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        for slow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let network = controlled_network(dir.path());
+            assert!(network.set_fixture_admitted("late", false));
+            assert!(network.set_fixture_capacities_for_test("first", 20.0, 20.0));
+            let manager = DownloadManager::new(network.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/late-path", listener.local_addr().unwrap());
+            let data = Arc::new(vec![0x3a; 8 * 1024 * 1024]);
+            let server_data = data.clone();
+            let gated = Arc::new(tokio::sync::Semaphore::new(0));
+            let data_requests = Arc::new(AtomicUsize::new(0));
+            let small_request = Arc::new(AtomicBool::new(false));
+            let server_gated = gated.clone();
+            let server_requests = data_requests.clone();
+            let server_small = small_request.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let data = server_data.clone();
+                    let gated = server_gated.clone();
+                    let data_requests = server_requests.clone();
+                    let small_request = server_small.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while request.len() < 16384 && !request.windows(4).any(|v| v == b"\r\n\r\n")
+                        {
+                            let mut buffer = [0; 1024];
+                            let Ok(count) = socket.read(&mut buffer).await else {
+                                return;
+                            };
+                            if count == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buffer[..count]);
+                        }
+                        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let range = request
+                            .lines()
+                            .find_map(|line| line.strip_prefix("range: bytes="))
+                            .unwrap();
+                        let (start, end) = range.trim().split_once('-').unwrap();
+                        let (start, end) = (
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap(),
+                        );
+                        let length = end - start + 1;
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {length}\r\nETag: \"stable-late-path\"\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        if socket.write_all(header.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if length > 1 && data_requests.fetch_add(1, Ordering::SeqCst) < 2 {
+                            let Ok(permit) = gated.acquire().await else {
+                                return;
+                            };
+                            permit.forget();
+                        }
+                        if length == 64 * 1024 {
+                            small_request.store(true, Ordering::SeqCst);
+                            if slow {
+                                let _ = socket.write_all(&data[start..start + 4096]).await;
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let _ = socket.write_all(&data[start + 4096..=end]).await;
+                                return;
+                            }
+                        }
+                        let _ = socket.write_all(&data[start..=end]).await;
+                    });
+                }
+            });
+            let output = dir.path().join("recovered-range.bin");
+            let job = manager
+                .start(DownloadRequest {
+                    url,
+                    output: output.to_string_lossy().into(),
+                    streams: 2,
+                    sha256: Some(format!("{:x}", Sha256::digest(&*data))),
+                    expected_representation: None,
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while data_requests.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+            })
+            .await
+            .expect("initial ranges did not start");
+            let first = network
+                .interfaces()
+                .into_iter()
+                .find(|iface| iface.name == "first")
+                .unwrap();
+            // Simulate aggregate traffic already filling the known first path.
+            network.add_bytes(&first, 0, 6 * 1024 * 1024);
+            assert!(network.set_fixture_admitted("late", true));
+            gated.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !small_request.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+            })
+            .await
+            .expect("the recovered unknown path was not sampled with a small range");
+            if !slow {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while manager
+                        .get(&job.id)
+                        .unwrap()
+                        .per_interface
+                        .get("late")
+                        .is_none_or(|progress| {
+                            progress.completed_bytes < CHUNK_BYTES + EARLY_PROBE_BYTES
+                        })
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("a fast recovered path did not receive useful follow-up work");
+            }
+            gated.add_permits(1);
+            let done = wait_terminal(&manager, &job.id).await;
+            server.abort();
+            assert_eq!(done.state, "completed", "{:?}", done.error);
+            assert_eq!(std::fs::read(output).unwrap(), *data);
+            assert!(
+                network
+                    .snapshot()
+                    .iter()
+                    .find(|path| path.iface.name == "late")
+                    .unwrap()
+                    .automatic_eligible,
+                "a slow sample must not quarantine its path"
+            );
+            let late = &done.per_interface["late"];
+            if slow {
+                assert!(
+                    late.retry_bytes >= 4096,
+                    "the slow probe should be retried elsewhere"
+                );
+                assert_eq!(late.completed_bytes, 0);
+            } else {
+                assert!(late.completed_bytes >= 64 * 1024);
+            }
+        }
     }
     #[tokio::test]
     async fn temporary_loss_of_all_admission_waits_then_retries_on_recovered_path() {

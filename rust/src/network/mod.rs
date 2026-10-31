@@ -265,6 +265,7 @@ struct Link {
     automatic_credit: [f64; 3],
     last_automatic_pick: [u64; 3],
     automatic_sampled: [bool; 3],
+    bulk_sampled: bool,
     completed_start: Option<Instant>,
     completed_end: Option<Instant>,
     completed_bytes: u64,
@@ -295,6 +296,7 @@ impl Link {
             automatic_credit: [0.0; 3],
             last_automatic_pick: [0; 3],
             automatic_sampled: [false; 3],
+            bulk_sampled: false,
             completed_start: None,
             completed_end: None,
             completed_bytes: 0,
@@ -388,6 +390,7 @@ pub struct PathLease {
     pub iface: Interface,
     owner: Weak<Network>,
     bulk: bool,
+    pub(crate) early_bulk_probe: bool,
 }
 impl Drop for PathLease {
     fn drop(&mut self) {
@@ -495,6 +498,7 @@ impl Network {
         let became_usable = !was_usable && link.usable(now);
         if became_usable {
             link.automatic_sampled = [false; 3];
+            link.bulk_sampled = false;
         }
         drop(state);
         if became_usable {
@@ -876,6 +880,7 @@ impl Network {
             became_usable = !was_usable && link.usable(now);
             if became_usable {
                 link.automatic_sampled = [false; 3];
+                link.bulk_sampled = false;
             }
         }
         refresh_standby(&mut state, now);
@@ -1253,6 +1258,7 @@ impl Network {
             iface: link.iface.clone(),
             owner: Arc::downgrade(self),
             bulk: false,
+            early_bulk_probe: false,
         })
     }
     /// Compatibility admission for explicit downloader jobs and older callers.
@@ -1262,6 +1268,28 @@ impl Network {
         strategy: &str,
         bulk: bool,
         excluded: &[String],
+    ) -> Option<PathLease> {
+        self.acquire_inner(strategy, bulk, excluded, None)
+    }
+
+    /// Range workers can make one bounded early sample of a recovered,
+    /// unknown-capacity path while another bulk path is saturated. Callers
+    /// must keep such samples small and bound their duration.
+    pub(crate) fn acquire_for_range(
+        self: &Arc<Self>,
+        excluded: &[String],
+        backlog: u64,
+        probe_timeout: Duration,
+    ) -> Option<PathLease> {
+        self.acquire_inner("bandwidth", true, excluded, Some((backlog, probe_timeout)))
+    }
+
+    fn acquire_inner(
+        self: &Arc<Self>,
+        strategy: &str,
+        bulk: bool,
+        excluded: &[String],
+        early_bulk_probe: Option<(u64, Duration)>,
     ) -> Option<PathLease> {
         let now = Instant::now();
         let mut state = self.lock();
@@ -1372,7 +1400,44 @@ impl Network {
         } else {
             None
         };
-        let selected = exploration.or_else(|| {
+        let active_mbps: f64 = candidates
+            .iter()
+            .filter_map(|(name, _, _)| {
+                let link = &state.links[name];
+                (link.bulk_active > 0).then(|| {
+                    link.direction_capacity(FlowDirection::Download, now)
+                        .max(link.down_metrics.current_mbps(now))
+                })
+            })
+            .sum();
+        // Avoid adding even a bounded sample to a nearly complete fast job.
+        // Require more queued data than the active paths can plausibly drain
+        // during the sample deadline, based on both capacity and recent load.
+        let has_probe_time = early_bulk_probe.is_some_and(|(backlog, deadline)| {
+            active_mbps > 0.0
+                && backlog as f64 * 8.0 / 1e6 >= active_mbps * deadline.as_secs_f64() * 1.25
+        });
+        let saturated = has_probe_time
+            && candidates.iter().any(|(name, _, _)| {
+                let link = &state.links[name];
+                link.bulk_active > 0 && link.pressure(FlowDirection::Download, now) >= 1.0
+            });
+        let early_probe = saturated
+            .then(|| {
+                candidates
+                    .iter()
+                    .filter(|(name, _, _)| {
+                        let link = &state.links[name];
+                        !link.bulk_sampled
+                            && link.bulk_active == 0
+                            && !link.standby
+                            && link.direction_capacity_unknown(FlowDirection::Download, now)
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(name, _, _)| name.clone())
+            })
+            .flatten();
+        let selected = early_probe.clone().or(exploration).or_else(|| {
             candidates
                 .iter()
                 .min_by(|a, b| ((a.2 as f64 + 1.0) / a.1).total_cmp(&((b.2 as f64 + 1.0) / b.1)))
@@ -1382,12 +1447,14 @@ impl Network {
         link.active += 1;
         if bulk {
             link.bulk_active += 1;
+            link.bulk_sampled = true;
         }
         link.connections += 1;
         Some(PathLease {
             iface: link.iface.clone(),
             owner: Arc::downgrade(self),
             bulk,
+            early_bulk_probe: early_probe.as_deref() == Some(selected.as_str()),
         })
     }
     pub fn validate(&self, iface: &Interface, _bulk: bool) -> bool {
@@ -1580,6 +1647,31 @@ impl Network {
                 link.completed_end = None;
                 link.completed_bytes = 0;
             }
+        }
+    }
+    /// A successful bounded range establishes a conservative initial
+    /// download estimate when no recent capacity measurement exists. The
+    /// minimum interval and discount limit optimism from a short TCP burst;
+    /// later normal measurements continue to update the estimate.
+    pub(crate) fn record_early_range_sample(
+        &self,
+        iface: &Interface,
+        bytes: u64,
+        elapsed: Duration,
+    ) {
+        if bytes == 0 || elapsed.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let seconds = elapsed.max(Duration::from_millis(50)).as_secs_f64();
+        let estimate = bytes as f64 * 8.0 / seconds / 1e6 * 0.5;
+        if let Some(link) = self
+            .lock()
+            .links
+            .get_mut(&iface.name)
+            .filter(|link| link.iface.epoch == iface.epoch && link.capacity(now).is_none())
+        {
+            link.down_metrics.set_capacity(estimate, now);
         }
     }
     pub fn snapshot(&self) -> Vec<LinkStatus> {
@@ -2957,6 +3049,76 @@ mod tests {
             let second = n.acquire_for("bandwidth", direction, &[]).unwrap();
             assert_eq!(second.iface.name, "new", "new path was left idle");
         }
+    }
+    #[test]
+    fn early_range_sampling_respects_path_health_quality_and_budget() {
+        for case in [
+            "idle",
+            "known",
+            "standby",
+            "unadmitted",
+            "excluded",
+            "capped",
+        ] {
+            let (_dir, n) = fixture(vec![iface("fast"), iface("new")]);
+            set_direction_capacities(&n, "fast", 20.0, 20.0);
+            if case == "known" {
+                set_direction_capacities(&n, "new", 1.0, 1.0);
+            }
+            if case == "standby" {
+                set_path_samples(&n, "fast", &[20.0, 20.0]);
+                set_path_samples(&n, "new", &[600.0, 600.0]);
+            }
+            let fast = n.acquire("bandwidth", true, &["new".into()]).unwrap();
+            if case != "idle" {
+                n.add_bytes(&fast.iface, 0, 6_000_000);
+            }
+            if case == "unadmitted" {
+                assert!(n.set_fixture_admitted("new", false));
+            }
+            if case == "capped" {
+                let mut state = n.lock();
+                state.budget.caps.insert("new".into(), 1);
+                state.budget.add("new", 1);
+            }
+            let excluded = if case == "excluded" {
+                vec!["new".into()]
+            } else {
+                vec![]
+            };
+            let next = n
+                .acquire_for_range(&excluded, 100_000_000, Duration::from_secs(1))
+                .unwrap();
+            assert!(!next.early_bulk_probe, "unexpected early sample: {case}");
+            if ["unadmitted", "excluded", "capped"].contains(&case) {
+                assert_eq!(next.iface.name, "fast", "ineligible path selected: {case}");
+            }
+        }
+    }
+    #[test]
+    fn short_range_estimate_is_bounded_and_cannot_train_a_stale_epoch() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let current = n.interfaces().remove(0);
+        let mut stale = current.clone();
+        stale.epoch += 1;
+        n.record_early_range_sample(&stale, 65_536, Duration::from_millis(1));
+        assert!(n.lock().links["one"].capacity(Instant::now()).is_none());
+        n.record_early_range_sample(&current, 65_536, Duration::from_millis(1));
+        let value = n.lock().links["one"].capacity(Instant::now()).unwrap();
+        assert!((5.0..5.3).contains(&value));
+        n.record_early_range_sample(&current, 65_536, Duration::from_secs(1));
+        assert_eq!(n.lock().links["one"].capacity(Instant::now()), Some(value));
+    }
+    #[test]
+    fn early_sample_does_not_delay_a_short_backlog_on_a_fast_path() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("new")]);
+        set_direction_capacities(&n, "fast", 1_000.0, 1_000.0);
+        let fast = n.acquire("bandwidth", true, &["new".into()]).unwrap();
+        n.add_bytes(&fast.iface, 0, 300_000_000);
+        let lease = n
+            .acquire_for_range(&[], 4 * 1024 * 1024, Duration::from_secs(1))
+            .unwrap();
+        assert!(!lease.early_bulk_probe);
     }
     #[test]
     fn a_high_latency_standby_is_not_forced_into_the_first_two_flows() {
