@@ -803,8 +803,8 @@ impl DownloadManager {
                                     Some(&abort),
                                 )
                                 .await?;
-                            if !self.network.validate(iface, true) {
-                                return Err("interface epoch, health or budget changed".into());
+                            if !self.network.can_continue_stream(iface) {
+                                return Err("interface epoch or budget changed".into());
                             }
                             let length = body.len() as u64;
                             let destination = file.clone();
@@ -925,15 +925,9 @@ impl DownloadManager {
                     return Err("complete artifact size changed".into());
                 }
                 let expected = metadata.total.or(response_length);
-                let remote = response
-                    .remote_addr()
-                    .ok_or("transport: missing bound artifact peer address")?;
                 let mut stream = response.bytes_stream();
                 let mut received = 0u64;
-                while let Some(bytes) = self
-                    .next_bytes(job, &mut stream, iface, remote, None)
-                    .await?
-                {
+                while let Some(bytes) = self.next_bytes(job, &mut stream, iface, None).await? {
                     self.account(job, iface, bytes.len() as u64);
                     received = received
                         .checked_add(bytes.len() as u64)
@@ -941,8 +935,8 @@ impl DownloadManager {
                     if expected.is_some_and(|size| received > size) {
                         return Err("complete artifact exceeded declared size".into());
                     }
-                    if !self.network.validate_addr(iface, remote, true) {
-                        return Err("interface epoch, health or budget changed".into());
+                    if !self.network.can_continue_stream(iface) {
+                        return Err("interface epoch or budget changed".into());
                     }
                     let destination = file.clone();
                     let offset = received - bytes.len() as u64;
@@ -954,8 +948,8 @@ impl DownloadManager {
                 if expected.is_some_and(|size| received != size) {
                     return Err("complete artifact body is truncated".into());
                 }
-                if !self.network.validate_addr(iface, remote, true) {
-                    return Err("interface epoch, health or budget changed".into());
+                if !self.network.can_continue_stream(iface) {
+                    return Err("interface epoch or budget changed".into());
                 }
                 job.status.lock().unwrap().total_bytes = received;
                 job.committed(iface, received);
@@ -1231,21 +1225,15 @@ impl DownloadManager {
         let mut buffer = Vec::with_capacity(
             usize::try_from(expected).map_err(|_| "range exceeds memory bound")?,
         );
-        let remote = response
-            .remote_addr()
-            .ok_or("transport: missing bound artifact peer address")?;
         let mut stream = response.bytes_stream();
-        while let Some(bytes) = self
-            .next_bytes(job, &mut stream, iface, remote, abort)
-            .await?
-        {
+        while let Some(bytes) = self.next_bytes(job, &mut stream, iface, abort).await? {
             self.account(job, iface, bytes.len() as u64);
             count.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if buffer.len() as u64 + bytes.len() as u64 > expected {
                 return Err("range body exceeds declared range".into());
             }
-            if !self.network.validate_addr(iface, remote, true) {
-                return Err("interface epoch, health or budget changed".into());
+            if !self.network.can_continue_stream(iface) {
+                return Err("interface epoch or budget changed".into());
             }
             buffer.extend_from_slice(&bytes);
         }
@@ -1259,21 +1247,23 @@ impl DownloadManager {
         job: &Job,
         stream: &mut S,
         iface: &Interface,
-        remote: SocketAddr,
         abort: Option<&CancellationToken>,
     ) -> Result<Option<B>, String>
     where
         S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin,
     {
         let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
-        let mut health = tokio::time::interval(Duration::from_millis(100));
+        let mut continuation = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
                 biased;
                 _ = job.cancel.cancelled() => return Err("download cancelled".into()),
                 _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
                 _ = tokio::time::sleep_until(deadline) => return Err("transport: artifact body stalled".into()),
-                _ = health.tick() => { if !self.network.validate_addr(iface, remote, true) { return Err("interface epoch, health or budget changed".into()); } },
+                // Admission was checked before the request and when its
+                // response arrived. Later negative proofs cannot by themselves
+                // interrupt useful bytes already arriving on this socket.
+                _ = continuation.tick() => { if !self.network.can_continue_stream(iface) { return Err("interface epoch or budget changed".into()); } },
                 value = stream.next() => return value.transpose().map_err(|_| "transport: artifact body transfer failed".into()),
             }
         }
@@ -1796,11 +1786,14 @@ mod tests {
         let payload = Arc::new(vec![0x6d; 128 * 1024]);
         let data = payload.clone();
         let first_body = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_socket = Arc::new(tokio::sync::Notify::new());
+        let server_failure = fail_socket.clone();
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let body = data.clone();
                 let first_body = first_body.clone();
+                let fail_socket = server_failure.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     while !request.windows(4).any(|value| value == b"\r\n\r\n") {
@@ -1837,7 +1830,9 @@ mod tests {
                     }
                     if end > 0 && first_body.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         let _ = socket.write_all(&body[start..start + 8192]).await;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        // A real truncated response, not a negative health
+                        // observation, is what forces this retry.
+                        fail_socket.notified().await;
                     } else {
                         let _ = socket.write_all(&body[start..=end]).await;
                     }
@@ -1865,6 +1860,7 @@ mod tests {
         assert!(network.set_fixture_admitted("first", false));
         assert!(network.set_fixture_admitted("late", false));
         assert!(network.acquire("bandwidth", true, &[]).is_none());
+        fail_socket.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let status = manager.get(&job.id).unwrap();
@@ -1895,6 +1891,201 @@ mod tests {
         );
         assert!(done.retry_bytes >= 8192);
         assert_eq!(std::fs::read(output).unwrap(), *payload);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn established_download_finishes_after_health_loss_without_readmitting_new_work() {
+        for ranges in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let network = controlled_network(dir.path());
+            let manager = DownloadManager::new(network.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/continuation", listener.local_addr().unwrap());
+            let payload = Arc::new(vec![0x7d; 128 * 1024]);
+            let expected = format!("{:x}", Sha256::digest(&*payload));
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let server_body = payload.clone();
+            let server_resume = resume.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let body = server_body.clone();
+                    let resume = server_resume.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while !request.windows(4).any(|value| value == b"\r\n\r\n") {
+                            let mut buffer = [0; 1024];
+                            let Ok(count) = socket.read(&mut buffer).await else {
+                                return;
+                            };
+                            if count == 0 || request.len() > 16384 {
+                                return;
+                            }
+                            request.extend_from_slice(&buffer[..count]);
+                        }
+                        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let discovery = request.contains("range: bytes=0-0");
+                        let response = if ranges {
+                            let (start, end) = if discovery {
+                                (0, 0)
+                            } else {
+                                (0, body.len() - 1)
+                            };
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"stable-continuation\"\r\nConnection: close\r\n\r\n",
+                                body.len(),
+                                end - start + 1
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"stable-continuation\"\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        };
+                        if socket.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if discovery {
+                            if ranges {
+                                let _ = socket.write_all(&body[..1]).await;
+                            }
+                            return;
+                        }
+                        if socket.write_all(&body[..8192]).await.is_err() {
+                            return;
+                        }
+                        resume.notified().await;
+                        let _ = socket.write_all(&body[8192..]).await;
+                    });
+                }
+            });
+            let output = dir.path().join("continuation.bin");
+            let job = manager
+                .start(DownloadRequest {
+                    url,
+                    output: output.to_string_lossy().into(),
+                    streams: 2,
+                    sha256: Some(expected.clone()),
+                    expected_representation: None,
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while manager.get(&job.id).unwrap().network_bytes < 8192 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(network.set_fixture_admitted("first", false));
+            assert!(network.set_fixture_admitted("late", false));
+            assert!(network.acquire("bandwidth", true, &[]).is_none());
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                manager.get(&job.id).unwrap().retry_bytes,
+                0,
+                "an established response was discarded after a health change"
+            );
+            resume.notify_one();
+            let done =
+                tokio::time::timeout(Duration::from_secs(2), wait_terminal(&manager, &job.id))
+                    .await
+                    .unwrap();
+            server.abort();
+            assert_eq!(done.state, "completed", "ranges={ranges}: {:?}", done.error);
+            assert_eq!(done.sha256.as_deref(), Some(expected.as_str()));
+            assert_eq!(done.retry_bytes, 0);
+            assert!(network.acquire("bandwidth", true, &[]).is_none());
+            assert_eq!(std::fs::read(output).unwrap(), *payload);
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn changed_interface_epoch_still_stops_an_established_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        assert!(network.set_fixture_admitted("late", false));
+        let manager = DownloadManager::new(network.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/epoch-change", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let server_stop = stop.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = tokio::select! {
+                    _ = server_stop.cancelled() => break,
+                    incoming = listener.accept() => incoming.unwrap(),
+                };
+                let stop = server_stop.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|value| value == b"\r\n\r\n") {
+                        let mut buffer = [0; 1024];
+                        let Ok(count) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 || request.len() > 16384 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let discovery = request.contains("range: bytes=0-0");
+                    let end = if discovery { 0 } else { 128 * 1024 - 1 };
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {}\r\nETag: \"stable-epoch\"\r\nConnection: close\r\n\r\n",
+                        128 * 1024,
+                        end + 1
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if discovery {
+                        let _ = socket.write_all(&[0x7d]).await;
+                    } else if socket.write_all(&[0x7d; 8192]).await.is_ok() {
+                        stop.cancelled().await;
+                    }
+                });
+            }
+        });
+        let output = dir.path().join("epoch-change.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url,
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: None,
+                expected_representation: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.get(&job.id).unwrap().network_bytes < 8192 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut replacement = network.interfaces();
+        let changed = replacement
+            .iter_mut()
+            .find(|iface| iface.name == "first")
+            .unwrap();
+        let old = changed.clone();
+        changed.dns.push("127.0.0.53".into());
+        network.replace_interfaces_for_test(replacement);
+        assert!(!network.can_continue_stream(&old));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.get(&job.id).unwrap().retry_bytes < 8192 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("old epoch response continued after the interface changed");
+        assert!(manager.cancel(&job.id));
+        let done = wait_terminal(&manager, &job.id).await;
+        stop.cancel();
+        server.abort();
+        assert_eq!(done.state, "cancelled");
+        assert!(!output.exists());
     }
     #[tokio::test]
     async fn waiting_for_admission_is_immediately_cancellable() {
