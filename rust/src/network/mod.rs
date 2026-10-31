@@ -146,6 +146,18 @@ pub struct Network {
     // Hold the exclusive usage owner lock throughout this engine's lifetime.
     _usage_lock: File,
 }
+struct ProbeFinish {
+    network: Arc<Network>,
+    iface: Interface,
+    family: Family,
+    round: u64,
+}
+impl Drop for ProbeFinish {
+    fn drop(&mut self) {
+        self.network
+            .finish_probe(&self.iface, self.family, self.round);
+    }
+}
 type ProofClientKey = (String, u64, bool, String, Vec<SocketAddr>);
 struct CachedProofClient {
     client: reqwest::Client,
@@ -290,6 +302,10 @@ impl Link {
     fn usable(&self, now: Instant) -> bool {
         self.v4.usable(now, self.fixture) || self.v6.usable(now, self.fixture)
     }
+    fn cancel_probes(&self) {
+        self.v4.cancel_probe();
+        self.v6.cancel_probe();
+    }
     /// A single failed round does not revoke a fresh proof or an established
     /// stream. Prefer another proven family for new work while it is checked.
     fn only_suspect(&self, now: Instant) -> bool {
@@ -422,6 +438,16 @@ impl Network {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+    fn finish_probe(&self, iface: &Interface, family: Family, round: u64) {
+        if let Some(link) = self
+            .lock()
+            .links
+            .get_mut(&iface.name)
+            .filter(|link| link.iface.epoch == iface.epoch)
+        {
+            link.family_mut(family).finish_probe(round);
+        }
+    }
     pub fn config_dir(&self) -> &Path {
         &self.config.config_dir
     }
@@ -516,11 +542,21 @@ impl Network {
                 continue;
             }
             iface.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-            state
+            if let Some(previous) = state
                 .links
-                .insert(iface.name.clone(), Link::new(iface, fixture, now));
+                .insert(iface.name.clone(), Link::new(iface, fixture, now))
+            {
+                previous.cancel_probes();
+            }
         }
-        state.links.retain(|name, _| names.contains(name));
+        state.links.retain(|name, link| {
+            if names.contains(name) {
+                true
+            } else {
+                link.cancel_probes();
+                false
+            }
+        });
         state.ssid = state
             .links
             .values()
@@ -595,6 +631,7 @@ impl Network {
                 }
             },
             |network, iface, family| async move { network.probe_round(&iface, family).await },
+            Duration::from_millis(250),
         )
         .await;
         if let Some(watcher) = watcher {
@@ -607,6 +644,7 @@ impl Network {
         changed: Arc<tokio::sync::Notify>,
         discover: D,
         probe: P,
+        tick_period: Duration,
     ) where
         D: Fn() -> DFut,
         DFut: std::future::Future<Output = io::Result<Vec<Interface>>> + Send + 'static,
@@ -614,7 +652,7 @@ impl Network {
         PFut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
     {
         let mut discovery = tokio::time::interval(self.config.discovery_interval);
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(tick_period);
         let mut persist = tokio::time::interval(Duration::from_secs(5));
         for timer in [&mut discovery, &mut tick, &mut persist] {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -623,59 +661,99 @@ impl Network {
         let mut discoveries = tokio::task::JoinSet::new();
         let mut saves = tokio::task::JoinSet::new();
         let mut discovery_requested = false;
+        let mut change_requested = false;
         loop {
-            tokio::select! {
+            let dispatch = tokio::select! {
                 biased;
                 _=cancel.cancelled()=>break,
-                _=tick.tick()=> {
-                    let now=Instant::now();
-                    let work={
-                        let mut state=self.lock(); state.budget.roll(&Budget::current_month());
-                        for link in state.links.values_mut() {link.measure_rate(now);}
-                        refresh_standby(&mut state,now);
-                        let mut work=Vec::new();
-                        let names:Vec<_>=state.links.keys().cloned().collect();
-                        for name in names {
-                            if state.budget.over(&name) {continue;}
-                            for family in [Family::V4,Family::V6] {
-                                let due=state.links.get(&name).is_some_and(|l|!l.fixture&&l.family(family).phase!=Phase::Unavailable&&!l.family(family).inflight&&l.family(family).next_probe<=now);
-                                if !due {continue;}
-                                state.next_round+=1; let round=state.next_round;
-                                let link=state.links.get_mut(&name).unwrap(); link.family_mut(family).inflight=true;
-                                work.push((link.iface.clone(),family,round));
-                            }
-                        }
-                        work
-                    };
-                    for (iface,family,round) in work {
-                        let check=probe(self.clone(),iface.clone(),family); let network=self.clone(); let child=cancel.child_token();
-                        proofs.spawn(async move {let result=tokio::select! {biased; _=child.cancelled()=>None,result=check=>Some(result)}; if let Some(result)=result {network.observe(&iface,family,round,result,Instant::now());}});
-                    }
-                }
+                _=tick.tick()=>true,
                 _=persist.tick()=> {
                     if saves.is_empty() {let network=self.clone(); saves.spawn_blocking(move ||network.persist());}
+                    false
                 }
-                Some(result)=saves.join_next(),if !saves.is_empty()=> {if !matches!(result,Ok(Ok(()))) {eprintln!("smartlbd-rust ev=usage_persist_failed");}}
-                Some(_)=proofs.join_next(),if !proofs.is_empty()=>{}
-                Some(_)=discoveries.join_next(),if !discoveries.is_empty()=>{}
-                _=discovery.tick()=>{discovery_requested=true;}
-                _=changed.notified()=>{discovery_requested=true;}
+                Some(result)=saves.join_next(),if !saves.is_empty()=> {if !matches!(result,Ok(Ok(()))) {eprintln!("smartlbd-rust ev=usage_persist_failed");} false}
+                // Completing a proof may make another independent round due
+                // immediately. Do not wait for the periodic maintenance tick.
+                Some(_)=proofs.join_next(),if !proofs.is_empty()=>true,
+                Some(result)=discoveries.join_next(),if !discoveries.is_empty()=>result.unwrap_or(false),
+                _=discovery.tick()=>{discovery_requested=true; false}
+                _=changed.notified()=>{discovery_requested=true; change_requested=true; false}
+            };
+            if dispatch {
+                let now = Instant::now();
+                let work = {
+                    let mut state = self.lock();
+                    state.budget.roll(&Budget::current_month());
+                    for link in state.links.values_mut() {
+                        link.measure_rate(now);
+                    }
+                    refresh_standby(&mut state, now);
+                    let mut work = Vec::new();
+                    let names: Vec<_> = state.links.keys().cloned().collect();
+                    for name in names {
+                        if state.budget.over(&name) {
+                            continue;
+                        }
+                        for family in [Family::V4, Family::V6] {
+                            let due = state.links.get(&name).is_some_and(|l| {
+                                !l.fixture
+                                    && l.family(family).phase != Phase::Unavailable
+                                    && !l.family(family).inflight
+                                    && l.family(family).next_probe <= now
+                            });
+                            if !due {
+                                continue;
+                            }
+                            state.next_round += 1;
+                            let round = state.next_round;
+                            let child = cancel.child_token();
+                            let link = state.links.get_mut(&name).unwrap();
+                            link.family_mut(family).begin_probe(round, child.clone());
+                            work.push((link.iface.clone(), family, round, child));
+                        }
+                    }
+                    work
+                };
+                for (iface, family, round, child) in work {
+                    let finish = ProbeFinish {
+                        network: self.clone(),
+                        iface: iface.clone(),
+                        family,
+                        round,
+                    };
+                    let check = probe(self.clone(), iface.clone(), family);
+                    let network = self.clone();
+                    proofs.spawn(async move {
+                        let _finish = finish;
+                        let result = tokio::select! {biased; _=child.cancelled()=>None,result=check=>Some(result)};
+                        if let Some(result) = result {
+                            network.observe(&iface, family, round, result, Instant::now());
+                        }
+                    });
+                }
             }
             if discovery_requested && discoveries.is_empty() {
                 discovery_requested = false;
+                let wake_on_refresh = std::mem::take(&mut change_requested);
                 let read = discover();
                 let network = self.clone();
                 let child = cancel.child_token();
                 discoveries.spawn(async move {
                     let result =
-                        tokio::select! {biased; _=child.cancelled()=>return,result=read=>result};
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(interfaces) = result {
+                        tokio::select! {biased; _=child.cancelled()=>return false,result=read=>result};
+                    tokio::task::spawn_blocking(move || {
+                        let refreshed = if let Ok(interfaces) = result {
                             network.refresh(interfaces);
-                        }
+                            true
+                        } else { false };
                         network.refresh_configuration();
+                        if refreshed && wake_on_refresh {
+                            network.wake_unadmitted_after_network_change(Instant::now());
+                            true
+                        } else { false }
                     })
-                    .await;
+                    .await
+                    .unwrap_or(false)
                 });
             }
         }
@@ -686,6 +764,14 @@ impl Network {
         while saves.join_next().await.is_some() {}
         let network = self.clone();
         let _ = tokio::task::spawn_blocking(move || network.persist()).await;
+    }
+    fn wake_unadmitted_after_network_change(&self, now: Instant) {
+        let mut state = self.lock();
+        for link in state.links.values_mut().filter(|link| !link.fixture) {
+            for family in [Family::V4, Family::V6] {
+                link.family_mut(family).wake_on_network_change(now);
+            }
+        }
     }
     fn observe(
         &self,
@@ -1305,9 +1391,14 @@ impl Network {
                     continue;
                 }
                 if hard {
-                    if health.phase != Phase::Quarantined
-                        || health.until.is_none_or(|until| now >= until)
-                    {
+                    // Late failures from already-admitted sockets are not new
+                    // evidence against a recovery round dispatched afterwards.
+                    // Re-quarantining here would reset that round, permit
+                    // overlapping probes and delay useful work indefinitely.
+                    let already_retesting = !health.admitted
+                        && health.streak > 0
+                        && matches!(health.phase, Phase::Quarantined | Phase::Suspect);
+                    if !already_retesting {
                         health.last_round = health.last_round.max(dispatched_round);
                         health.last_probe_error = "interface".into();
                         health.quarantine(now, "hard local bound-path failure");
@@ -2147,6 +2238,278 @@ mod tests {
         assert_eq!(h.bad, 0);
         assert_eq!(h.samples.len(), 3);
     }
+    #[tokio::test]
+    async fn network_change_wakes_recovery_and_successes_dispatch_without_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
+        let held = n
+            .acquire_for("balanced", FlowDirection::Unknown, &["alternate".into()])
+            .unwrap();
+        let affected = held.iface.clone();
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("affected").unwrap();
+            link.fixture = false;
+            link.v4.quarantine(Instant::now(), "controlled failure");
+            link.v4.next_probe = Instant::now() + Duration::from_secs(30);
+            link.v6.phase = Phase::Unavailable;
+            link.v6.admitted = false;
+        }
+        assert!(!n.can_transfer(&affected));
+        assert!(n.can_continue_stream(&affected));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let server = TlsFixture::new().await;
+        let client = server.client(true, Duration::from_secs(2));
+        let url = format!("{}/ok", server.url);
+        let cancel = CancellationToken::new();
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let interfaces = n.interfaces();
+        let task = {
+            let calls = calls.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            tokio::spawn(n.clone().run_inner(
+                cancel.clone(),
+                changed.clone(),
+                move || {
+                    let interfaces = interfaces.clone();
+                    async move { Ok(interfaces) }
+                },
+                move |network, iface, family| {
+                    assert_eq!(iface.name, "affected");
+                    assert_eq!(family, Family::V4);
+                    let calls = calls.clone();
+                    let active = active.clone();
+                    let maximum = maximum.clone();
+                    let client = client.clone();
+                    let url = url.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(count, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let result = network.fetch_payload(&iface, client, &url, "proof").await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        match result {
+                            Ok(()) => ProbeOutcome::success(10.0),
+                            Err(error) => ProbeOutcome::failed(probe_class(&error)),
+                        }
+                    }
+                },
+                // The initial tick fires immediately. The next periodic tick
+                // is far away, so completed proofs must wake their successor.
+                Duration::from_secs(60),
+            ))
+        };
+        changed.notify_one();
+        tokio::time::timeout(Duration::from_millis(2500), async {
+            loop {
+                if n.can_transfer(&affected) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fresh recovery rounds were delayed");
+        assert!(calls.load(Ordering::SeqCst) >= 3);
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        assert!(
+            server.accepted.load(Ordering::SeqCst) >= 3,
+            "each proof needs a fresh TLS connection"
+        );
+        assert!(n.can_continue_stream(&affected));
+        assert!(
+            n.snapshot()
+                .iter()
+                .find(|s| s.iface.name == "affected")
+                .unwrap()
+                .automatic_eligible
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn network_change_during_failed_probe_triggers_serial_immediate_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
+        let affected = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "affected")
+            .unwrap();
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("affected").unwrap();
+            link.fixture = false;
+            link.v4.quarantine(Instant::now(), "controlled failure");
+            link.v6.phase = Phase::Unavailable;
+            link.v6.admitted = false;
+        }
+        let server = TlsFixture::new().await;
+        let client = server.client(true, Duration::from_secs(2));
+        let url = format!("{}/ok", server.url);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish_first = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let task = {
+            let calls = calls.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started = started.clone();
+            let finish_first = finish_first.clone();
+            tokio::spawn(n.clone().run_inner(
+                cancel.clone(),
+                Arc::new(tokio::sync::Notify::new()),
+                std::future::pending::<io::Result<Vec<Interface>>>,
+                move |network, iface, _| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let active = active.clone();
+                    let maximum = maximum.clone();
+                    let started = started.clone();
+                    let finish_first = finish_first.clone();
+                    let client = client.clone();
+                    let url = url.clone();
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(count, Ordering::SeqCst);
+                        let result = if call == 0 {
+                            started.notify_one();
+                            finish_first.notified().await;
+                            ProbeOutcome::failed("timeout")
+                        } else {
+                            match network.fetch_payload(&iface, client, &url, "proof").await {
+                                Ok(()) => ProbeOutcome::success(10.0),
+                                Err(error) => ProbeOutcome::failed(probe_class(&error)),
+                            }
+                        };
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        result
+                    }
+                },
+                Duration::from_secs(60),
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        n.wake_unadmitted_after_network_change(Instant::now());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the in-flight round must not be duplicated"
+        );
+        finish_first.notify_one();
+        tokio::time::timeout(Duration::from_millis(2500), async {
+            while !n.can_transfer(&affected) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the changed network must be rechecked immediately after the failure");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        assert!(server.accepted.load(Ordering::SeqCst) >= 3);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn hard_failure_cancels_old_probe_before_starting_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
+        let affected = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "affected")
+            .unwrap();
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("affected").unwrap();
+            link.fixture = false;
+            link.v4.next_probe = Instant::now();
+            link.v6.phase = Phase::Unavailable;
+            link.v6.admitted = false;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let task = {
+            let calls = calls.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started = started.clone();
+            tokio::spawn(n.clone().run_inner(
+                cancel.clone(),
+                Arc::new(tokio::sync::Notify::new()),
+                std::future::pending::<io::Result<Vec<Interface>>>,
+                move |_, _, _| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let active = active.clone();
+                    let maximum = maximum.clone();
+                    let started = started.clone();
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(count, Ordering::SeqCst);
+                        let _active = Active(active);
+                        if call == 0 {
+                            started.notify_one();
+                            std::future::pending::<ProbeOutcome>().await
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            ProbeOutcome::success(10.0)
+                        }
+                    }
+                },
+                Duration::from_secs(60),
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        n.failed(
+            &affected,
+            "127.0.0.1",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        assert!(!n.can_transfer(&affected));
+        tokio::time::timeout(Duration::from_millis(2500), async {
+            while !n.can_transfer(&affected) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelling an obsolete proof must not stall recovery");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            maximum.load(Ordering::SeqCst),
+            1,
+            "old and new probes must not overlap"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     #[test]
     fn unknown_capacity_is_explored_without_claiming_zero_bandwidth_is_dead() {
         let (_dir, n) = fixture(vec![iface("known"), iface("unknown")]);
@@ -2233,6 +2596,7 @@ mod tests {
                         ProbeOutcome::success(10.0)
                     }
                 },
+                Duration::from_millis(250),
             ))
         };
         let flood = {
@@ -3032,6 +3396,111 @@ mod tests {
             .acquire_for("balanced", FlowDirection::Unknown, &[])
             .unwrap();
         assert_ne!(replacement.iface.name, path.name);
+    }
+    #[test]
+    fn late_hard_errors_cannot_reset_an_inflight_recovery_round() {
+        for with_alternative in [false, true] {
+            let mut interfaces = vec![iface("affected")];
+            if with_alternative {
+                interfaces.push(iface("alternate"));
+            }
+            let (_dir, n) = fixture(interfaces);
+            let affected = n
+                .interfaces()
+                .into_iter()
+                .find(|i| i.name == "affected")
+                .unwrap();
+            n.failed(
+                &affected,
+                "127.0.0.1",
+                &io::Error::from_raw_os_error(libc::ENETDOWN),
+            );
+            let expected_phase = if with_alternative {
+                Phase::Quarantined
+            } else {
+                Phase::Suspect
+            };
+            let recovery_cancel = CancellationToken::new();
+            let (previous_round, previous_next_probe, previous_streak) = {
+                let mut state = n.lock();
+                state.next_round = 101;
+                let h = &mut state.links.get_mut("affected").unwrap().v4;
+                assert_eq!(h.phase, expected_phase);
+                assert!(!h.admitted);
+                h.begin_probe(101, recovery_cancel.clone());
+                (h.last_round, h.next_probe, h.streak)
+            };
+            n.failed(
+                &affected,
+                "127.0.0.1",
+                &io::Error::from_raw_os_error(libc::ENETDOWN),
+            );
+            {
+                let state = n.lock();
+                let h = &state.links["affected"].v4;
+                assert!(
+                    h.inflight,
+                    "a stale socket failure must not start another round"
+                );
+                assert!(!recovery_cancel.is_cancelled());
+                assert_eq!(
+                    (h.last_round, h.next_probe, h.streak),
+                    (previous_round, previous_next_probe, previous_streak)
+                );
+            }
+            n.observe(
+                &affected,
+                Family::V4,
+                101,
+                ProbeOutcome::success(20.0),
+                Instant::now(),
+            );
+            let state = n.lock();
+            let h = &state.links["affected"].v4;
+            assert_eq!(h.good, 1, "the already-dispatched proof must remain valid");
+            assert!(!h.inflight);
+        }
+    }
+    #[test]
+    fn replaced_or_removed_interface_cancels_only_its_old_proof() {
+        for remove in [false, true] {
+            let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
+            let old = n
+                .interfaces()
+                .into_iter()
+                .find(|i| i.name == "affected")
+                .unwrap();
+            let cancel = CancellationToken::new();
+            {
+                let mut state = n.lock();
+                state
+                    .links
+                    .get_mut("affected")
+                    .unwrap()
+                    .v4
+                    .begin_probe(55, cancel.clone());
+            }
+            let mut interfaces = n.interfaces();
+            if remove {
+                interfaces.retain(|iface| iface.name != "affected");
+            } else {
+                interfaces
+                    .iter_mut()
+                    .find(|iface| iface.name == "affected")
+                    .unwrap()
+                    .dns
+                    .push("127.0.0.2".into());
+            }
+            n.refresh(interfaces);
+            assert!(cancel.is_cancelled());
+            n.finish_probe(&old, Family::V4, 55);
+            if !remove {
+                let state = n.lock();
+                let replacement = &state.links["affected"];
+                assert_ne!(replacement.iface.epoch, old.epoch);
+                assert!(!replacement.v4.inflight);
+            }
+        }
     }
     #[test]
     fn bulk_admission_does_not_treat_idle_proxy_sockets_as_download_load() {

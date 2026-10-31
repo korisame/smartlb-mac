@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 pub(super) const FRESHNESS: Duration = crate::model::HEALTH_PROOF_FRESHNESS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,8 +41,12 @@ pub(super) struct FamilyHealth {
     pub last_checked: Option<Instant>,
     pub last_proof: Option<Instant>,
     pub next_probe: Instant,
+    event_wake_after: Instant,
+    change_during_probe: bool,
     pub until: Option<Instant>,
     pub inflight: bool,
+    inflight_round: Option<u64>,
+    probe_cancel: Option<CancellationToken>,
     pub good: u32,
     pub bad: u32,
     pub streak: usize,
@@ -74,8 +79,12 @@ impl FamilyHealth {
             last_checked: fixture.then_some(now),
             last_proof: fixture.then_some(now),
             next_probe: now,
+            event_wake_after: now,
+            change_during_probe: false,
             until: None,
             inflight: false,
+            inflight_round: None,
+            probe_cancel: None,
             good: if fixture { 3 } else { 0 },
             bad: 0,
             streak: 0,
@@ -97,18 +106,44 @@ impl FamilyHealth {
                     .is_some_and(|p| now.saturating_duration_since(p) <= FRESHNESS))
     }
     pub fn quarantine(&mut self, now: Instant, reason: &str) {
-        self.inflight = false;
+        if self.probe_cancel.is_some() {
+            // Keep the slot occupied until the cancelled request has actually
+            // stopped; the replacement must not overlap its TLS/DNS work.
+            self.cancel_probe();
+        } else {
+            self.inflight = false;
+            self.inflight_round = None;
+        }
+        self.change_during_probe = false;
         self.streak = (self.streak + 1).min(5);
         // Keep recovery evidence strict, but do not wait through exponential
         // quarantine timers before testing whether the connection has returned.
         self.until = Some(now);
-        self.next_probe = now + Duration::from_secs(1);
+        self.next_probe = now;
         self.phase = Phase::Quarantined;
         self.reason = reason.into();
         self.admitted = false;
         self.good = 0;
         self.bad = 0;
         self.recovery_since = None;
+    }
+    pub fn begin_probe(&mut self, round: u64, cancel: CancellationToken) {
+        self.inflight = true;
+        self.inflight_round = Some(round);
+        self.probe_cancel = Some(cancel);
+        self.change_during_probe = false;
+    }
+    pub fn finish_probe(&mut self, round: u64) {
+        if self.inflight_round == Some(round) {
+            self.inflight = false;
+            self.inflight_round = None;
+            self.probe_cancel = None;
+        }
+    }
+    pub fn cancel_probe(&self) {
+        if let Some(cancel) = &self.probe_cancel {
+            cancel.cancel();
+        }
     }
     /// No alternate path exists: keep monitoring, but do not quarantine the
     /// user's last interface. An unproven path is still not admitted to SOCKS.
@@ -117,9 +152,30 @@ impl FamilyHealth {
             self.phase = Phase::Suspect;
             self.reason = "only connection; monitoring without quarantine".into();
             self.until = None;
-            self.next_probe = now + Duration::from_secs(1);
+            self.next_probe = now;
             self.bad = 0;
         }
+    }
+    /// A newly observed network change can advance a pending recovery check;
+    /// it is never positive health evidence by itself. Coalesce noisy events
+    /// per family and never overlap an already running authenticated round.
+    pub fn wake_on_network_change(&mut self, now: Instant) -> bool {
+        if self.admitted || self.phase == Phase::Unavailable || now < self.event_wake_after {
+            return false;
+        }
+        if self.inflight {
+            // The result may describe the path before this change. Let that
+            // round finish, then immediately repeat it if it failed.
+            self.change_during_probe = true;
+            self.event_wake_after = now + Duration::from_secs(1);
+            return false;
+        }
+        if self.next_probe <= now {
+            return false;
+        }
+        self.next_probe = now;
+        self.event_wake_after = now + Duration::from_secs(1);
+        true
     }
     /// The caller assigns one ID at actual dispatch. Cached, duplicate and old
     /// results can never affect evidence, including failures.
@@ -135,6 +191,11 @@ impl FamilyHealth {
             return;
         }
         self.inflight = false;
+        if self.inflight_round == Some(id) {
+            self.inflight_round = None;
+            self.probe_cancel = None;
+        }
+        let changed_while_probing = std::mem::take(&mut self.change_during_probe);
         self.last_round = id;
         self.last_checked = Some(now);
         self.samples.push_back((successes > 0, latency_ms));
@@ -145,7 +206,19 @@ impl FamilyHealth {
             self.good = 0;
             self.recovery_since = None;
             self.bad += 1;
-            self.next_probe = now + Duration::from_secs(2);
+            let delay = if changed_while_probing {
+                Duration::ZERO
+            } else if !self.admitted {
+                match self.streak {
+                    1 => Duration::from_millis(250),
+                    2 => Duration::from_millis(500),
+                    3 => Duration::from_secs(1),
+                    _ => Duration::from_secs(2),
+                }
+            } else {
+                Duration::from_secs(2)
+            };
+            self.next_probe = now + delay;
             if self.bad >= 2 && self.until.is_none_or(|until| now >= until) {
                 self.quarantine(now, "two independent authenticated payload rounds failed");
             } else if self.phase != Phase::Quarantined {
@@ -157,16 +230,21 @@ impl FamilyHealth {
         self.last_proof = Some(now);
         self.bad = 0;
         self.good += 1;
-        self.next_probe =
-            now + Duration::from_secs(if self.phase == Phase::Active { 5 } else { 1 });
         if self.phase == Phase::Active {
+            self.next_probe = now + Duration::from_secs(5);
             self.reason = "fresh authenticated payload proofs".into();
             return;
         }
         if self.good < 3 {
+            // Continue immediately with a fresh, independent request. The
+            // engine dispatches at most one round per family, on its next tick.
+            self.next_probe = now;
             self.reason = format!("independent authenticated proofs {}/3", self.good);
             return;
         }
+        // Once admitted, keep checking recovery at a bounded rate; do not spin
+        // while the six-second stability window is being observed.
+        self.next_probe = now + Duration::from_secs(1);
         if self.streak == 0 && self.recovery_since.is_none() {
             self.phase = Phase::Active;
             self.admitted = true;
@@ -261,6 +339,96 @@ mod tests {
             assert!(h.next_probe <= now + Duration::from_secs(1));
             assert!(h.until.is_none_or(|until| until <= now));
         }
+    }
+    #[test]
+    fn recovery_starts_immediately_and_keeps_independent_rounds() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        h.quarantine(t, "failure");
+        assert_eq!(h.next_probe, t);
+        for id in 1..=2 {
+            let now = t + Duration::from_millis(id * 100);
+            h.observe(id, 1, 1, 20.0, now);
+            assert_eq!(h.good, id as u32);
+            assert_eq!(h.next_probe, now);
+            assert!(!h.usable(now, false));
+            h.observe(id, 1, 1, 20.0, now);
+            assert_eq!(h.good, id as u32, "duplicate round cannot speed recovery");
+        }
+        let now = t + Duration::from_millis(300);
+        h.observe(3, 1, 1, 20.0, now);
+        assert_eq!(h.phase, Phase::Recovering);
+        assert!(h.usable(now, false));
+        assert_eq!(h.next_probe, now + Duration::from_secs(1));
+    }
+    #[test]
+    fn network_change_advances_only_bounded_unadmitted_rechecks() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        h.quarantine(t, "failure");
+        h.streak = 5;
+        h.observe(1, 0, 1, 0.0, t);
+        assert_eq!(h.next_probe, t + Duration::from_secs(2));
+        let event = t + Duration::from_millis(100);
+        assert!(h.wake_on_network_change(event));
+        assert_eq!(h.next_probe, event);
+        assert!(!h.admitted, "a network event is not an authenticated proof");
+
+        h.observe(2, 0, 1, 0.0, event);
+        h.observe(3, 0, 1, 0.0, event);
+        assert_eq!(h.next_probe, event + Duration::from_secs(2));
+        assert!(!h.wake_on_network_change(t + Duration::from_millis(200)));
+        assert!(h.wake_on_network_change(t + Duration::from_millis(1200)));
+
+        h.admitted = true;
+        h.next_probe = t + Duration::from_secs(10);
+        assert!(!h.wake_on_network_change(t + Duration::from_secs(3)));
+        h.admitted = false;
+        h.phase = Phase::Unavailable;
+        assert!(!h.wake_on_network_change(t + Duration::from_secs(4)));
+    }
+    #[test]
+    fn network_change_during_probe_rechecks_after_failure_without_overlap() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        h.quarantine(t, "failure");
+        h.inflight = true;
+        assert!(!h.wake_on_network_change(t + Duration::from_millis(100)));
+        assert!(h.inflight, "notification must not start a parallel round");
+        assert!(!h.wake_on_network_change(t + Duration::from_millis(150)));
+        let completed = t + Duration::from_millis(200);
+        h.observe(1, 0, 1, 0.0, completed);
+        assert!(!h.inflight);
+        assert!(!h.admitted);
+        assert_eq!(
+            h.next_probe, completed,
+            "retry immediately after the stale failure"
+        );
+        h.observe(1, 1, 1, 0.0, completed);
+        assert_eq!(h.good, 0, "duplicate results cannot become proof");
+    }
+    #[test]
+    fn repeated_failed_recovery_checks_back_off_but_first_check_is_fast() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        h.quarantine(t, "failure");
+        let mut now = t;
+        for (index, delay) in [250, 500, 1000, 2000, 2000].into_iter().enumerate() {
+            h.observe((index * 2 + 1) as u64, 0, 1, 0.0, now);
+            assert_eq!(h.next_probe, now + Duration::from_millis(delay));
+            now += Duration::from_millis(delay);
+            h.observe((index * 2 + 2) as u64, 0, 1, 0.0, now);
+            assert_eq!(h.phase, Phase::Quarantined);
+            assert_eq!(h.next_probe, now);
+            assert!(!h.admitted);
+        }
+        let mut active = FamilyHealth::new(true, true, t);
+        active.observe(1, 0, 1, 0.0, t);
+        assert_eq!(active.next_probe, t + Duration::from_secs(2));
+        assert!(
+            active.admitted,
+            "one failure must not revoke an established path"
+        );
     }
     #[test]
     fn repeated_quarantine_recovers_after_fresh_stable_proofs() {

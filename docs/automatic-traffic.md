@@ -41,6 +41,8 @@ On 31 October, the native default path timed out repeatedly while another path r
 
 A controlled loopback comparison of release builds transferred the same 6 MiB range object with six workers, 16 simulated idle flow leases, and two artificially rate-limited paths. The 5ece1f9 baseline completed in about 5.33 seconds; the 4f32e18 scheduler completed in about 2.84 seconds. Alternating repeated runs produced matching SHA-256 output and no retries. This is an isolated scheduling experiment, not a WAN speed claim or automatic browser-download integration.
 
+Recovery now dispatches the next independent authenticated round as soon as the previous one completes. A verified interface change can also wake an unadmitted path before its next retry; notifications themselves do not admit traffic. In a controlled comparison using three separate simulated 20 ms proofs, the previous schedule took about 3.1 seconds to readmit, while the immediate schedule took about 0.08 seconds. An isolated loopback TLS test also verified three fresh connections, one in-flight round at a time, and continuation of an existing lease. These are controlled results; physical recovery timing still depends on the available links and network latency.
+
 ## Checkpoint
 
 Baseline main: a1cb44d861fefa54cbe23374a91309c906152042. Evidence, installation records, failed intermediate runs and private rollback stay outside the repository in the task dossier. Verification covers both controlled fixtures and live authenticated transfers; controlled throughput does not establish a WAN speedup.
