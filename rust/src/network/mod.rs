@@ -290,6 +290,15 @@ impl Link {
     fn usable(&self, now: Instant) -> bool {
         self.v4.usable(now, self.fixture) || self.v6.usable(now, self.fixture)
     }
+    /// A single failed round does not revoke a fresh proof or an established
+    /// stream. Prefer another proven family for new work while it is checked.
+    fn only_suspect(&self, now: Instant) -> bool {
+        let mut usable = [&self.v4, &self.v6]
+            .into_iter()
+            .filter(|family| family.usable(now, self.fixture))
+            .peekable();
+        usable.peek().is_some() && usable.all(|family| family.phase == Phase::Suspect)
+    }
     fn family(&self, family: Family) -> &FamilyHealth {
         match family {
             Family::V4 => &self.v4,
@@ -1014,6 +1023,12 @@ impl Network {
         if candidates.is_empty() {
             return None;
         }
+        if candidates
+            .iter()
+            .any(|(name, _)| !state.links[name].only_suspect(now))
+        {
+            candidates.retain(|(name, _)| !state.links[name].only_suspect(now));
+        }
         let max = candidates.iter().map(|(_, w)| *w).fold(0.0, f64::max);
         for (_, weight) in &mut candidates {
             *weight = weight.max(max / 32.0);
@@ -1114,8 +1129,45 @@ impl Network {
                 .map(|l| (l.iface.name.clone(), weight(l, strategy, now), l.active))
                 .collect();
         }
+        // Latency/stability ordinarily avoid standby paths. A freshly proven
+        // standby is still preferable to a preferred path with only suspect
+        // families; keep suspect paths available when no such alternative is
+        // present or all alternatives have already been tried for this flow.
+        if !bulk
+            && !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|(name, _, _)| state.links[name].only_suspect(now))
+        {
+            let healthy_standby: Vec<_> = state
+                .links
+                .values()
+                .filter(|link| {
+                    link.usable(now)
+                        && !link.only_suspect(now)
+                        && !state.budget.over(&link.iface.name)
+                        && !excluded.contains(&link.iface.name)
+                })
+                .map(|link| {
+                    (
+                        link.iface.name.clone(),
+                        weight(link, strategy, now),
+                        link.active,
+                    )
+                })
+                .collect();
+            if !healthy_standby.is_empty() {
+                candidates = healthy_standby;
+            }
+        }
         if candidates.is_empty() {
             return None;
+        }
+        if candidates
+            .iter()
+            .any(|(name, _, _)| !state.links[name].only_suspect(now))
+        {
+            candidates.retain(|(name, _, _)| !state.links[name].only_suspect(now));
         }
         // Unknown links receive bounded exploration weight, never zero. Weight
         // ratios are capped so no measured result starves an admitted path.
@@ -1401,7 +1453,7 @@ impl Network {
                             || link.v6.phase == Phase::Quarantined),
                     standby: link.standby,
                     eligible,
-                    automatic_eligible: usable && !over,
+                    automatic_eligible: usable && !over && !link.only_suspect(now),
                     bulk_eligible: usable && !over,
                     active_flows: link.active,
                     used_bytes: state
@@ -2830,6 +2882,101 @@ mod tests {
         );
         assert!(n.can_continue_stream(&path));
         assert_eq!(n.snapshot()[0].active_flows, 1);
+    }
+    #[test]
+    fn suspect_path_is_a_last_resort_and_does_not_count_for_automatic_proxy() {
+        let (_dir, n) = fixture(vec![iface("good"), iface("suspect")]);
+        let held = n
+            .acquire_for("balanced", FlowDirection::Unknown, &["good".into()])
+            .unwrap();
+        assert_eq!(held.iface.name, "suspect");
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("suspect").unwrap();
+            link.v4.phase = Phase::Suspect;
+            // An independently active IPv6 family still qualifies this link.
+            assert!(!link.only_suspect(Instant::now()));
+            link.v6.phase = Phase::Suspect;
+        }
+        let status = n.snapshot();
+        assert!(
+            status
+                .iter()
+                .find(|s| s.iface.name == "good")
+                .unwrap()
+                .automatic_eligible
+        );
+        let suspect = status.iter().find(|s| s.iface.name == "suspect").unwrap();
+        assert!(!suspect.automatic_eligible);
+        assert!(!suspect.quarantined);
+        assert!(n.can_continue_stream(&held.iface));
+
+        for strategy in ["balanced", "bandwidth", "latency", "stability"] {
+            for _ in 0..32 {
+                let next = n
+                    .acquire_for(strategy, FlowDirection::Unknown, &[])
+                    .unwrap();
+                assert_eq!(next.iface.name, "good", "strategy={strategy}");
+            }
+            // A destination-specific failure may exclude the preferred path.
+            let fallback = n
+                .acquire_for(strategy, FlowDirection::Unknown, &["good".into()])
+                .unwrap();
+            assert_eq!(fallback.iface.name, "suspect", "strategy={strategy}");
+        }
+        for _ in 0..8 {
+            assert_eq!(
+                n.acquire("bandwidth", true, &[]).unwrap().iface.name,
+                "good"
+            );
+        }
+
+        // No alternate proven path must never mean all paths are quarantined
+        // or the only still-admitted route disappears from the scheduler.
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("good").unwrap();
+            link.v4.phase = Phase::Suspect;
+            link.v6.phase = Phase::Suspect;
+        }
+        assert!(
+            n.snapshot()
+                .iter()
+                .all(|s| !s.automatic_eligible && !s.quarantined)
+        );
+        assert!(
+            n.acquire_for("balanced", FlowDirection::Unknown, &[])
+                .is_some()
+        );
+        assert!(n.can_continue_stream(&held.iface));
+    }
+    #[test]
+    fn verified_standby_beats_suspect_primary_for_latency_and_stability() {
+        let (_dir, n) = fixture(vec![iface("healthy"), iface("suspect")]);
+        {
+            let mut state = n.lock();
+            let healthy = state.links.get_mut("healthy").unwrap();
+            healthy.v4.samples.push_back((true, 1000.0));
+            healthy.v6.samples.push_back((true, 1000.0));
+            let suspect = state.links.get_mut("suspect").unwrap();
+            suspect.v4.samples.push_back((true, 10.0));
+            suspect.v6.samples.push_back((true, 10.0));
+            suspect.v4.phase = Phase::Suspect;
+            suspect.v6.phase = Phase::Suspect;
+        }
+        assert!(
+            n.snapshot()
+                .iter()
+                .find(|s| s.iface.name == "healthy")
+                .unwrap()
+                .standby
+        );
+        for strategy in ["latency", "stability"] {
+            let lease = n
+                .acquire_for(strategy, FlowDirection::Unknown, &[])
+                .unwrap();
+            assert_eq!(lease.iface.name, "healthy", "strategy={strategy}");
+        }
     }
     #[test]
     fn quarantined_link_becomes_last_path_without_readmitting_traffic() {

@@ -60,7 +60,7 @@ pub struct LinkStatus {
     pub quarantined: bool,
     pub standby: bool,
     pub eligible: bool,
-    /// Healthy and within budget; automatic balancing may include standby.
+    /// Proven beyond a suspect-only state and within budget; may include standby.
     #[serde(default)]
     pub automatic_eligible: bool,
     pub bulk_eligible: bool,
