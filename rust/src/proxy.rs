@@ -1861,6 +1861,74 @@ mod tests {
         task.await.unwrap().unwrap();
     }
     #[tokio::test]
+    async fn new_unknown_path_carries_a_flow_when_the_first_path_is_busy() {
+        let (_dir, network, stats, server) =
+            fixture(vec![loopback_iface("fast"), loopback_iface("new")]);
+        assert!(network.set_fixture_capacities_for_test("fast", 20.0, 20.0));
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = backend.local_addr().unwrap();
+        let (mut first, first_task) =
+            establish(server.clone(), destination, CancellationToken::new()).await;
+        let (mut first_upstream, _) = backend.accept().await.unwrap();
+        first.write_all(b"before").await.unwrap();
+        let mut before = [0; 6];
+        first_upstream.read_exact(&mut before).await.unwrap();
+        assert_eq!(&before, b"before");
+        let bulk = vec![0x5b; 5_500_000];
+        let mut received = vec![0; bulk.len()];
+        tokio::try_join!(
+            first_upstream.write_all(&bulk),
+            first.read_exact(&mut received)
+        )
+        .unwrap();
+        assert_eq!(received, bulk);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while network
+                .snapshot()
+                .iter()
+                .find(|path| path.iface.name == "fast")
+                .unwrap()
+                .down_bytes
+                < bulk.len() as u64
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            server
+                .traffic
+                .direction("", &destination.ip().to_string(), destination.port()),
+            FlowDirection::Download
+        ));
+        let (mut second, second_task) =
+            establish(server, destination, CancellationToken::new()).await;
+        let (mut second_upstream, _) = backend.accept().await.unwrap();
+        second.write_all(b"second").await.unwrap();
+        let mut payload = [0; 6];
+        second_upstream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"second");
+        second_upstream.write_all(&payload).await.unwrap();
+        second.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"second");
+        first_upstream.write_all(b"after").await.unwrap();
+        let mut after = [0; 5];
+        first.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"after");
+        first.shutdown().await.unwrap();
+        first_upstream.shutdown().await.unwrap();
+        second.shutdown().await.unwrap();
+        second_upstream.shutdown().await.unwrap();
+        first_task.await.unwrap().unwrap();
+        second_task.await.unwrap().unwrap();
+        let paths = network.snapshot();
+        assert!(paths.iter().all(|path| path.up_bytes > 0));
+        assert!(paths.iter().all(|path| path.active_flows == 0));
+        assert_eq!(stats.snapshot()["successes"], 2);
+        assert_eq!(stats.snapshot()["failures"], 0);
+    }
+    #[tokio::test]
     async fn failed_primary_recovers_on_alternate_and_releases_all_leases() {
         let good = loopback_iface("good");
         let mut bad = loopback_iface("z-bad");

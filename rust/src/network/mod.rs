@@ -264,6 +264,7 @@ struct Link {
     down_metrics: DirectionMetrics,
     automatic_credit: [f64; 3],
     last_automatic_pick: [u64; 3],
+    automatic_sampled: [bool; 3],
     completed_start: Option<Instant>,
     completed_end: Option<Instant>,
     completed_bytes: u64,
@@ -293,6 +294,7 @@ impl Link {
             down_metrics: DirectionMetrics::new(now),
             automatic_credit: [0.0; 3],
             last_automatic_pick: [0; 3],
+            automatic_sampled: [false; 3],
             completed_start: None,
             completed_end: None,
             completed_bytes: 0,
@@ -358,6 +360,15 @@ impl Link {
             FlowDirection::Upload => up,
             FlowDirection::Download => down,
             FlowDirection::Unknown => (up * down).sqrt(),
+        }
+    }
+    fn direction_capacity_unknown(&self, direction: FlowDirection, now: Instant) -> bool {
+        match direction {
+            FlowDirection::Upload => self.up_metrics.capacity(now).is_none(),
+            FlowDirection::Download => self.down_metrics.capacity(now).is_none(),
+            FlowDirection::Unknown => {
+                self.up_metrics.capacity(now).is_none() && self.down_metrics.capacity(now).is_none()
+            }
         }
     }
     fn pressure(&self, direction: FlowDirection, now: Instant) -> f64 {
@@ -482,6 +493,9 @@ impl Network {
             .into();
         }
         let became_usable = !was_usable && link.usable(now);
+        if became_usable {
+            link.automatic_sampled = [false; 3];
+        }
         drop(state);
         if became_usable {
             self.admission_changes.send_replace(());
@@ -497,6 +511,17 @@ impl Network {
     #[cfg(test)]
     pub(crate) fn admission_waiters_for_test(&self) -> usize {
         self.admission_changes.receiver_count()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_fixture_capacities_for_test(&self, name: &str, up: f64, down: f64) -> bool {
+        let mut state = self.lock();
+        let Some(link) = state.links.get_mut(name).filter(|link| link.fixture) else {
+            return false;
+        };
+        let now = Instant::now();
+        link.up_metrics.set_capacity(up, now);
+        link.down_metrics.set_capacity(down, now);
+        true
     }
     pub fn interfaces(&self) -> Vec<Interface> {
         self.lock()
@@ -849,6 +874,9 @@ impl Network {
                 h.protect_last_path(now);
             }
             became_usable = !was_usable && link.usable(now);
+            if became_usable {
+                link.automatic_sampled = [false; 3];
+            }
         }
         refresh_standby(&mut state, now);
         drop(state);
@@ -1193,10 +1221,32 @@ impl Network {
                     >= EXPLORATION_INTERVAL
             })
             .min_by_key(|(name, _)| state.links[name].last_automatic_pick[slot]);
-        let selected = overdue.or(preferred)?.0.clone();
+        // Sample a newly admitted, unknown-capacity path early when a path
+        // already used for this direction carries its estimated capacity.
+        // Otherwise retain normal weights, including for known slower paths
+        // and quality standbys. This never moves an existing socket.
+        let saturated = candidates.iter().any(|(name, _)| {
+            let link = &state.links[name];
+            link.active > 0 && link.pressure(direction, now) >= 1.0
+        });
+        let first_use = saturated
+            .then(|| {
+                candidates
+                    .iter()
+                    .filter(|(name, _)| {
+                        let link = &state.links[name];
+                        !link.automatic_sampled[slot]
+                            && !link.standby
+                            && link.direction_capacity_unknown(direction, now)
+                    })
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            })
+            .flatten();
+        let selected = overdue.or(first_use).or(preferred)?.0.clone();
         let link = state.links.get_mut(&selected)?;
         link.automatic_credit[slot] -= 1.0;
         link.last_automatic_pick[slot] = sequence;
+        link.automatic_sampled[slot] = true;
         link.active += 1;
         link.connections += 1;
         Some(PathLease {
@@ -2895,6 +2945,190 @@ mod tests {
         let now = Instant::now();
         link.up_metrics.set_capacity(up, now);
         link.down_metrics.set_capacity(down, now);
+    }
+    #[test]
+    fn automatic_flows_use_a_new_healthy_path_when_the_first_is_saturated() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("new")]);
+        set_direction_capacities(&n, "fast", 20.0, 20.0);
+        for direction in [FlowDirection::Download, FlowDirection::Upload] {
+            let first = n.acquire_for("bandwidth", direction, &[]).unwrap();
+            assert_eq!(first.iface.name, "fast");
+            n.add_bytes(&first.iface, 5_000_000, 5_000_000);
+            let second = n.acquire_for("bandwidth", direction, &[]).unwrap();
+            assert_eq!(second.iface.name, "new", "new path was left idle");
+        }
+    }
+    #[test]
+    fn a_high_latency_standby_is_not_forced_into_the_first_two_flows() {
+        for strategy in ["balanced", "bandwidth"] {
+            let (_dir, n) = fixture(vec![iface("wifi"), iface("slow")]);
+            set_path_samples(&n, "wifi", &[20.0, 20.0]);
+            set_path_samples(&n, "slow", &[600.0, 600.0]);
+            set_direction_capacities(&n, "wifi", 20.0, 20.0);
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let lease = n
+                    .acquire_for(strategy, FlowDirection::Unknown, &[])
+                    .unwrap();
+                assert_eq!(lease.iface.name, "wifi");
+                n.add_bytes(&lease.iface, 5_000_000, 5_000_000);
+                held.push(lease);
+            }
+            assert!((0..18).any(|_| {
+                n.acquire_for(strategy, FlowDirection::Unknown, &[])
+                    .unwrap()
+                    .iface
+                    .name
+                    == "slow"
+            }));
+        }
+    }
+    #[test]
+    fn automatic_flows_revisit_a_recovered_path_after_fresh_proofs() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("recovered")]);
+        set_direction_capacities(&n, "fast", 20.0, 20.0);
+        let established = n
+            .acquire_for("bandwidth", FlowDirection::Download, &["recovered".into()])
+            .unwrap();
+        let old_recovered = n
+            .acquire_for("bandwidth", FlowDirection::Download, &["fast".into()])
+            .unwrap();
+        let recovered = old_recovered.iface.clone();
+        drop(old_recovered);
+        n.failed(
+            &recovered,
+            "example.invalid",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        assert!(!n.can_transfer(&recovered));
+        for _ in 0..3 {
+            assert_eq!(
+                n.acquire_for("bandwidth", FlowDirection::Download, &[])
+                    .unwrap()
+                    .iface
+                    .name,
+                "fast"
+            );
+        }
+        let now = Instant::now();
+        for round in 1..=3 {
+            n.observe(
+                &recovered,
+                Family::V4,
+                round,
+                ProbeOutcome::success(20.0),
+                now,
+            );
+            if round < 3 {
+                assert!(!n.can_transfer(&recovered));
+            }
+        }
+        assert!(n.can_transfer(&recovered));
+        assert!(n.can_continue_stream(&established.iface));
+        n.add_bytes(&established.iface, 0, 5_000_000);
+        assert_eq!(
+            n.acquire_for("bandwidth", FlowDirection::Download, &[])
+                .unwrap()
+                .iface
+                .name,
+            "recovered"
+        );
+        assert_eq!(
+            n.acquire_for("bandwidth", FlowDirection::Download, &[])
+                .unwrap()
+                .iface
+                .name,
+            "fast"
+        );
+    }
+    #[test]
+    fn a_known_much_slower_recovered_path_keeps_its_weight() {
+        for strategy in ["balanced", "bandwidth"] {
+            let (_dir, n) = fixture(vec![iface("fast"), iface("slow")]);
+            set_direction_capacities(&n, "fast", 20.0, 20.0);
+            set_direction_capacities(&n, "slow", 1.0, 1.0);
+            let fast = n
+                .acquire_for(strategy, FlowDirection::Download, &["slow".into()])
+                .unwrap();
+            let slow = n
+                .acquire_for(strategy, FlowDirection::Download, &["fast".into()])
+                .unwrap();
+            let slow_iface = slow.iface.clone();
+            drop(slow);
+            n.failed(
+                &slow_iface,
+                "example.invalid",
+                &io::Error::from_raw_os_error(libc::ENETDOWN),
+            );
+            let now = Instant::now();
+            for round in 1..=3 {
+                n.observe(
+                    &slow_iface,
+                    Family::V4,
+                    round,
+                    ProbeOutcome::success(20.0),
+                    now,
+                );
+            }
+            assert!(n.can_transfer(&slow_iface));
+            assert!(n.can_continue_stream(&fast.iface));
+            n.add_bytes(&fast.iface, 0, 5_000_000);
+            assert_eq!(
+                n.acquire_for(strategy, FlowDirection::Download, &[])
+                    .unwrap()
+                    .iface
+                    .name,
+                "fast"
+            );
+        }
+    }
+    #[test]
+    fn a_flow_with_unknown_direction_does_not_ignore_a_known_slow_direction() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("partly-known")]);
+        set_direction_capacities(&n, "fast", 20.0, 20.0);
+        n.lock()
+            .links
+            .get_mut("partly-known")
+            .unwrap()
+            .down_metrics
+            .set_capacity(1.0, Instant::now());
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let lease = n
+                .acquire_for("bandwidth", FlowDirection::Unknown, &[])
+                .unwrap();
+            assert_eq!(lease.iface.name, "fast");
+            n.add_bytes(&lease.iface, 5_000_000, 5_000_000);
+            held.push(lease);
+        }
+        assert_eq!(
+            n.acquire_for("bandwidth", FlowDirection::Upload, &[])
+                .unwrap()
+                .iface
+                .name,
+            "partly-known"
+        );
+        assert_eq!(
+            n.acquire_for("bandwidth", FlowDirection::Upload, &[])
+                .unwrap()
+                .iface
+                .name,
+            "fast"
+        );
+    }
+    #[test]
+    fn a_lightly_loaded_fast_path_is_not_preempted_by_unknown_capacity() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("new")]);
+        set_direction_capacities(&n, "fast", 20.0, 20.0);
+        for _ in 0..2 {
+            assert_eq!(
+                n.acquire_for("bandwidth", FlowDirection::Download, &[])
+                    .unwrap()
+                    .iface
+                    .name,
+                "fast"
+            );
+        }
     }
     #[test]
     fn inverse_directional_capacities_choose_different_links_for_serial_flows() {
