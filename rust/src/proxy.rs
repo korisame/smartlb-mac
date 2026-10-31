@@ -32,6 +32,8 @@ const MAX_PENDING_CONNECTS: usize = 64;
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const ADDRESS_STAGGER: Duration = Duration::from_millis(60);
+const BULK_UPLOAD_WINDOW: Duration = Duration::from_secs(1);
+const BULK_UPLOAD_BYTES: u64 = 256 * 1024;
 
 pub struct ProxyConfig {
     pub bind: SocketAddr,
@@ -551,7 +553,7 @@ impl Server {
         let order = dial_order(addrs, self.network.prefer_ipv6(iface), |addr| {
             self.network.validate_addr(iface, addr, bulk)
         });
-        race_addresses(
+        let stream = race_addresses(
             order,
             ADDRESS_STAGGER,
             |addr| async move {
@@ -569,7 +571,12 @@ impl Server {
             |addr, _stream| self.network.validate_addr(iface, addr, bulk),
             |addr, error| self.network.failed(iface, &addr.ip().to_string(), error),
         )
-        .await
+        .await?;
+        // Do not let Nagle hold a small forwarded write behind an unacked
+        // segment. If the platform rejects the option, retain the usable
+        // connection and its previous TCP behavior.
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -589,8 +596,65 @@ async fn relay(
     let download = copy_direction(ur, cw, iface, network, stats, probe, false, observation);
     tokio::select! {_=cancel.cancelled()=>Ok(()),result=async{tokio::try_join!(upload,download)?;Ok(())}=>result}
 }
+
+/// Start with low latency, coalesce a sustained upload, then restore low
+/// latency when the flow is idle or its upload rate has fallen. Decisions
+/// change packetization only.
+struct UploadCoalescing {
+    enabled: bool,
+    coalescing: bool,
+    window_start: Instant,
+    window_bytes: u64,
+    last_write: Option<Instant>,
+}
+impl UploadCoalescing {
+    fn new(now: Instant) -> Self {
+        Self {
+            enabled: true,
+            coalescing: false,
+            window_start: now,
+            window_bytes: 0,
+            last_write: None,
+        }
+    }
+    fn before_write(&mut self, now: Instant) -> Option<bool> {
+        if !self.enabled {
+            return None;
+        }
+        let idle = self
+            .last_write
+            .is_some_and(|last| now.saturating_duration_since(last) >= BULK_UPLOAD_WINDOW);
+        let expired = now.saturating_duration_since(self.window_start) >= BULK_UPLOAD_WINDOW;
+        let slowed = expired && self.window_bytes < BULK_UPLOAD_BYTES;
+        if idle || expired {
+            self.window_start = now;
+            self.window_bytes = 0;
+        }
+        ((idle || slowed) && self.coalescing).then_some(true)
+    }
+    fn after_write(&mut self, bytes: u64, now: Instant) -> Option<bool> {
+        if !self.enabled {
+            return None;
+        }
+        if now.saturating_duration_since(self.window_start) >= BULK_UPLOAD_WINDOW {
+            self.window_start = now;
+            self.window_bytes = 0;
+        }
+        self.last_write = Some(now);
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        (!self.coalescing && self.window_bytes >= BULK_UPLOAD_BYTES).then_some(false)
+    }
+    fn applied(&mut self, nodelay: bool, success: bool) {
+        if success {
+            self.coalescing = !nodelay;
+        } else {
+            self.enabled = false;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin + AsRef<TcpStream>>(
     mut read: R,
     mut write: W,
     iface: &Interface,
@@ -601,11 +665,19 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     observation: Option<&Observation>,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut tuning = (upload && write.as_ref().nodelay().unwrap_or(false))
+        .then(|| UploadCoalescing::new(Instant::now()));
     loop {
         let n = read.read(&mut buffer).await?;
         if n == 0 {
             write.shutdown().await?;
             return Ok(());
+        }
+        if let Some(policy) = &mut tuning
+            && let Some(nodelay) = policy.before_write(Instant::now())
+        {
+            let success = write.as_ref().set_nodelay(nodelay).is_ok();
+            policy.applied(nodelay, success);
         }
         let mut sent = 0;
         while sent < n {
@@ -636,6 +708,12 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
             }
             stats.add_bytes(probe, &iface.name, up, down);
+            if let Some(policy) = &mut tuning
+                && let Some(nodelay) = policy.after_write(written as u64, Instant::now())
+            {
+                let success = write.as_ref().set_nodelay(nodelay).is_ok();
+                policy.applied(nodelay, success);
+            }
             sent += written;
         }
     }
@@ -644,6 +722,77 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upload_coalescing_is_limited_to_bursts_and_restores_latency_after_idle() {
+        let now = Instant::now();
+        let mut policy = UploadCoalescing::new(now);
+        assert_eq!(policy.before_write(now), None);
+        assert_eq!(policy.after_write(64 * 1024, now), None);
+        assert_eq!(
+            policy.after_write(192 * 1024, now + Duration::from_millis(200)),
+            Some(false)
+        );
+        policy.applied(false, true);
+        assert_eq!(policy.before_write(now + Duration::from_millis(400)), None);
+        assert_eq!(
+            policy.after_write(64 * 1024, now + Duration::from_millis(400)),
+            None
+        );
+        assert_eq!(
+            policy.before_write(now + Duration::from_millis(1500)),
+            Some(true)
+        );
+        policy.applied(true, true);
+        assert_eq!(
+            policy.after_write(1, now + Duration::from_millis(1500)),
+            None
+        );
+        assert_eq!(
+            policy.after_write(200 * 1024, now + Duration::from_millis(2100)),
+            None
+        );
+        assert_eq!(
+            policy.after_write(100 * 1024, now + Duration::from_millis(2700)),
+            None
+        );
+        assert_eq!(
+            policy.after_write(200 * 1024, now + Duration::from_millis(2800)),
+            Some(false)
+        );
+        policy.applied(false, false);
+        assert_eq!(policy.before_write(now + Duration::from_secs(10)), None);
+        assert_eq!(
+            policy.after_write(1024 * 1024, now + Duration::from_secs(10)),
+            None
+        );
+        let mut slowing = UploadCoalescing::new(now);
+        assert_eq!(slowing.after_write(BULK_UPLOAD_BYTES, now), Some(false));
+        slowing.applied(false, true);
+        assert_eq!(
+            slowing.after_write(1, now + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(
+            slowing.before_write(now + Duration::from_millis(1000)),
+            None
+        );
+        assert_eq!(
+            slowing.after_write(1, now + Duration::from_millis(1000)),
+            None
+        );
+        assert_eq!(
+            slowing.before_write(now + Duration::from_millis(1500)),
+            None
+        );
+        assert_eq!(
+            slowing.after_write(1, now + Duration::from_millis(1500)),
+            None
+        );
+        assert_eq!(
+            slowing.before_write(now + Duration::from_millis(2000)),
+            Some(true)
+        );
+    }
     #[test]
     fn dial_order_never_delays_the_first_admitted_family() {
         let v6a: SocketAddr = "[::1]:443".parse().unwrap();
@@ -927,6 +1076,7 @@ mod tests {
             samples.push(started.elapsed().as_millis());
             let (mut accepted, _) = backend.accept().await.unwrap();
             assert_eq!(stream.peer_addr().unwrap(), v4);
+            assert!(stream.nodelay().unwrap());
             stream.write_all(b"SmartLB").await.unwrap();
             let mut payload = [0; 7];
             accepted.read_exact(&mut payload).await.unwrap();
@@ -1092,6 +1242,60 @@ mod tests {
             stats: stats.clone(),
         }));
         (dir, network, stats, server)
+    }
+    #[tokio::test]
+    async fn bulk_upload_then_idle_restores_low_latency_without_losing_payload() {
+        let (_dir, network, stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let iface = network.interfaces().remove(0);
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut source = TcpStream::connect(inbound.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut incoming, _) = inbound.accept().await.unwrap();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut upstream = server
+            .connect_addresses(&iface, &[backend.local_addr().unwrap()], false)
+            .await
+            .unwrap();
+        let (mut sink, _) = backend.accept().await.unwrap();
+        assert!(upstream.nodelay().unwrap());
+        let (reader, _writer) = incoming.split();
+        let (upstream_reader, upstream_writer) = upstream.split();
+        let copy = copy_direction(
+            reader,
+            upstream_writer,
+            &iface,
+            &network,
+            &stats,
+            false,
+            true,
+            None,
+        );
+        let client = async {
+            let data = vec![0x6b; BULK_UPLOAD_BYTES as usize];
+            let mut received = vec![0; data.len()];
+            let (sent, read) =
+                tokio::join!(source.write_all(&data), sink.read_exact(&mut received));
+            sent.unwrap();
+            read.unwrap();
+            assert_eq!(received, data);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while upstream_reader.as_ref().nodelay().unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("bulk upload did not enable coalescing");
+            tokio::time::sleep(BULK_UPLOAD_WINDOW + Duration::from_millis(100)).await;
+            source.write_all(b"interactive").await.unwrap();
+            let mut tail = [0; 11];
+            sink.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"interactive");
+            assert!(upstream_reader.as_ref().nodelay().unwrap());
+            source.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(copy, client);
+        result.unwrap();
     }
     async fn establish(
         server: Arc<Server>,
