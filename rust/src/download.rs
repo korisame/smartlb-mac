@@ -28,6 +28,7 @@ const MAX_JOBS: usize = 128;
 const MAX_CLIENTS: usize = 32;
 const CLIENT_TTL: Duration = Duration::from_secs(30);
 const PATH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const PATH_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 fn default_streams() -> usize {
     8
@@ -608,8 +609,15 @@ impl DownloadManager {
         abort: Option<&CancellationToken>,
     ) -> Result<PathLease, String> {
         let deadline = tokio::time::Instant::now() + PATH_RECOVERY_TIMEOUT;
-        self.wait_for_path_until(job, excluded, attempt, abort, deadline)
-            .await
+        self.wait_for_path_until(
+            job,
+            excluded,
+            attempt,
+            abort,
+            deadline,
+            PATH_RECHECK_INTERVAL,
+        )
+        .await
     }
     async fn wait_for_path_until(
         &self,
@@ -618,7 +626,9 @@ impl DownloadManager {
         attempt: usize,
         abort: Option<&CancellationToken>,
         deadline: tokio::time::Instant,
+        recheck: Duration,
     ) -> Result<PathLease, String> {
+        let mut changes = None;
         loop {
             check_cancel(job)?;
             if abort.is_some_and(CancellationToken::is_cancelled) {
@@ -629,6 +639,12 @@ impl DownloadManager {
             }
             if let Some(lease) = self.choose(excluded, attempt) {
                 return Ok(lease);
+            }
+            // Subscribe only when actually waiting, then recheck admission.
+            // The watch version closes the race between that check and sleep.
+            if changes.is_none() {
+                changes = Some(self.network.subscribe_admission_changes());
+                continue;
             }
             let paths = self.network.snapshot();
             if !paths.is_empty()
@@ -645,7 +661,10 @@ impl DownloadManager {
                 _ = job.cancel.cancelled() => return Err("download cancelled".into()),
                 _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
                 _ = tokio::time::sleep_until(deadline) => return Err("no healthy admitted path recovered within 30 seconds".into()),
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+                _ = changes.as_mut().expect("subscribed before waiting").changed() => {},
+                // Preserve the previous bounded retry for budget changes and
+                // other conditions that don't emit an admission event.
+                _ = tokio::time::sleep(recheck) => {},
             }
         }
     }
@@ -1572,6 +1591,30 @@ mod tests {
         .await
         .expect("job did not finish")
     }
+    fn waiting_job() -> Arc<Job> {
+        Arc::new(Job {
+            status: Mutex::new(JobStatus {
+                id: "controlled-wait".into(),
+                state: "running".into(),
+                url_host: "localhost".into(),
+                output: String::new(),
+                total_bytes: 0,
+                completed_bytes: 0,
+                network_bytes: 0,
+                retry_bytes: 0,
+                speed_mbps: 0.0,
+                per_interface: BTreeMap::new(),
+                error: None,
+                sha256: None,
+                transfer_mode: "probing".into(),
+            }),
+            started: Instant::now(),
+            ended: Mutex::new(None),
+            cancel: CancellationToken::new(),
+            clients: tokio::sync::Mutex::new(BTreeMap::new()),
+            publication: Mutex::new(Publication::Open),
+        })
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn slow_publication_keeps_http_status_health_and_cancel_responsive_without_clobber() {
         let dir = tempfile::tempdir().unwrap();
@@ -1882,6 +1925,94 @@ mod tests {
         assert!(!output.exists());
     }
     #[tokio::test]
+    async fn recovered_path_wakes_downloads_without_waiting_for_the_next_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        assert!(network.set_fixture_admitted("first", false));
+        assert!(network.set_fixture_admitted("late", false));
+        let manager = DownloadManager::new(network.clone());
+        let job = waiting_job();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let manager = manager.clone();
+            let job = job.clone();
+            tasks.spawn(async move {
+                manager
+                    .wait_for_path_until(
+                        &job,
+                        &mut Vec::new(),
+                        0,
+                        None,
+                        tokio::time::Instant::now() + Duration::from_secs(3),
+                        Duration::from_secs(2),
+                    )
+                    .await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while network.admission_waiters_for_test() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("downloads did not subscribe to admission changes");
+        let resumed = Instant::now();
+        assert!(network.set_fixture_admitted("late", true));
+        while let Some(result) = tokio::time::timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .expect("download waited for its two-second fallback poll")
+        {
+            assert_eq!(result.unwrap().unwrap().iface.name, "late");
+        }
+        println!(
+            "controlled_admission_wake_ms={:.3}",
+            resumed.elapsed().as_secs_f64() * 1000.0
+        );
+        assert!(network.snapshot().iter().all(|path| path.active_flows == 0));
+    }
+    #[tokio::test]
+    async fn admission_notification_does_not_bypass_an_excluded_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        assert!(network.set_fixture_admitted("first", false));
+        assert!(network.set_fixture_admitted("late", false));
+        let manager = DownloadManager::new(network.clone());
+        let job = waiting_job();
+        let mut task = tokio::spawn(async move {
+            manager
+                .wait_for_path_until(
+                    &job,
+                    &mut vec!["late".into()],
+                    0,
+                    None,
+                    tokio::time::Instant::now() + Duration::from_secs(3),
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while network.admission_waiters_for_test() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(network.set_fixture_admitted("late", true));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut task)
+                .await
+                .is_err()
+        );
+        assert!(network.snapshot().iter().all(|path| path.active_flows == 0));
+        assert!(network.set_fixture_admitted("first", true));
+        let lease = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.iface.name, "first");
+    }
+    #[tokio::test]
     async fn recovery_wait_honors_its_fixed_deadline_without_sending_anything() {
         let dir = tempfile::tempdir().unwrap();
         let network = controlled_network(dir.path());
@@ -1908,6 +2039,7 @@ mod tests {
                 0,
                 None,
                 started + Duration::from_millis(120),
+                PATH_RECHECK_INTERVAL,
             ),
         )
         .await

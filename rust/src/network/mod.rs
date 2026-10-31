@@ -141,6 +141,7 @@ impl DirectionMetrics {
 pub struct Network {
     config: NetworkConfig,
     state: Mutex<State>,
+    admission_changes: tokio::sync::watch::Sender<()>,
     persist_lock: Mutex<()>,
     proof_clients: Mutex<BTreeMap<ProofClientKey, CachedProofClient>>,
     // Hold the exclusive usage owner lock throughout this engine's lifetime.
@@ -423,6 +424,7 @@ impl Network {
                 ssid: String::new(),
             }),
             config,
+            admission_changes: tokio::sync::watch::Sender::new(()),
             persist_lock: Mutex::new(()),
             proof_clients: Mutex::new(BTreeMap::new()),
             _usage_lock: usage_lock,
@@ -458,6 +460,7 @@ impl Network {
             return false;
         };
         let now = Instant::now();
+        let was_usable = link.usable(now);
         for h in [&mut link.v4, &mut link.v6] {
             if h.phase == Phase::Unavailable {
                 continue;
@@ -478,10 +481,22 @@ impl Network {
             }
             .into();
         }
+        let became_usable = !was_usable && link.usable(now);
+        drop(state);
+        if became_usable {
+            self.admission_changes.send_replace(());
+        }
         true
     }
     pub fn allow_loopback_tests(&self) -> bool {
         self.config.allow_loopback_tests
+    }
+    pub(crate) fn subscribe_admission_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.admission_changes.subscribe()
+    }
+    #[cfg(test)]
+    pub(crate) fn admission_waiters_for_test(&self) -> usize {
+        self.admission_changes.receiver_count()
     }
     pub fn interfaces(&self) -> Vec<Interface> {
         self.lock()
@@ -527,6 +542,7 @@ impl Network {
     fn refresh(&self, interfaces: Vec<Interface>) {
         let now = Instant::now();
         let mut state = self.lock();
+        let old_incarnations: Vec<_> = state.links.values().map(|l| l.iface.epoch).collect();
         let mut names = HashSet::new();
         for mut iface in interfaces {
             if iface.index == 0 || iface.name.is_empty() || !names.insert(iface.name.clone()) {
@@ -580,7 +596,16 @@ impl Network {
             .values()
             .map(|l| (l.iface.name.clone(), l.iface.epoch))
             .collect();
+        let changed = old_incarnations
+            != state
+                .links
+                .values()
+                .map(|link| link.iface.epoch)
+                .collect::<Vec<_>>();
         drop(state);
+        if changed {
+            self.admission_changes.send_replace(());
+        }
         self.proof_clients
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -805,11 +830,13 @@ impl Network {
                 && other.usable(now)
                 && !state.budget.over(&other.iface.name)
         });
+        let mut became_usable = false;
         if let Some(link) = state
             .links
             .get_mut(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
         {
+            let was_usable = link.usable(now);
             let h = link.family_mut(family);
             if round > h.last_round && total > 0 {
                 // This field describes the latest accepted independent round,
@@ -821,8 +848,13 @@ impl Network {
             if no_alternative {
                 h.protect_last_path(now);
             }
+            became_usable = !was_usable && link.usable(now);
         }
         refresh_standby(&mut state, now);
+        drop(state);
+        if became_usable {
+            self.admission_changes.send_replace(());
+        }
     }
     async fn probe_round(self: &Arc<Self>, iface: &Interface, family: Family) -> ProbeOutcome {
         let results = FuturesUnordered::new();
@@ -3668,6 +3700,43 @@ mod tests {
             .acquire_for("balanced", FlowDirection::Download, &["two".into()])
             .unwrap();
         assert_eq!(lease.iface.name, "one");
+    }
+    #[tokio::test]
+    async fn only_a_fresh_readmission_wakes_all_waiting_downloads() {
+        let (_dir, n) = fixture(vec![iface("one"), iface("two")]);
+        let one = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "one")
+            .unwrap();
+        n.failed(
+            &one,
+            "example.invalid",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        assert!(!n.can_transfer(&one));
+        let mut first = n.subscribe_admission_changes();
+        let mut second = n.subscribe_admission_changes();
+        let now = Instant::now();
+        for round in 1..=2 {
+            n.observe(&one, Family::V4, round, ProbeOutcome::success(20.0), now);
+            assert!(!n.can_transfer(&one));
+            assert!(!first.has_changed().unwrap());
+            assert!(!second.has_changed().unwrap());
+        }
+        let mut obsolete = one.clone();
+        obsolete.epoch += 1;
+        n.observe(&obsolete, Family::V4, 3, ProbeOutcome::success(20.0), now);
+        assert!(!first.has_changed().unwrap());
+        n.observe(&one, Family::V4, 3, ProbeOutcome::success(20.0), now);
+        assert!(n.can_transfer(&one));
+        assert!(first.has_changed().unwrap());
+        assert!(second.has_changed().unwrap());
+        first.changed().await.unwrap();
+        second.changed().await.unwrap();
+        n.observe(&one, Family::V4, 4, ProbeOutcome::success(20.0), now);
+        assert!(!first.has_changed().unwrap());
+        assert!(!second.has_changed().unwrap());
     }
     #[test]
     fn established_stream_continuation_survives_stale_proofs_without_new_admission() {
