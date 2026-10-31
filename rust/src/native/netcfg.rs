@@ -6,7 +6,13 @@ use super::{
     util,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::Ipv4Addr,
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Service {
@@ -172,6 +178,8 @@ pub struct RoutePath {
     pub score: f64,
     pub tether: bool,
     pub verified: bool,
+    pub provisional_fallback: bool,
+    pub provisional_failure: bool,
     pub unusable: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -363,6 +371,7 @@ pub struct RouteGuard<B: Backend = SystemBackend> {
     // scoping a new uncertain NIC or a replacement network on the same NIC.
     rank_plan: Option<Plan>,
     rank_epochs: BTreeMap<String, u64>,
+    rank_provisional: BTreeSet<String>,
     status: RouteGuardStatus,
 }
 impl RouteGuard<SystemBackend> {
@@ -406,6 +415,7 @@ impl<B: Backend> RouteGuard<B> {
             rank_active: false,
             rank_plan: None,
             rank_epochs: BTreeMap::new(),
+            rank_provisional: BTreeSet::new(),
             status: RouteGuardStatus {
                 enabled: true,
                 reason: "idle".into(),
@@ -454,6 +464,7 @@ impl<B: Backend> RouteGuard<B> {
             self.rank_active = false;
             self.rank_plan = None;
             self.rank_epochs.clear();
+            self.rank_provisional.clear();
         }
         self.release().await
     }
@@ -483,6 +494,7 @@ impl<B: Backend> RouteGuard<B> {
         let mut failed = Vec::new();
         let mut candidates = Vec::new();
         let mut uncertain = Vec::new();
+        let mut provisional = Vec::new();
         for s in services {
             let Some(p) = by.get(&s.device) else {
                 continue;
@@ -495,35 +507,80 @@ impl<B: Backend> RouteGuard<B> {
             } else if p.unusable {
                 failed.push(s.device);
             } else {
-                uncertain.push(s.device);
-            }
-        }
-        // Retention is not a new negative verdict: a formerly failed NIC can
-        // be recovering before the engine has admitted its positive proofs.
-        // Preserve only assertions we already own, and never add uncertainty
-        // from another NIC to the plan.
-        if let Some(previous) = self.rank_plan.as_ref().filter(|_| self.rank_active) {
-            for device in &previous.failed {
-                if uncertain.contains(device)
-                    && !failed.contains(device)
-                    && by.get(device).is_some_and(|p| self.same_rank_epoch(p))
-                {
-                    failed.push(device.clone());
+                if p.provisional_failure {
+                    provisional.push(s.device.clone());
                 }
+                uncertain.push(s.device);
             }
         }
         candidates
             .sort_by(|a, b| score(by[&b.device].score).total_cmp(&score(by[&a.device].score)));
         let tunnel = self.backend.tunnel().await.ok()?;
-        let mut plan = Plan::default();
-        if !tunnel && !is_tunnel(native) && !failed.is_empty() {
-            for s in candidates {
-                if self.backend.gateway(&s.device).await.is_ok() {
-                    plan.fallback = s.device;
-                    break;
+        let mut verified_fallback = None;
+        let mut provisional_fallback = None;
+        let needs_fallback = !failed.is_empty()
+            || self.rank_active
+            || provisional.iter().any(|device| device == native);
+        if needs_fallback && !tunnel && !is_tunnel(native) {
+            for service in candidates {
+                if self.backend.gateway(&service.device).await.is_ok() {
+                    if by[&service.device].provisional_fallback && provisional_fallback.is_none() {
+                        provisional_fallback = Some(service.device.clone());
+                    }
+                    if verified_fallback.is_none() {
+                        verified_fallback = Some(service.device);
+                    }
+                    if verified_fallback.is_some() && provisional_fallback.is_some() {
+                        break;
+                    }
                 }
             }
-            if !plan.fallback.is_empty() {
+        }
+        // Retention is not a new negative verdict: a formerly failed NIC can
+        // be recovering before the engine has admitted its positive proofs.
+        // Preserve only assertions we already own, and never add uncertainty
+        // from another NIC to the plan. A provisional preference is different:
+        // it must be released if there is no longer a verified fallback.
+        if let Some(previous) = self.rank_plan.as_ref().filter(|_| self.rank_active) {
+            for device in &previous.failed {
+                if uncertain.contains(device)
+                    && !failed.contains(device)
+                    && by.get(device).is_some_and(|p| self.same_rank_epoch(p))
+                    && (!self.rank_provisional.contains(device)
+                        || (provisional_fallback.is_some()
+                            && by
+                                .get(&previous.fallback)
+                                .is_some_and(|p| self.same_rank_epoch(p))))
+                {
+                    failed.push(device.clone());
+                }
+            }
+        }
+        // A failed authenticated round on the current native default can leave
+        // direct traffic timing out while confirmation is still running. Prefer
+        // another freshly proven interface without quarantining this one. Do
+        // not create provisional assertions for any other uncertain NIC.
+        let mut new_provisional = BTreeSet::new();
+        if provisional_fallback.is_some()
+            && provisional.iter().any(|device| device == native)
+            && !failed.iter().any(|device| device == native)
+        {
+            failed.push(native.to_owned());
+            new_provisional.insert(native.to_owned());
+        }
+        let mut plan = Plan::default();
+        if !tunnel && !is_tunnel(native) && !failed.is_empty() {
+            let has_provisional = failed.iter().any(|device| {
+                (new_provisional.contains(device) || self.rank_provisional.contains(device))
+                    && by.get(device).is_some_and(|path| !path.unusable)
+            });
+            let selected_fallback = if has_provisional {
+                provisional_fallback
+            } else {
+                verified_fallback
+            };
+            if let Some(fallback) = selected_fallback {
+                plan.fallback = fallback;
                 plan.failed = failed.clone();
             } else if self.rank_active
                 && let Some(previous) = self.rank_plan.as_ref()
@@ -567,8 +624,18 @@ impl<B: Backend> RouteGuard<B> {
             self.rank_active = false;
             self.rank_plan = None;
             self.rank_epochs.clear();
+            self.rank_provisional.clear();
             return None;
         }
+        self.rank_provisional = plan
+            .failed
+            .iter()
+            .filter(|device| {
+                (new_provisional.contains(*device) || self.rank_provisional.contains(*device))
+                    && by.get(*device).is_some_and(|path| !path.unusable)
+            })
+            .cloned()
+            .collect();
         self.rank_epochs = plan
             .failed
             .iter()
@@ -906,6 +973,7 @@ mod tests {
                 device: "en0".into(),
                 epoch: 1,
                 verified: true,
+                provisional_fallback: true,
                 score: 1.0,
                 ..Default::default()
             },
@@ -913,6 +981,7 @@ mod tests {
                 device: "en8".into(),
                 epoch: 1,
                 verified: true,
+                provisional_fallback: true,
                 score: 0.5,
                 ..Default::default()
             },
@@ -944,6 +1013,123 @@ mod tests {
                 "cold startup cleared a bridge lease"
             );
             assert_eq!(g.backend.writes, 0);
+        }
+    }
+    #[tokio::test]
+    async fn provisional_default_prefers_a_verified_fallback_without_stranding_last_path() {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[0].unusable = false;
+        p[0].provisional_failure = true;
+        p[2].verified = false;
+
+        // A non-default warning is insufficient to change native routing.
+        g.step(&p, "en0").await.unwrap();
+        assert!(g.backend.plans.is_empty());
+
+        g.step(&p, "en7").await.unwrap();
+        assert_eq!(
+            g.backend.plans.last(),
+            Some(&Plan {
+                fallback: "en0".into(),
+                failed: vec!["en7".into()],
+            })
+        );
+        assert!(g.rank_provisional.contains("en7"));
+        assert!(
+            !p[0].unusable,
+            "one failed round must not quarantine the path"
+        );
+
+        // A first positive round clears the diagnostic before the full
+        // recovery phase; retain our preference while the fallback is proven.
+        p[0].provisional_failure = false;
+        g.step(&p, "en0").await.unwrap();
+        assert!(g.status().active);
+
+        // If the fallback is no longer proven, do not hold a provisional
+        // exclusion or promote another uncertain path.
+        p[1].verified = false;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+        assert!(g.rank_provisional.is_empty());
+        assert!(!g.status().active);
+        g.step(&p, "en7").await.unwrap();
+        assert!(!g.status().active);
+
+        // A replacement incarnation cannot inherit an old preference.
+        p[1].verified = true;
+        p[0].provisional_failure = true;
+        g.step(&p, "en7").await.unwrap();
+        assert!(g.status().active);
+        p[0].epoch += 1;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+        assert!(!g.status().active);
+
+        // Nor can a new incarnation of the fallback inherit the old lease.
+        g.step(&p, "en7").await.unwrap();
+        assert!(g.status().active);
+        p[1].epoch += 1;
+        g.step(&p, "en0").await.unwrap();
+        assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+        assert!(!g.status().active);
+    }
+    #[tokio::test]
+    async fn provisional_preference_becomes_confirmed_protection_after_quarantine() {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[0].unusable = false;
+        p[0].provisional_failure = true;
+        p[2].verified = false;
+        g.step(&p, "en7").await.unwrap();
+        assert!(g.rank_provisional.contains("en7"));
+
+        p[0].unusable = true;
+        p[0].provisional_failure = false;
+        g.step(&p, "en0").await.unwrap();
+        assert!(g.rank_provisional.is_empty());
+        p[0].unusable = false;
+        p[1].verified = false;
+        g.step(&p, "en0").await.unwrap();
+        assert!(
+            g.status().active,
+            "confirmed protection survives uncertain recovery"
+        );
+        assert_eq!(g.backend.plans.last().unwrap().failed, vec!["en7"]);
+    }
+    #[tokio::test]
+    async fn provisional_failure_never_creates_a_legacy_route_or_uses_an_unverified_fallback() {
+        for ranks in [false, true] {
+            let (d, mut g) = fixture();
+            g.backend.ranks = ranks;
+            let mut p = paths();
+            p[0].unusable = false;
+            p[0].provisional_failure = true;
+            p[1].verified = false;
+            p[2].verified = false;
+            g.step(&p, "en7").await.unwrap();
+            assert!(g.backend.plans.is_empty());
+            assert_eq!(g.backend.writes, 0);
+            assert!(!g.status().active);
+            assert!(!d.path().join("route.json").exists());
+
+            // An older positive proof may be adequate for a confirmed failure,
+            // but is not fresh enough to scope a merely suspect default.
+            p[1].verified = true;
+            p[1].provisional_fallback = false;
+            g.step(&p, "en7").await.unwrap();
+            assert!(g.backend.plans.is_empty());
+            assert!(!g.status().active);
+
+            if !ranks {
+                p[1].provisional_fallback = true;
+                g.step(&p, "en7").await.unwrap();
+                assert_eq!(g.backend.writes, 0);
+                assert!(!g.status().active);
+            }
         }
     }
     #[tokio::test]

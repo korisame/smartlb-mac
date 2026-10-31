@@ -23,7 +23,7 @@ This release covers applications and TCP connections that actually use the confi
 
 ## Rollback
 
-Keep the installed 3.0 executables and native bundle in the private task rollback directory. Restore executable paths only after stopping the owned daemon, retain current usage and token, and let the existing single proxy authority preserve the preference and direct fallback. Do not restore an old usage file or remove unowned routes.
+Keep the previous executables temporarily while replacing an active service. Restore executable paths only after stopping the owned daemon, retain current usage and token, and let the existing single proxy authority preserve the preference and direct fallback. Remove obsolete rollback copies after the replacement is verified. Do not restore an old usage file or remove unowned routes.
 
 ## Reliability corrections
 
@@ -36,6 +36,10 @@ The menu monitor holds an activity that prevents App Nap while explicitly permit
 L1 keeps the six-second heartbeat freshness boundary. Only a valid but old timestamp requires two observed seconds of confirmation; a fresh heartbeat or proxy-off resets suspicion, and a final fresh recheck cancels it before the authority receives an intent. Missing/unreadable/malformed heartbeats still fail open immediately. L2 listener checks and L3 payload checks continue during the short L1 window. A persistently frozen UI is therefore detected after approximately nine seconds plus the bounded proxy operation, rather than making a single delayed timer disable healthy networking for five minutes. An intent already submitted to the authority is not revoked by this loop. A seven-second live UI gap was observed; its native timer/I/O cause remains unproven.
 
 The engine raises its inherited soft open-file limit toward 8192 without changing the hard limit or lowering an existing higher soft limit. SOCKS admission adapts to the effective limit with descriptor headroom and at most 1024 active flows; pending outbound connects have a separate shared ceiling of 64 inside the existing dial deadline. Temporary process/system descriptor exhaustion retries accept with a cancellable 100 ms to one-second backoff. This corrects a real restart observed with the inherited macOS soft limit of 256 during ordinary concurrent traffic. Resource tests lower limits only in isolated child processes.
+
+On 31 October, the native default path timed out repeatedly while another path remained healthy; the existing route guard waited for confirmed quarantine before preferring that alternative. A provisional rank preference now addresses the intervening suspect state under the stricter alternate-proof and release rules in the constitution. It leaves the health classification and established SOCKS streams unchanged. Physical transition behavior must still be measured after activation.
+
+A controlled loopback comparison of release builds transferred the same 6 MiB range object with six workers, 16 simulated idle flow leases, and two artificially rate-limited paths. The 5ece1f9 baseline completed in about 5.33 seconds; the 4f32e18 scheduler completed in about 2.84 seconds. Alternating repeated runs produced matching SHA-256 output and no retries. This is an isolated scheduling experiment, not a WAN speed claim or automatic browser-download integration.
 
 ## Checkpoint
 

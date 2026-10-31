@@ -17,6 +17,7 @@ pub struct Link {
     pub score: f64,
     pub ipv4_proof_age_ms: i64,
     pub ipv4_health: String,
+    pub ipv4_probe_error: String,
     pub cellular: bool,
     pub quarantined: bool,
     pub used_bytes: u64,
@@ -44,6 +45,14 @@ pub fn route_paths(snapshot: &Snapshot) -> Vec<RoutePath> {
                     && (0..=15000).contains(&l.ipv4_proof_age_ms)
                     && !l.quarantined
                     && !over_quota,
+                provisional_fallback: l.ipv4_health == "active"
+                    && (0..=10000).contains(&l.ipv4_proof_age_ms)
+                    && !l.quarantined
+                    && !over_quota,
+                // One failed authenticated round is a provisional warning,
+                // not quarantine. A verified alternative may be preferred for
+                // new native traffic while this path is independently checked.
+                provisional_failure: l.ipv4_health == "suspect" && !l.ipv4_probe_error.is_empty(),
                 unusable: over_quota
                     || l.quarantined
                     || ["quarantined", "down", "unavailable", "stale"]
@@ -299,6 +308,59 @@ mod tests {
             .pop()
             .unwrap();
             assert!(!path.verified && path.unusable);
+        }
+    }
+    #[test]
+    fn only_a_suspect_path_with_a_current_probe_error_is_provisional() {
+        for (phase, error, expected) in [
+            ("suspect", "timeout", true),
+            ("suspect", "", false),
+            ("active", "timeout", false),
+            ("recovering", "timeout", false),
+            ("quarantined", "timeout", false),
+        ] {
+            let path = route_paths(&Snapshot {
+                ifaces: vec![Link {
+                    ipv4_health: phase.into(),
+                    ipv4_probe_error: error.into(),
+                    ipv4_proof_age_ms: 1000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .pop()
+            .unwrap();
+            assert_eq!(
+                path.provisional_failure, expected,
+                "phase={phase}, error={error}"
+            );
+            if phase == "suspect" {
+                assert!(!path.unusable, "a provisional failure is not quarantine");
+            }
+        }
+    }
+    #[test]
+    fn provisional_fallback_requires_a_very_recent_active_proof() {
+        for (phase, age, expected) in [
+            ("active", 10000, true),
+            ("active", 10001, false),
+            ("active", -1, false),
+            ("suspect", 0, false),
+        ] {
+            let path = route_paths(&Snapshot {
+                ifaces: vec![Link {
+                    ipv4_health: phase.into(),
+                    ipv4_proof_age_ms: age,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .pop()
+            .unwrap();
+            assert_eq!(
+                path.provisional_fallback, expected,
+                "phase={phase}, age={age}"
+            );
         }
     }
     #[test]
