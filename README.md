@@ -12,9 +12,9 @@ One ordinary TCP/HTTPS connection uses one link; simultaneous connections can us
 
 Fresh health proofs govern new connections. A connected TCP stream stays on its original socket and can continue during probe-only failures; its interface epoch, quota, actual I/O errors and cancellation still apply. Native route protection distinguishes a provisional health result from a confirmed unusable path and keeps only already-owned protection through provisional recovery.
 
-The optional **Scarica un file…** tool shares health/quota admission, validates object identity and ranges, supports cancellation and publishes a new output file only after integrity checks. Servers without safe range identity use a visible single-stream fallback. Redirects are rejected: supply the final HTTPS URL. Existing files are never overwritten. This tool is not required for ordinary automatic scheduling.
+The optional `smartlb-dl` command shares health/quota admission, validates object identity and ranges, supports cancellation and publishes a new output file only after integrity checks. Servers without safe range identity use a visible single-stream fallback. Redirects are rejected: supply the final HTTPS URL. Existing files are never overwritten. This tool is not required for ordinary automatic scheduling.
 
-The native UI retains portal login, Wi-Fi-bound authenticated temporary portal transport, network status, quota information, download queue and the actual main-loop heartbeat. The controller remains the sole serialized system-proxy writer; safety intent, stale-generation refusal, manual OFF and recovery backoff remain. The privileged route helper owns an expiring narrow lease and releases only owned state. The old disabled experimental Go TUN is retired from the active tree and remains in Git history.
+The native UI retains portal login, Wi-Fi-bound authenticated temporary portal transport, network status, quota information and the actual main-loop heartbeat. The controller remains the sole serialized system-proxy writer; safety intent, stale-generation refusal, manual OFF and recovery backoff remain. The privileged route helper owns an expiring narrow lease and releases only owned state. The old disabled experimental Go TUN is retired from the active tree and remains in Git history.
 
 ## Build and verify
 

@@ -558,8 +558,6 @@ impl Ui {
     }
     fn render_menu(&self, delegate: &Delegate) {
         self.menu.removeAllItems();
-        menu_item(&self.menu, "Scarica un file…", 10, delegate, true, "");
-        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         menu_item(
             &self.menu,
             "🚨 PANIC: ripristina internet",
@@ -1588,20 +1586,6 @@ pub fn panel_view(
         true,
     );
     y += 10.;
-    let downloads = tinted_button(
-        &view,
-        "Scarica un file…",
-        "arrow.down.circle",
-        rect(16., y, 340., 28.),
-        10,
-        target,
-        link_color(),
-        false,
-        true,
-        true,
-    );
-    downloads.setToolTip(Some(ns_string!("Strumento facoltativo per un singolo file tramite HTTP Range. La distribuzione automatica delle app funziona con il proxy attivo.")));
-    y += 41.;
     if !links.is_empty() {
         let heading = single_label(
             &view,
