@@ -31,6 +31,7 @@ const DESCRIPTORS_PER_FLOW: usize = 4;
 const MAX_PENDING_CONNECTS: usize = 64;
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+const ADDRESS_STAGGER: Duration = Duration::from_millis(60);
 
 pub struct ProxyConfig {
     pub bind: SocketAddr,
@@ -144,11 +145,11 @@ struct Destination {
     host: String,
     port: u16,
 }
-fn dial_schedule(
+fn dial_order(
     addrs: &[SocketAddr],
     prefer_ipv6: bool,
     mut admitted: impl FnMut(SocketAddr) -> bool,
-) -> Vec<(SocketAddr, Duration)> {
+) -> Vec<SocketAddr> {
     let mut v4 = addrs.iter().filter(|addr| addr.is_ipv4());
     let mut v6 = addrs.iter().filter(|addr| addr.is_ipv6());
     let mut ordered = Vec::new();
@@ -165,10 +166,65 @@ fn dial_schedule(
         }
     }
     ordered
-        .into_iter()
-        .enumerate()
-        .map(|(position, addr)| (addr, Duration::from_millis(position as u64 * 60)))
-        .collect()
+}
+
+/// Give a pending address a head start, but do not wait for its timer after
+/// a definitive failure. In-flight alternatives remain eligible to win.
+async fn race_addresses<T, Connect, Future, Validate, Failed>(
+    addresses: Vec<SocketAddr>,
+    stagger: Duration,
+    mut connect: Connect,
+    mut validate: Validate,
+    mut failed: Failed,
+) -> io::Result<T>
+where
+    Connect: FnMut(SocketAddr) -> Future,
+    Future: std::future::Future<Output = (SocketAddr, io::Result<T>)>,
+    Validate: FnMut(SocketAddr, &T) -> bool,
+    Failed: FnMut(SocketAddr, &io::Error),
+{
+    let mut last = io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no admitted address family",
+    );
+    let mut addresses = addresses.into_iter();
+    let mut pending = FuturesUnordered::new();
+    let Some(first) = addresses.next() else {
+        return Err(last);
+    };
+    pending.push(connect(first));
+    let mut next = addresses.next();
+    let mut deadline = tokio::time::Instant::now() + stagger;
+    loop {
+        let result = tokio::select! {
+            biased;
+            result = pending.next(), if !pending.is_empty() => result,
+            _ = tokio::time::sleep_until(deadline), if next.is_some() => None,
+        };
+        if let Some((addr, result)) = result {
+            match result {
+                Ok(stream) if validate(addr, &stream) => return Ok(stream),
+                Ok(_) => {
+                    last = io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "path changed during connect",
+                    );
+                }
+                Err(error) => {
+                    failed(addr, &error);
+                    last = error;
+                }
+            }
+        }
+        if let Some(addr) = next.take() {
+            pending.push(connect(addr));
+            next = addresses.next();
+            deadline = tokio::time::Instant::now() + stagger;
+        }
+        if pending.is_empty() {
+            return Err(last);
+        }
+    }
 }
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<Destination> {
     let mut hello = [0u8; 2];
@@ -489,22 +545,16 @@ impl Server {
         addrs: &[SocketAddr],
         bulk: bool,
     ) -> io::Result<TcpStream> {
-        let mut pending = FuturesUnordered::new();
-        let mut last = io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no admitted address family",
-        );
         // Interleave admitted families, giving a proven family priority over a
-        // suspect IPv6 path. Filtering before assigning delays ensures that an
+        // suspect IPv6 path. Filtering before ordering ensures that an
         // unavailable family cannot delay the first usable address.
-        let schedule = dial_schedule(addrs, self.network.prefer_ipv6(iface), |addr| {
+        let order = dial_order(addrs, self.network.prefer_ipv6(iface), |addr| {
             self.network.validate_addr(iface, addr, bulk)
         });
-        for (addr, delay) in schedule {
-            pending.push(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
+        race_addresses(
+            order,
+            ADDRESS_STAGGER,
+            |addr| async move {
                 // The caller's existing five-second dial deadline includes
                 // this queue. Hold the permit only while a scoped connect can
                 // own a pending socket; the accepted relay has its flow budget.
@@ -515,26 +565,11 @@ impl Server {
                     Err(_) => Err(io::Error::other("proxy connect admission closed")),
                 };
                 (addr, result)
-            });
-        }
-        while let Some((addr, result)) = pending.next().await {
-            match result {
-                Ok(stream) => {
-                    if self.network.validate_addr(iface, addr, bulk) {
-                        return Ok(stream);
-                    }
-                    last = io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "path changed during connect",
-                    );
-                }
-                Err(e) => {
-                    self.network.failed(iface, &addr.ip().to_string(), &e);
-                    last = e;
-                }
-            }
-        }
-        Err(last)
+            },
+            |addr, _stream| self.network.validate_addr(iface, addr, bulk),
+            |addr, error| self.network.failed(iface, &addr.ip().to_string(), error),
+        )
+        .await
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -610,39 +645,117 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     #[test]
-    fn dial_schedule_never_delays_the_first_admitted_family() {
+    fn dial_order_never_delays_the_first_admitted_family() {
         let v6a: SocketAddr = "[::1]:443".parse().unwrap();
         let v6b: SocketAddr = "[::2]:443".parse().unwrap();
         let v4a: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let v4b: SocketAddr = "127.0.0.2:443".parse().unwrap();
         let addrs = [v6a, v6b, v4a, v4b];
         assert_eq!(
-            dial_schedule(&addrs, true, |addr| addr.is_ipv4()),
-            vec![(v4a, Duration::ZERO), (v4b, Duration::from_millis(60))]
+            dial_order(&addrs, true, |addr| addr.is_ipv4()),
+            vec![v4a, v4b]
         );
         assert_eq!(
-            dial_schedule(&addrs, false, |_| true),
-            vec![
-                (v4a, Duration::ZERO),
-                (v6a, Duration::from_millis(60)),
-                (v4b, Duration::from_millis(120)),
-                (v6b, Duration::from_millis(180)),
-            ]
+            dial_order(&addrs, false, |_| true),
+            vec![v4a, v6a, v4b, v6b]
+        );
+        assert_eq!(dial_order(&addrs, true, |_| true), vec![v6a, v4a, v6b, v4b]);
+        assert_eq!(
+            dial_order(&addrs, false, |addr| addr.is_ipv6()),
+            vec![v6a, v6b]
+        );
+        assert!(dial_order(&addrs, true, |_| false).is_empty());
+    }
+    #[tokio::test]
+    async fn refused_address_starts_next_without_waiting_for_hedge() {
+        let first: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let observed_failures = failures.clone();
+        let task = tokio::spawn(async move {
+            let mut responses =
+                std::collections::HashMap::from([(first, first_rx), (second, second_rx)]);
+            race_addresses(
+                vec![first, second],
+                Duration::from_secs(5),
+                |addr| {
+                    let response = responses.remove(&addr).unwrap();
+                    let started = started_tx.clone();
+                    async move {
+                        started.send(addr).unwrap();
+                        (addr, response.await.unwrap())
+                    }
+                },
+                |_, _value: &u8| true,
+                |addr, _| observed_failures.lock().unwrap().push(addr),
+            )
+            .await
+        });
+        assert_eq!(started_rx.recv().await, Some(first));
+        first_tx
+            .send(Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "fixture",
+            )))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+                .await
+                .unwrap(),
+            Some(second),
+            "the next address must not wait for the five-second test hedge"
+        );
+        second_tx.send(Ok(7)).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), 7);
+        assert_eq!(*failures.lock().unwrap(), vec![first]);
+    }
+    #[tokio::test]
+    async fn pending_address_gets_a_head_start_and_can_still_win() {
+        let first: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut responses =
+                std::collections::HashMap::from([(first, first_rx), (second, second_rx)]);
+            race_addresses(
+                vec![first, second],
+                Duration::from_millis(150),
+                |addr| {
+                    let response = responses.remove(&addr).unwrap();
+                    let started = started_tx.clone();
+                    async move {
+                        started.send(addr).unwrap();
+                        (addr, response.await.unwrap())
+                    }
+                },
+                |_, _value: &u8| true,
+                |_, _| panic!("unexpected connection failure"),
+            )
+            .await
+        });
+        assert_eq!(started_rx.recv().await, Some(first));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), started_rx.recv())
+                .await
+                .is_err()
         );
         assert_eq!(
-            dial_schedule(&addrs, true, |_| true),
-            vec![
-                (v6a, Duration::ZERO),
-                (v4a, Duration::from_millis(60)),
-                (v6b, Duration::from_millis(120)),
-                (v4b, Duration::from_millis(180)),
-            ]
+            tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+                .await
+                .unwrap(),
+            Some(second)
         );
-        assert_eq!(
-            dial_schedule(&addrs, false, |addr| addr.is_ipv6()),
-            vec![(v6a, Duration::ZERO), (v6b, Duration::from_millis(60))]
+        first_tx.send(Ok(9)).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), 9);
+        assert!(
+            second_tx.send(Ok(10)).is_err(),
+            "losing connect must be dropped"
         );
-        assert_eq!(dial_schedule(&addrs, true, |_| false), vec![]);
     }
     #[test]
     fn descriptor_exhaustion_recovers_and_cancels_in_an_isolated_process() {
@@ -781,6 +894,45 @@ mod tests {
             assert_eq!(stream.peer_addr().unwrap(), v4);
         }
         println!("controlled_ipv4_connect_ms={samples:?}");
+    }
+    #[tokio::test]
+    async fn refused_first_address_falls_through_to_working_loopback_address() {
+        let (_dir, network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let iface = network.interfaces().remove(0);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4 = backend.local_addr().unwrap();
+        // Ensure the corresponding IPv6 port is free; the first connect then
+        // receives a real refusal, while the IPv4 listener retains the port.
+        let closed = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        closed.set_only_v6(true).unwrap();
+        let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), v4.port());
+        closed.bind(&v6.into()).unwrap();
+        drop(closed);
+        let direct_error = platform::connect_bound(&iface, v6, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(direct_error.kind(), io::ErrorKind::ConnectionRefused);
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let mut stream = server
+                .connect_addresses(&iface, &[v6, v4], false)
+                .await
+                .unwrap();
+            samples.push(started.elapsed().as_millis());
+            let (mut accepted, _) = backend.accept().await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), v4);
+            stream.write_all(b"SmartLB").await.unwrap();
+            let mut payload = [0; 7];
+            accepted.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"SmartLB");
+        }
+        println!("controlled_refused_address_fallback_ms={samples:?}");
     }
     #[tokio::test]
     async fn pending_connect_gate_is_cancel_safe_and_releases_after_connect() {

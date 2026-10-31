@@ -55,6 +55,8 @@ Process classification now queries the shared SOCKS listener port, so concurrent
 
 If system-resolved addresses fail and scoped DNS returns permitted addresses, a proven alternate now starts while that path retries, without skipping the scoped DNS check. A loopback fixture made the scoped retry stall while a second path remained available; three connections took 752 to 755 ms before and 115 to 119 ms afterward, with correct bidirectional payload and released leases. An established relay carried data before and after the transition. A separate delayed sinkhole fixture verifies that a blocked name is not bypassed before the existing hedge. Physical two-interface failover has not yet been measured for this change.
 
+An address that definitively refuses a SOCKS connect now advances the next eligible address immediately, while pending attempts retain their stagger and may still win. In identical optimized-build loopback tests with an immediately refused IPv6 address followed by a working IPv4 listener, five connects took 60–62 ms before and under 1 ms afterward, with the same verified payload. This isolates the removed scheduling delay; it is not an Internet latency or physical failover measurement. Controlled asynchronous tests also cover the pending head start, cancellation of the loser and failure reporting.
+
 ## Checkpoint
 
 Baseline main: a1cb44d861fefa54cbe23374a91309c906152042. Evidence, installation records, failed intermediate runs and private rollback stay outside the repository in the task dossier. Verification covers both controlled fixtures and live authenticated transfers; controlled throughput does not establish a WAN speedup.
