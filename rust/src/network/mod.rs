@@ -240,6 +240,7 @@ struct Link {
     v4: FamilyHealth,
     v6: FamilyHealth,
     active: u64,
+    bulk_active: u64,
     connections: u64,
     up: u64,
     down: u64,
@@ -268,6 +269,7 @@ impl Link {
             v4: FamilyHealth::new(v4, fixture, now),
             v6: FamilyHealth::new(v6, fixture, now),
             active: 0,
+            bulk_active: 0,
             connections: 0,
             up: 0,
             down: 0,
@@ -345,6 +347,7 @@ impl Link {
 pub struct PathLease {
     pub iface: Interface,
     owner: Weak<Network>,
+    bulk: bool,
 }
 impl Drop for PathLease {
     fn drop(&mut self) {
@@ -356,6 +359,9 @@ impl Drop for PathLease {
                 .filter(|l| l.iface.epoch == self.iface.epoch)
         {
             link.active = link.active.saturating_sub(1);
+            if self.bulk {
+                link.bulk_active = link.bulk_active.saturating_sub(1);
+            }
         }
     }
 }
@@ -1048,6 +1054,7 @@ impl Network {
         Some(PathLease {
             iface: link.iface.clone(),
             owner: Arc::downgrade(self),
+            bulk: false,
         })
     }
     /// Compatibility admission for explicit downloader jobs and older callers.
@@ -1076,7 +1083,19 @@ impl Network {
                     && !excluded.contains(&l.iface.name)
                     && (bulk || !l.standby)
             })
-            .map(|l| (l.iface.name.clone(), weight(l, strategy, now), l.active))
+            .map(|l| {
+                (
+                    l.iface.name.clone(),
+                    weight(l, strategy, now)
+                        / (1.0
+                            + if bulk {
+                                l.pressure(FlowDirection::Download, now)
+                            } else {
+                                0.0
+                            }),
+                    if bulk { l.bulk_active } else { l.active },
+                )
+            })
             .collect();
         // Standby is a quality preference. If all preferred paths are excluded
         // or unavailable, retain a proven healthy alternate for failover.
@@ -1126,10 +1145,14 @@ impl Network {
         })?;
         let link = state.links.get_mut(&selected)?;
         link.active += 1;
+        if bulk {
+            link.bulk_active += 1;
+        }
         link.connections += 1;
         Some(PathLease {
             iface: link.iface.clone(),
             owner: Arc::downgrade(self),
+            bulk,
         })
     }
     pub fn validate(&self, iface: &Interface, _bulk: bool) -> bool {
@@ -2814,6 +2837,74 @@ mod tests {
             .acquire_for("balanced", FlowDirection::Unknown, &[])
             .unwrap();
         assert_ne!(replacement.iface.name, path.name);
+    }
+    #[test]
+    fn bulk_admission_does_not_treat_idle_proxy_sockets_as_download_load() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("slow")]);
+        {
+            let mut state = n.lock();
+            state
+                .links
+                .get_mut("fast")
+                .unwrap()
+                .set_capacity(20.0, Instant::now());
+            state
+                .links
+                .get_mut("slow")
+                .unwrap()
+                .set_capacity(2.0, Instant::now());
+        }
+        let sockets: Vec<_> = (0..16)
+            .map(|_| {
+                n.acquire_for("balanced", FlowDirection::Unknown, &["slow".into()])
+                    .unwrap()
+            })
+            .collect();
+        let download = n.acquire("bandwidth", true, &[]).unwrap();
+        assert_eq!(download.iface.name, "fast");
+        assert_eq!(n.lock().links["fast"].bulk_active, 1);
+        drop(download);
+        assert_eq!(n.lock().links["fast"].bulk_active, 0);
+        drop(sockets);
+    }
+    #[test]
+    fn bulk_admission_accounts_for_real_download_pressure() {
+        let (_dir, n) = fixture(vec![iface("fast"), iface("slow")]);
+        let fast = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "fast")
+            .unwrap();
+        {
+            let mut state = n.lock();
+            state
+                .links
+                .get_mut("fast")
+                .unwrap()
+                .set_capacity(20.0, Instant::now());
+            state
+                .links
+                .get_mut("slow")
+                .unwrap()
+                .set_capacity(2.0, Instant::now());
+        }
+        n.add_bytes(&fast, 0, 100_000_000);
+        let download = n.acquire("bandwidth", true, &[]).unwrap();
+        assert_eq!(download.iface.name, "slow");
+    }
+    #[test]
+    fn old_bulk_lease_does_not_change_replacement_interface_occupancy() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let old = n.acquire("bandwidth", true, &[]).unwrap();
+        let mut changed = n.interfaces();
+        changed[0].dns = vec!["127.0.0.2".into()];
+        n.refresh(changed);
+        let replacement = n.acquire("bandwidth", true, &[]).unwrap();
+        assert_ne!(old.iface.epoch, replacement.iface.epoch);
+        drop(old);
+        assert_eq!(n.lock().links["one"].bulk_active, 1);
+        drop(replacement);
+        assert_eq!(n.lock().links["one"].bulk_active, 0);
     }
     #[test]
     fn recovering_path_is_admitted_for_real_work_after_three_proofs() {
