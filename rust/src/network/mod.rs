@@ -2816,6 +2816,35 @@ mod tests {
         assert_ne!(replacement.iface.name, path.name);
     }
     #[test]
+    fn recovering_path_is_admitted_for_real_work_after_three_proofs() {
+        let (_dir, n) = fixture(vec![iface("one"), iface("two")]);
+        let one = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "one")
+            .unwrap();
+        n.failed(
+            &one,
+            "example.invalid",
+            &io::Error::from_raw_os_error(libc::ENETDOWN),
+        );
+        assert!(!n.can_transfer(&one));
+        {
+            let mut state = n.lock();
+            let health = &mut state.links.get_mut("one").unwrap().v4;
+            for id in 1..=3 {
+                health.observe(health.last_round + id, 1, 1, 20.0, Instant::now());
+            }
+            assert_eq!(health.phase, Phase::Recovering);
+        }
+        assert!(n.can_transfer(&one));
+        assert!(n.validate_addr(&one, "127.0.0.1:443".parse().unwrap(), false));
+        let lease = n
+            .acquire_for("balanced", FlowDirection::Download, &["two".into()])
+            .unwrap();
+        assert_eq!(lease.iface.name, "one");
+    }
+    #[test]
     fn established_stream_continuation_survives_stale_proofs_without_new_admission() {
         let (_dir, n) = fixture(vec![iface("one")]);
         let lease = n

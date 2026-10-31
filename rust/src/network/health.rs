@@ -87,7 +87,10 @@ impl FamilyHealth {
     }
     pub fn usable(&self, now: Instant, fixture: bool) -> bool {
         self.admitted
-            && matches!(self.phase, Phase::Active | Phase::Suspect)
+            && matches!(
+                self.phase,
+                Phase::Active | Phase::Suspect | Phase::Recovering
+            )
             && (fixture
                 || self
                     .last_proof
@@ -179,7 +182,8 @@ impl FamilyHealth {
             None => {
                 self.recovery_since = Some(now);
                 self.phase = Phase::Recovering;
-                self.reason = "three independent proofs; observing stable recovery".into();
+                self.admitted = true;
+                self.reason = "three independent proofs; usable while recovery is monitored".into();
             }
             Some(since) if now.saturating_duration_since(since) >= Duration::from_secs(6) => {
                 self.phase = Phase::Active;
@@ -268,8 +272,10 @@ mod tests {
         for id in 1..=9 {
             let now = t + Duration::from_secs(4 + id);
             h.observe(id, 1, 1, 20.0, now);
-            if id < 9 {
+            if id < 3 {
                 assert!(!h.usable(now, false));
+            } else {
+                assert!(h.usable(now, false));
             }
         }
         assert!(h.usable(t + Duration::from_secs(13), false));
@@ -284,12 +290,29 @@ mod tests {
             h.observe(id, 2, 2, 30.0, t + Duration::from_secs(8 + id));
         }
         assert_eq!(h.phase, Phase::Recovering);
-        assert!(!h.usable(t + Duration::from_secs(11), false));
+        assert!(h.usable(t + Duration::from_secs(11), false));
         h.observe(4, 2, 2, 30.0, t + Duration::from_secs(17));
         assert!(h.usable(t + Duration::from_secs(17), false));
         assert_eq!(h.loss(), 0.0);
         assert_eq!(h.streak, 0);
         assert!(!h.usable(t + Duration::from_secs(43), false));
+    }
+    #[test]
+    fn recovering_path_carries_work_after_three_proofs_and_is_rejected_after_new_failures() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        h.quarantine(t, "failure");
+        for id in 1..=2 {
+            h.observe(id, 1, 1, 20.0, t + Duration::from_secs(id));
+            assert!(!h.usable(t + Duration::from_secs(id), false));
+        }
+        h.observe(3, 1, 1, 20.0, t + Duration::from_secs(3));
+        assert_eq!(h.phase, Phase::Recovering);
+        assert!(h.usable(t + Duration::from_secs(3), false));
+        h.observe(4, 0, 1, 0.0, t + Duration::from_secs(4));
+        h.observe(5, 0, 1, 0.0, t + Duration::from_secs(5));
+        assert_eq!(h.phase, Phase::Quarantined);
+        assert!(!h.usable(t + Duration::from_secs(5), false));
     }
     #[test]
     fn family_states_are_independent() {
@@ -333,7 +356,7 @@ mod tests {
             h.observe(id, 1, 1, 20.0, t + Duration::from_secs(16 + id - 4));
         }
         assert_eq!(h.phase, Phase::Recovering);
-        assert!(!h.usable(t + Duration::from_secs(19), false));
+        assert!(h.usable(t + Duration::from_secs(19), false));
         h.observe(8, 1, 1, 20.0, t + Duration::from_secs(25));
         assert!(h.usable(t + Duration::from_secs(25), false));
     }
