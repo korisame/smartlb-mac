@@ -196,17 +196,40 @@ async fn resolve_servers(
     local: Vec<SocketAddr>,
     public: Vec<SocketAddr>,
 ) -> io::Result<(Vec<IpAddr>, u32)> {
+    resolve_servers_with_delay(
+        iface,
+        host,
+        family,
+        local,
+        public,
+        Duration::from_millis(450),
+    )
+    .await
+}
+async fn resolve_servers_with_delay(
+    iface: &Interface,
+    host: &str,
+    family: Option<bool>,
+    local: Vec<SocketAddr>,
+    public: Vec<SocketAddr>,
+    fallback_delay: Duration,
+) -> io::Result<(Vec<IpAddr>, u32)> {
     if local.is_empty() {
         return query_servers(iface, host, public, family).await;
     }
     if public.is_empty() {
         return query_servers(iface, host, local, family).await;
     }
-    // Start the bounded public fallback after a head start, preserving the
-    // scoped lookup itself: a slow DHCP resolver remains eligible to win.
+    // Keep the head start while a scoped resolver is pending. Once all scoped
+    // queries have definitively failed (without a sinkhole), there is no
+    // useful result left to wait for and the existing fallback can start now.
     let scoped = query_servers(iface, host, local, family);
+    let start_fallback = tokio::sync::Notify::new();
     let fallback = async {
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(fallback_delay) => {},
+            _ = start_fallback.notified() => {},
+        }
         query_servers(iface, host, public, family).await
     };
     tokio::pin!(scoped, fallback);
@@ -220,6 +243,7 @@ async fn resolve_servers(
         match result {
             Ok(found) => return Ok(found),
             Err(e) if is_sinkhole(&e) || scoped_done && fallback_done => return Err(e),
+            Err(_) if scoped_done => start_fallback.notify_one(),
             Err(_) => {}
         }
     }
@@ -727,6 +751,110 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         fixture.await.unwrap();
+    }
+    #[tokio::test]
+    async fn rejected_scoped_dns_can_use_a_working_fallback() {
+        let iface = fixture_interface();
+        let mut elapsed = Vec::new();
+        for attempt in 0..6 {
+            let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let public = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local_addr = local.local_addr().unwrap();
+            let public_addr = public.local_addr().unwrap();
+            let local_task = tokio::spawn(async move {
+                let mut request = [0u8; 512];
+                let (n, peer) = local.recv_from(&mut request).await.unwrap();
+                request[2] = 0x81;
+                request[3] = 0x83; // NXDOMAIN: a definitive non-sinkhole error.
+                local.send_to(&request[..n], peer).await.unwrap();
+            });
+            let fallback_task = tokio::spawn(async move {
+                let mut request = [0u8; 512];
+                let (_, peer) = public.recv_from(&mut request).await.unwrap();
+                let mut response = answer("fallback-fixture.test", 1, &[127, 0, 0, 9]);
+                response[..2].copy_from_slice(&request[..2]);
+                public.send_to(&response, peer).await.unwrap();
+            });
+            let start = Instant::now();
+            let result = if attempt == 5 {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    resolve_servers_with_delay(
+                        &iface,
+                        "fallback-fixture.test",
+                        Some(false),
+                        vec![local_addr],
+                        vec![public_addr],
+                        Duration::from_secs(5),
+                    ),
+                )
+                .await
+                .expect("a definitive failure must not wait for the test head start")
+            } else {
+                resolve_servers(
+                    &iface,
+                    "fallback-fixture.test",
+                    Some(false),
+                    vec![local_addr],
+                    vec![public_addr],
+                )
+                .await
+            }
+            .unwrap();
+            if attempt < 5 {
+                elapsed.push(start.elapsed().as_millis());
+            }
+            assert_eq!(result.0, ["127.0.0.9".parse::<IpAddr>().unwrap()]);
+            local_task.await.unwrap();
+            fallback_task.await.unwrap();
+        }
+        println!("controlled_scoped_dns_fallback_ms={elapsed:?}");
+    }
+    #[tokio::test]
+    async fn explicit_scoped_sinkhole_does_not_start_public_fallback() {
+        let rejected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let public = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rejected_addr = rejected.local_addr().unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let public_addr = public.local_addr().unwrap();
+        let rejected_task = tokio::spawn(async move {
+            let mut request = [0u8; 512];
+            let (n, peer) = rejected.recv_from(&mut request).await.unwrap();
+            request[2] = 0x81;
+            request[3] = 0x83;
+            rejected.send_to(&request[..n], peer).await.unwrap();
+        });
+        let local_task = tokio::spawn(async move {
+            let mut request = [0u8; 512];
+            let (_, peer) = local.recv_from(&mut request).await.unwrap();
+            // A fast negative from one resolver must not bypass another
+            // scoped resolver that is still preparing a sinkhole answer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut response = answer("sinkhole-fixture.test", 1, &[0, 0, 0, 0]);
+            response[..2].copy_from_slice(&request[..2]);
+            local.send_to(&response, peer).await.unwrap();
+        });
+        let error = resolve_servers_with_delay(
+            &fixture_interface(),
+            "sinkhole-fixture.test",
+            Some(false),
+            vec![rejected_addr, local_addr],
+            vec![public_addr],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_sinkhole(&error));
+        let mut request = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), public.recv_from(&mut request))
+                .await
+                .is_err(),
+            "a scoped sinkhole must not trigger fallback"
+        );
+        rejected_task.await.unwrap();
+        local_task.await.unwrap();
     }
     #[tokio::test]
     async fn slow_scoped_resolver_survives_public_fallback_and_fallback_is_staggered() {

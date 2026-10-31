@@ -57,6 +57,8 @@ If system-resolved addresses fail and scoped DNS returns permitted addresses, a 
 
 An address that definitively refuses a SOCKS connect now advances the next eligible address immediately, while pending attempts retain their stagger and may still win. In identical optimized-build loopback tests with an immediately refused IPv6 address followed by a working IPv4 listener, five connects took 60–62 ms before and under 1 ms afterward, with the same verified payload. This isolates the removed scheduling delay; it is not an Internet latency or physical failover measurement. Controlled asynchronous tests also cover the pending head start, cancellation of the loser and failure reporting.
 
+When all scoped DNS queries return a definite non-sinkhole error, the existing public fallback now starts immediately instead of waiting for the 450 ms head start. Pending scoped resolvers retain that head start and can still return a blocking answer; local-only names do not use public fallback. In optimized-build loopback fixtures with a fast scoped NXDOMAIN and a working fallback, five resolutions took 451–452 ms before and under 2 ms afterward. These are isolated scheduling measurements, not a claim about normal Internet DNS latency.
+
 ## Checkpoint
 
 Baseline main: a1cb44d861fefa54cbe23374a91309c906152042. Evidence, installation records, failed intermediate runs and private rollback stay outside the repository in the task dossier. Verification covers both controlled fixtures and live authenticated transfers; controlled throughput does not establish a WAN speedup.

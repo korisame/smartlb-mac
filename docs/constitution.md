@@ -22,6 +22,8 @@ Concurrent local SOCKS clients may share one process lookup for the listener por
 
 When system-resolved addresses fail and the scoped resolver returns permitted addresses, another proven interface may start while the original path retries those addresses. A scoped sinkhole must still stop the attempt when observed, the original retry remains eligible to succeed, and stale failure notifications must not admit an extra path. Keep the existing timed hedge for stalled DNS or connect operations.
 
+For scoped DNS, start the existing public fallback immediately once every scoped query has definitively failed without an explicit sinkhole. While any scoped query is still pending, preserve its head start and allow it to win; a scoped sinkhole observed before a successful alternative remains authoritative. Local-only names must never gain a public fallback.
+
 Tests cover observable contracts, cross-process races, failures and recovery using temporary state and real loopback sockets where useful. Network and native tests substitute adapters and never mutate actual Mac interfaces, proxy settings, privileged routes or foreground focus. Native UI/portal fixtures use isolated local data and the actual WebKit/AppKit boundary. Never count invented avoided outages or controlled test traffic as production proof. Metrics describe SOCKS payload and connection outcomes rather than all macOS traffic.
 
 ## Verification and release
