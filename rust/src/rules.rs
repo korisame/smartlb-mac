@@ -164,6 +164,12 @@ fn parse_lsof(text: &str) -> HashMap<Flow, String> {
     }
     flows
 }
+async fn lsof_port(port: u16) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new("/usr/sbin/lsof");
+    command.args(["-nP", "+c0", "-a", "-sTCP:ESTABLISHED", "-Fpcn"]);
+    command.arg(format!("-iTCP:{port}"));
+    command.kill_on_drop(true).output().await
+}
 impl Classifier {
     pub async fn process(&self, peer: SocketAddr, listener: SocketAddr) -> String {
         let key = (peer, listener);
@@ -190,18 +196,19 @@ impl Classifier {
             }
             expired
         };
-        let mut command = Command::new("/usr/sbin/lsof");
-        command.args(["-nP", "+c0", "-a", "-sTCP:ESTABLISHED", "-Fpcn"]);
-        if expired {
-            command.arg("-iTCP");
-        } else {
-            command.arg(format!("-iTCP:{}", peer.port()));
-        }
-        // kill_on_drop terminates a stalled child when this timeout fires.
-        let out = tokio::time::timeout(
-            Duration::from_millis(300),
-            command.kill_on_drop(true).output(),
-        )
+        // Every client in a burst shares the listener port. One snapshot can
+        // classify all of them while the complete socket pair remains the key.
+        // Retain a narrow lookup when that snapshot is empty or oversized.
+        // The common deadline covers both calls, and kill_on_drop terminates a
+        // stalled child when this timeout fires.
+        let out = tokio::time::timeout(Duration::from_millis(300), async {
+            let out = lsof_port(listener.port()).await?;
+            if out.stdout.is_empty() || out.stdout.len() > 2 * 1024 * 1024 {
+                lsof_port(peer.port()).await
+            } else {
+                Ok(out)
+            }
+        })
         .await;
         let flows = match out {
             Ok(Ok(out)) if out.stdout.len() <= 2 * 1024 * 1024 => {
@@ -226,6 +233,54 @@ impl Classifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn classifier_batches_new_flows_without_mixing_apps() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let warm_client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (warm_server, warm_peer) = listener.accept().await.unwrap();
+        let classifier = Classifier::default();
+        let warm_app = classifier.process(warm_peer, address).await;
+        assert!(!warm_app.is_empty());
+        let mut open = vec![(warm_client, warm_server, warm_peer)];
+        for _ in 0..24 {
+            let client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (server, peer) = listener.accept().await.unwrap();
+            open.push((client, server, peer));
+        }
+        let mut other_app = Command::new("/usr/bin/nc")
+            .args(["127.0.0.1", &address.port().to_string()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (other_server, other_peer) =
+            tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let start = Instant::now();
+        let apps = futures_util::future::join_all(
+            open.iter()
+                .skip(1)
+                .map(|(_, _, peer)| classifier.process(*peer, address))
+                .chain(std::iter::once(classifier.process(other_peer, address))),
+        )
+        .await;
+        let matched = apps[..24].iter().filter(|app| **app == warm_app).count();
+        println!(
+            "local burst: matched={matched}/24 elapsed_ms={}",
+            start.elapsed().as_millis()
+        );
+        assert_eq!(matched, 24);
+        assert_eq!(apps[24], "nc");
+        assert_ne!(apps[24], warm_app);
+        other_app.kill().await.unwrap();
+        drop(other_server);
+    }
     #[test]
     fn classifier_matches_complete_socket_and_never_daemon() {
         let flows = parse_lsof(

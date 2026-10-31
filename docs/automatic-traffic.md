@@ -45,6 +45,8 @@ Recovery now dispatches the next independent authenticated round as soon as the 
 
 The SOCKS address race previously retained a 60 ms stagger for an IPv6 address that had already been rejected by per-family admission, even when IPv4 was the first usable option. Filtering first removes that wait, and healthy IPv4 starts ahead of suspect IPv6 while the latter remains a fallback. Five controlled IPv4 loopback connections measured 62 to 63 ms before and under 1 ms afterward. A separate loopback HTTP comparison through the complete SOCKS service, with the process classifier bypassed in test mode, returned ten successful responses per version and measured median first-byte times of 63.19 ms before and 1.36 ms afterward. These isolate scheduler delay; they are not WAN or download-throughput claims.
 
+Process classification now queries the shared SOCKS listener port, so concurrent new connections can use one snapshot while still matching each complete client/listener socket pair. In a controlled 24-connection burst with a warm cache, the previous per-client lookup classified 13 of 24 in about 304 ms; the shared lookup classified 24 of 24 in about 26 ms. A second local process was also correctly distinguished. These are local classification tests, not a measurement of browser or Internet throughput.
+
 ## Checkpoint
 
 Baseline main: a1cb44d861fefa54cbe23374a91309c906152042. Evidence, installation records, failed intermediate runs and private rollback stay outside the repository in the task dossier. Verification covers both controlled fixtures and live authenticated transfers; controlled throughput does not establish a WAN speedup.

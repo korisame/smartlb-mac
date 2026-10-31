@@ -18,6 +18,8 @@ A path whose usable address families are all suspect does not count toward the t
 
 SOCKS dials stagger only addresses that are actually admitted: the first eligible address starts without an artificial wait. A currently suspect or unavailable IPv6 family does not receive a head start over proven IPv4; otherwise preserve IPv6 preference and the bounded cross-family fallback. Address-family admission, interface binding, sinkhole handling, quotas and epoch checks remain mandatory.
 
+Concurrent local SOCKS clients may share one process lookup for the listener port, but application rules must still use each connection's complete socket pair. Keep the lookup deadline and a targeted fallback for an empty or oversized snapshot; never infer the caller from another connection's port alone.
+
 Tests cover observable contracts, cross-process races, failures and recovery using temporary state and real loopback sockets where useful. Network and native tests substitute adapters and never mutate actual Mac interfaces, proxy settings, privileged routes or foreground focus. Native UI/portal fixtures use isolated local data and the actual WebKit/AppKit boundary. Never count invented avoided outages or controlled test traffic as production proof. Metrics describe SOCKS payload and connection outcomes rather than all macOS traffic.
 
 ## Verification and release
