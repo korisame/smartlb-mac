@@ -16,6 +16,8 @@ Admission and continuation are separate. New connections and download requests r
 
 A path whose usable address families are all suspect does not count toward the two-path system-proxy gate. New SOCKS flows prefer a usable path with a non-suspect family; a still-admitted suspect path remains a last resort when no preferred path is available or the others have already failed for that flow. An active IPv4 or IPv6 family keeps its link eligible independently of the other family. Established streams are never closed merely because this preference changes.
 
+SOCKS dials stagger only addresses that are actually admitted: the first eligible address starts without an artificial wait. A currently suspect or unavailable IPv6 family does not receive a head start over proven IPv4; otherwise preserve IPv6 preference and the bounded cross-family fallback. Address-family admission, interface binding, sinkhole handling, quotas and epoch checks remain mandatory.
+
 Tests cover observable contracts, cross-process races, failures and recovery using temporary state and real loopback sockets where useful. Network and native tests substitute adapters and never mutate actual Mac interfaces, proxy settings, privileged routes or foreground focus. Native UI/portal fixtures use isolated local data and the actual WebKit/AppKit boundary. Never count invented avoided outages or controlled test traffic as production proof. Metrics describe SOCKS payload and connection outcomes rather than all macOS traffic.
 
 ## Verification and release

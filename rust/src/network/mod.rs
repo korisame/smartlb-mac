@@ -1322,6 +1322,20 @@ impl Network {
                 .get(&iface.name)
                 .is_some_and(|link| link.iface.epoch == iface.epoch)
     }
+    /// Keep IPv6 preference when both families are comparable, but do not give
+    /// a suspect or unavailable IPv6 family a head start over proven IPv4.
+    pub(crate) fn prefer_ipv6(&self, iface: &Interface) -> bool {
+        let now = Instant::now();
+        self.lock()
+            .links
+            .get(&iface.name)
+            .filter(|link| link.iface.epoch == iface.epoch)
+            .is_none_or(|link| {
+                !(link.v4.usable(now, link.fixture)
+                    && link.v4.phase != Phase::Suspect
+                    && (!link.v6.usable(now, link.fixture) || link.v6.phase == Phase::Suspect))
+            })
+    }
     pub fn validate_addr(&self, iface: &Interface, addr: SocketAddr, _bulk: bool) -> bool {
         let mut state = self.lock();
         state.budget.roll(&Budget::current_month());
@@ -2709,6 +2723,50 @@ mod tests {
         let status = &n.snapshot()[0];
         assert!(status.ipv4_proof_age_ms >= 20000);
         assert_eq!(status.ipv6_proof_age_ms, -1);
+    }
+    #[test]
+    fn ipv4_gets_priority_only_when_ipv6_is_suspect_or_unavailable() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        assert!(n.prefer_ipv6(&one));
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            link.v6.phase = Phase::Suspect;
+        }
+        assert!(!n.prefer_ipv6(&one));
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            link.v4.phase = Phase::Suspect;
+        }
+        assert!(
+            n.prefer_ipv6(&one),
+            "retain IPv6 when both families are suspect"
+        );
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            link.v6.phase = Phase::Active;
+        }
+        assert!(
+            n.prefer_ipv6(&one),
+            "proven IPv6 remains preferred over suspect IPv4"
+        );
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            link.v4.phase = Phase::Active;
+            link.v6.phase = Phase::Quarantined;
+            link.v6.admitted = false;
+        }
+        assert!(!n.prefer_ipv6(&one));
+        let mut stale = one.clone();
+        stale.epoch += 1;
+        assert!(
+            n.prefer_ipv6(&stale),
+            "stale epochs cannot use new health evidence"
+        );
     }
     #[test]
     fn occupancy_lives_for_entire_lease_and_epoch_cannot_be_replayed() {

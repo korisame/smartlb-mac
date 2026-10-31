@@ -143,6 +143,32 @@ struct Destination {
     host: String,
     port: u16,
 }
+fn dial_schedule(
+    addrs: &[SocketAddr],
+    prefer_ipv6: bool,
+    mut admitted: impl FnMut(SocketAddr) -> bool,
+) -> Vec<(SocketAddr, Duration)> {
+    let mut v4 = addrs.iter().filter(|addr| addr.is_ipv4());
+    let mut v6 = addrs.iter().filter(|addr| addr.is_ipv6());
+    let mut ordered = Vec::new();
+    for _ in 0..4 {
+        let choices = if prefer_ipv6 {
+            [v6.next(), v4.next()]
+        } else {
+            [v4.next(), v6.next()]
+        };
+        for addr in choices.into_iter().flatten() {
+            if admitted(*addr) {
+                ordered.push(*addr);
+            }
+        }
+    }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(position, addr)| (addr, Duration::from_millis(position as u64 * 60)))
+        .collect()
+}
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<Destination> {
     let mut hello = [0u8; 2];
     stream.read_exact(&mut hello).await?;
@@ -451,25 +477,17 @@ impl Server {
             io::ErrorKind::AddrNotAvailable,
             "no admitted address family",
         );
-        // Interleave address families so a broken first AAAA cannot serialize
-        // all IPv4 attempts. Each attempt is scoped; no unbound escape hatch.
-        let mut v4 = addrs.iter().filter(|a| a.is_ipv4());
-        let mut v6 = addrs.iter().filter(|a| a.is_ipv6());
-        let mut ordered = Vec::new();
-        for _ in 0..4 {
-            if let Some(a) = v6.next() {
-                ordered.push(*a);
-            }
-            if let Some(a) = v4.next() {
-                ordered.push(*a);
-            }
-        }
-        for (position, addr) in ordered.into_iter().enumerate() {
-            if !self.network.validate_addr(iface, addr, bulk) {
-                continue;
-            }
+        // Interleave admitted families, giving a proven family priority over a
+        // suspect IPv6 path. Filtering before assigning delays ensures that an
+        // unavailable family cannot delay the first usable address.
+        let schedule = dial_schedule(addrs, self.network.prefer_ipv6(iface), |addr| {
+            self.network.validate_addr(iface, addr, bulk)
+        });
+        for (addr, delay) in schedule {
             pending.push(async move {
-                tokio::time::sleep(Duration::from_millis(position as u64 * 60)).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 // The caller's existing five-second dial deadline includes
                 // this queue. Hold the permit only while a scoped connect can
                 // own a pending socket; the accepted relay has its flow budget.
@@ -574,6 +592,41 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dial_schedule_never_delays_the_first_admitted_family() {
+        let v6a: SocketAddr = "[::1]:443".parse().unwrap();
+        let v6b: SocketAddr = "[::2]:443".parse().unwrap();
+        let v4a: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let v4b: SocketAddr = "127.0.0.2:443".parse().unwrap();
+        let addrs = [v6a, v6b, v4a, v4b];
+        assert_eq!(
+            dial_schedule(&addrs, true, |addr| addr.is_ipv4()),
+            vec![(v4a, Duration::ZERO), (v4b, Duration::from_millis(60))]
+        );
+        assert_eq!(
+            dial_schedule(&addrs, false, |_| true),
+            vec![
+                (v4a, Duration::ZERO),
+                (v6a, Duration::from_millis(60)),
+                (v4b, Duration::from_millis(120)),
+                (v6b, Duration::from_millis(180)),
+            ]
+        );
+        assert_eq!(
+            dial_schedule(&addrs, true, |_| true),
+            vec![
+                (v6a, Duration::ZERO),
+                (v4a, Duration::from_millis(60)),
+                (v6b, Duration::from_millis(120)),
+                (v4b, Duration::from_millis(180)),
+            ]
+        );
+        assert_eq!(
+            dial_schedule(&addrs, false, |addr| addr.is_ipv6()),
+            vec![(v6a, Duration::ZERO), (v6b, Duration::from_millis(60))]
+        );
+        assert_eq!(dial_schedule(&addrs, true, |_| false), vec![]);
+    }
     #[test]
     fn descriptor_exhaustion_recovers_and_cancels_in_an_isolated_process() {
         const CHILD: &str = "SMARTLB_TEST_FD_PRESSURE_CHILD";
@@ -684,6 +737,33 @@ mod tests {
         assert!(output.status.success(), "{stdout}\n{stderr}");
         assert!(stdout.contains("isolated-emfile-recovery-and-cancellation"));
         assert!(stderr.contains("ev=proxy_accept_resource_pressure"));
+    }
+    #[tokio::test]
+    async fn unavailable_ipv6_does_not_block_an_ipv4_loopback_connection() {
+        let (_dir, network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let iface = network.interfaces().remove(0);
+        network.failed(
+            &iface,
+            "::1",
+            &io::Error::from_raw_os_error(libc::ENETUNREACH),
+        );
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4 = backend.local_addr().unwrap();
+        let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), v4.port());
+        assert!(!network.validate_addr(&iface, v6, false));
+        assert!(network.validate_addr(&iface, v4, false));
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let stream = server
+                .connect_addresses(&iface, &[v6, v4], false)
+                .await
+                .unwrap();
+            samples.push(started.elapsed().as_millis());
+            let (_accepted, _) = backend.accept().await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), v4);
+        }
+        println!("controlled_ipv4_connect_ms={samples:?}");
     }
     #[tokio::test]
     async fn pending_connect_gate_is_cancel_safe_and_releases_after_connect() {
