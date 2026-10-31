@@ -112,10 +112,13 @@ impl DirectionMetrics {
             // adding their individual measured rates. Idle samples teach no
             // maximum capacity, and upload cannot train download or vice versa.
             if self.rate_bytes >= 64 * 1024 {
-                self.set_capacity(
-                    self.rate_bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6,
-                    now,
-                );
+                let observed = self.rate_bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6;
+                // Passive traffic only establishes a lower bound: a quiet app
+                // cannot prove that a previously faster link has slowed down.
+                // Lower explicit download measurements still update capacity.
+                if self.capacity(now).is_none_or(|known| observed > known) {
+                    self.set_capacity(observed, now);
+                }
             }
             self.rate_start = now;
             self.rate_bytes = 0;
@@ -2536,6 +2539,30 @@ mod tests {
         assert!(
             metrics
                 .capacity(start + CAPACITY_TTL + RATE_WINDOW)
+                .is_none()
+        );
+    }
+    #[test]
+    fn light_background_traffic_does_not_erase_measured_download_capacity() {
+        let start = Instant::now();
+        let mut metrics = DirectionMetrics::new(start);
+        metrics.set_capacity(20.0, start);
+        for i in 1..=10 {
+            metrics.record(64 * 1024, start + Duration::from_secs(i * 2));
+        }
+        assert!(metrics.capacity(start + Duration::from_secs(20)).unwrap() >= 19.0);
+    }
+    #[test]
+    fn measured_slow_downloads_reduce_capacity_and_weak_traffic_does_not_extend_its_lifetime() {
+        let start = Instant::now();
+        let mut metrics = DirectionMetrics::new(start);
+        metrics.set_capacity(20.0, start);
+        metrics.set_capacity(2.0, start + Duration::from_secs(1));
+        assert!(metrics.capacity(start + Duration::from_secs(1)).unwrap() < 20.0);
+        metrics.record(64 * 1024, start + Duration::from_secs(200));
+        assert!(
+            metrics
+                .capacity(start + CAPACITY_TTL + Duration::from_secs(2))
                 .is_none()
         );
     }
