@@ -99,6 +99,7 @@ async fn repeated_content_encoding_cannot_hide_an_encoded_representation() {
             output: output.to_string_lossy().into(),
             streams: 2,
             sha256: None,
+            expected_representation: None,
         })
         .await
         .unwrap();

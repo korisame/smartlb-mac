@@ -25,6 +25,16 @@ may legitimately use more than one session. These are loopback fixtures with an
 artificial per-request bottleneck. They do not measure physical multi-line
 throughput or establish an improvement for the user's actual downloads.
 
+An additional isolated diagnostic, `tests/browser_parallel/webkit.zsh`, needs
+macOS with the WebKit extension-controller SDK and a current release daemon.
+It runs a nonpersistent, windowless custom WKWebView and extension against the
+same loopback fixture. The observer passes that fixture's initial response
+ETag and length to the authenticated `/verified-downloads` API; the resulting
+candidate must match exactly and use both logical paths. The temporary engine,
+fixture, extension state and output are removed on exit. It does not install an
+extension in Safari, touch Safari history, or demonstrate browser takeover,
+real network bonding, or a user-visible speed improvement.
+
 For an opt-in Safari feasibility test, run `tests/browser_parallel/safari.zsh`
 on macOS with Safari Remote Automation already enabled, the release daemon and
 downloader built, and Swift/Xcode available. The test opens a Safari Automation

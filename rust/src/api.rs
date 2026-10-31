@@ -101,6 +101,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/status", get(status))
         .route("/healthz", get(healthz))
         .route("/downloads", get(list_downloads).post(start_download))
+        // An older engine has no such route, so callers cannot accidentally
+        // treat an ignored JSON field as a verified representation contract.
+        .route("/verified-downloads", post(start_verified_download))
         .route("/downloads/{id}", get(get_download))
         .route("/downloads/{id}/cancel", post(cancel_download))
         .layer(DefaultBodyLimit::max(8192))
@@ -196,6 +199,26 @@ async fn start_download(
 ) -> Response {
     if !authorized(&headers, &state.token) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.downloads.start(request).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response(),
+    }
+}
+async fn start_verified_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<DownloadRequest>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if request.expected_representation.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"expected representation is required"})),
+        )
+            .into_response();
     }
     match state.downloads.start(request).await {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),

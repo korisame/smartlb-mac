@@ -1,0 +1,8 @@
+{
+  "manifest_version": 2,
+  "name": "SmartLB WebKit Fixture",
+  "version": "1.0",
+  "description": "Isolated loopback-only download metadata fixture.",
+  "permissions": ["webRequest", "nativeMessaging", "http://127.0.0.1/*"],
+  "background": { "scripts": ["background.js"], "persistent": true }
+}

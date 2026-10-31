@@ -40,6 +40,25 @@ pub struct DownloadRequest {
     pub streams: usize,
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Optional identity observed by a trusted caller in the original
+    /// identity-encoded response. Omission preserves the existing API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_representation: Option<ExpectedRepresentation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExpectedRepresentation {
+    pub etag: String,
+    pub length: u64,
+}
+
+impl std::fmt::Debug for ExpectedRepresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpectedRepresentation")
+            .field("etag", &"<redacted>")
+            .field("length", &self.length)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -227,6 +246,11 @@ impl DownloadManager {
             }
             *hash = hash.to_ascii_lowercase();
         }
+        if let Some(expected) = &request.expected_representation
+            && (!is_strong_etag(&expected.etag) || expected.length == 0)
+        {
+            return Err("expected representation needs a nonempty length and strong ETag".into());
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let requested_output = request.output.clone();
         let file_id = id.clone();
@@ -396,6 +420,16 @@ impl DownloadManager {
         output: &Path,
     ) -> Result<String, String> {
         let metadata = self.probe(job, url).await?;
+        if let Some(expected) = &request.expected_representation
+            && (!metadata.ranges
+                || metadata.total != Some(expected.length)
+                || !matches!(&metadata.identity, Identity::Strong(etag) if etag == &expected.etag))
+        {
+            return Err(
+                "original response representation was not confirmed; artifact was not committed"
+                    .into(),
+            );
+        }
         {
             let mut status = job.status.lock().unwrap();
             status.total_bytes = metadata.total.unwrap_or(0);
@@ -1233,6 +1267,15 @@ enum Identity {
     Modified(String),
     None,
 }
+fn is_strong_etag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (2..=1024).contains(&bytes.len())
+        && bytes.first() == Some(&b'"')
+        && bytes.last() == Some(&b'"')
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte))
+}
 impl Identity {
     fn from_response(response: &Response) -> Self {
         if let Some(etag) = header_text(response, header::ETAG)
@@ -1615,6 +1658,7 @@ mod tests {
                     output: output.to_string_lossy().into(),
                     streams: 2,
                     sha256: Some(format!("{:x}", Sha256::digest(&*data))),
+                    expected_representation: None,
                 })
                 .send()
                 .await
@@ -1764,6 +1808,7 @@ mod tests {
                 output: output.to_string_lossy().into(),
                 streams: 2,
                 sha256: Some(format!("{:x}", Sha256::digest(&*payload))),
+                expected_representation: None,
             })
             .await
             .unwrap();
@@ -1822,6 +1867,7 @@ mod tests {
                 output: output.to_string_lossy().into(),
                 streams: 2,
                 sha256: None,
+                expected_representation: None,
             })
             .await
             .unwrap();
@@ -1848,6 +1894,7 @@ mod tests {
                 output: dir.path().join("deadline.bin").to_string_lossy().into(),
                 streams: 1,
                 sha256: None,
+                expected_representation: None,
             })
             .await
             .unwrap();
@@ -1923,6 +1970,7 @@ mod tests {
             output: output.to_string_lossy().into(),
             streams: 1,
             sha256: None,
+            expected_representation: None,
         };
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()

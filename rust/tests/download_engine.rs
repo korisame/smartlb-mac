@@ -1,9 +1,11 @@
 //! All traffic in this suite is explicitly admitted and bound to lo0/loopback.
 use sha2::{Digest, Sha256};
 use smartlb::{
-    download::{DownloadManager, DownloadRequest, JobStatus},
+    api::{ApiState, router},
+    download::{DownloadManager, DownloadRequest, ExpectedRepresentation, JobStatus},
     model::{Interface, NetworkConfig},
     network::Network,
+    telemetry::Telemetry,
 };
 use std::{
     collections::BTreeMap,
@@ -288,6 +290,7 @@ fn request(url: &str, output: &std::path::Path) -> DownloadRequest {
         output: output.to_string_lossy().into(),
         streams: 2,
         sha256: None,
+        expected_representation: None,
     }
 }
 async fn terminal(manager: &DownloadManager, id: &str) -> JobStatus {
@@ -333,6 +336,199 @@ async fn verified_ranges_use_both_paths_and_publish_exact_sha256() {
             .all(|request| request.contains("if-match: \"version-one\""))
     );
     assert!(!manager.cancel(&job.id));
+}
+
+#[tokio::test]
+async fn verified_api_requires_authorization_and_downloads_the_original_representation() {
+    let data = payload();
+    let fixture = Fixture::new(data.clone(), Mode::Normal).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("verified.bin");
+    let network = network(dir.path(), 2);
+    let manager = DownloadManager::new(network.clone());
+    let state = ApiState {
+        network,
+        downloads: manager.clone(),
+        stats: Telemetry::new(),
+        token: Arc::new("test-only-private-token".into()),
+        config_dir: dir.path().into(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut original = request(&fixture.url, &output);
+    original.expected_representation = Some(ExpectedRepresentation {
+        etag: "\"version-one\"".into(),
+        length: data.len() as u64,
+    });
+    let endpoint = format!("{base}/verified-downloads");
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&original)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth("test-only-private-token")
+            .header("Origin", "https://untrusted.test")
+            .json(&original)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth("test-only-private-token")
+            .json(&request(&fixture.url, &output))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    assert!(!output.exists());
+    let response = client
+        .post(&endpoint)
+        .bearer_auth("test-only-private-token")
+        .json(&original)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let job: JobStatus = response.json().await.unwrap();
+    let done = terminal(&manager, &job.id).await;
+    assert_eq!(done.state, "completed", "{:?}", done.error);
+    assert_eq!(done.transfer_mode, "parallel_ranges");
+    assert_eq!(done.sha256, Some(hash(&data)));
+    assert_eq!(std::fs::read(&output).unwrap(), *data);
+    assert!(done.per_interface["fixture0"].completed_bytes > 0);
+    assert!(done.per_interface["fixture1"].completed_bytes > 0);
+    let status = serde_json::to_string(&done).unwrap();
+    assert!(!status.contains("never-log"));
+    assert!(!status.contains("version-one"));
+    assert!(!format!("{:?}", original.expected_representation).contains("version-one"));
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .all(|request| request.contains("if-match: \"version-one\""))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn original_representation_mismatches_never_publish_or_leave_partial_files() {
+    let data = payload();
+    for (mode, etag, length, fails_during_probe) in [
+        (
+            Mode::Normal,
+            "\"different-version\"",
+            data.len() as u64,
+            true,
+        ),
+        (Mode::Normal, "\"version-one\"", data.len() as u64 + 1, true),
+        (Mode::NoRanges, "\"version-one\"", data.len() as u64, true),
+        (Mode::NoIdentity, "\"version-one\"", data.len() as u64, true),
+        (
+            Mode::LastModified,
+            "\"version-one\"",
+            data.len() as u64,
+            true,
+        ),
+        (
+            Mode::ChangedIdentity,
+            "\"version-one\"",
+            data.len() as u64,
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new(data.clone(), mode).await;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("must-not-publish.bin");
+        let manager = DownloadManager::new(network(dir.path(), 2));
+        let mut original = request(&fixture.url, &output);
+        original.expected_representation = Some(ExpectedRepresentation {
+            etag: etag.into(),
+            length,
+        });
+        let job = manager.start(original).await.unwrap();
+        let done = terminal(&manager, &job.id).await;
+        assert_eq!(done.state, "failed");
+        assert!(!output.exists());
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")
+        }));
+        let status = serde_json::to_string(&done).unwrap();
+        assert!(!status.contains("never-log"));
+        assert!(!status.contains("version-one"));
+        if fails_during_probe {
+            assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+            assert!(
+                done.error
+                    .unwrap()
+                    .contains("representation was not confirmed")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_original_validators_are_rejected_before_any_file_or_network_access() {
+    let fixture = Fixture::new(payload(), Mode::Normal).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("must-not-exist.bin");
+    let manager = DownloadManager::new(network(dir.path(), 1));
+    for (etag, length) in [
+        ("W/\"weak\"".to_string(), 1),
+        ("*".to_string(), 1),
+        ("\"space inside\"".to_string(), 1),
+        ("\"two\"quotes\"".to_string(), 1),
+        ("\"newline\ninside\"".to_string(), 1),
+        (format!("\"{}\"", "x".repeat(1023)), 1),
+        ("\"valid\"".to_string(), 0),
+    ] {
+        let mut original = request(&fixture.url, &output);
+        original.expected_representation = Some(ExpectedRepresentation { etag, length });
+        assert!(manager.start(original).await.is_err());
+    }
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    assert!(manager.list().is_empty());
+    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        name.ends_with(".part") || name.ends_with(".bin")
+    }));
+}
+
+#[test]
+fn legacy_request_json_remains_compatible_without_expected_representation() {
+    let request: DownloadRequest =
+        serde_json::from_str(r#"{"url":"https://example.test/file","output":"/tmp/file"}"#)
+            .unwrap();
+    assert!(request.expected_representation.is_none());
+    assert!(
+        !serde_json::to_string(&request)
+            .unwrap()
+            .contains("expected_representation")
+    );
 }
 #[tokio::test]
 async fn one_job_reuses_bound_http_connections_and_releases_the_pool_on_completion() {

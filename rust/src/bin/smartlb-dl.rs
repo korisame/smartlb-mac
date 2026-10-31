@@ -121,6 +121,7 @@ async fn run(args: Args) -> Result<(), String> {
             output: output.to_string_lossy().into(),
             streams,
             sha256: args.sha256,
+            expected_representation: None,
         })
         .send()
         .await
