@@ -490,6 +490,18 @@ impl Network {
             .map(|l| l.iface.clone())
             .collect()
     }
+    pub(crate) fn incarnations(&self) -> Vec<u64> {
+        self.lock()
+            .links
+            .values()
+            .map(|link| link.iface.epoch)
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn replace_interfaces_for_test(&self, interfaces: Vec<Interface>) {
+        assert!(self.config.allow_loopback_tests);
+        self.refresh(interfaces);
+    }
     pub fn strategy(&self) -> String {
         self.lock().strategy.clone()
     }
