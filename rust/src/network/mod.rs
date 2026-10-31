@@ -1508,7 +1508,7 @@ impl Network {
             .get(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
             .is_some_and(|l| {
-                l.family(if addr.is_ipv6() {
+                l.family(if addr.ip().to_canonical().is_ipv6() {
                     Family::V6
                 } else {
                     Family::V4
@@ -1530,10 +1530,13 @@ impl Network {
     }
     pub fn failed(&self, iface: &Interface, dst: &str, error: &io::Error) {
         let now = Instant::now();
-        let family = dst
-            .parse::<IpAddr>()
-            .ok()
-            .map(|ip| if ip.is_ipv6() { Family::V6 } else { Family::V4 });
+        let family = dst.parse::<IpAddr>().ok().map(|ip| {
+            if ip.to_canonical().is_ipv6() {
+                Family::V6
+            } else {
+                Family::V4
+            }
+        });
         let physical_hard = error
             .raw_os_error()
             .is_some_and(|e| [libc::ENETDOWN, libc::ENXIO].contains(&e));
@@ -3872,6 +3875,28 @@ mod tests {
         assert!(n.validate_addr(&fast, "[2606:4700::1111]:443".parse().unwrap(), true));
         n.connected(&fast);
         assert!(!n.validate_addr(&fast, "1.1.1.1:443".parse().unwrap(), true));
+    }
+    #[test]
+    fn mapped_addresses_follow_ipv4_health_and_failure_attribution() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        n.failed(
+            &one,
+            "2001:db8::1",
+            &io::Error::from_raw_os_error(libc::ENETUNREACH),
+        );
+        assert!(n.validate_addr(&one, "[::ffff:192.0.2.1]:443".parse().unwrap(), false));
+        assert!(!n.validate_addr(&one, "[2001:db8::1]:443".parse().unwrap(), false));
+
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        n.failed(
+            &one,
+            "::ffff:192.0.2.1",
+            &io::Error::from_raw_os_error(libc::ENETUNREACH),
+        );
+        assert!(!n.validate_addr(&one, "[::ffff:192.0.2.1]:443".parse().unwrap(), false));
+        assert!(n.validate_addr(&one, "[2001:db8::1]:443".parse().unwrap(), false));
     }
     #[test]
     fn endpoint_error_requests_proof_without_quarantining_path() {

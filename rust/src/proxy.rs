@@ -148,11 +148,43 @@ struct Destination {
     host: String,
     port: u16,
 }
+fn canonical_address(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(addr, |v4| SocketAddr::new(IpAddr::V4(v4), v6.port())),
+        SocketAddr::V4(_) => addr,
+    }
+}
+fn system_dns_answers(addrs: impl IntoIterator<Item = SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<_> = addrs.into_iter().take(16).map(canonical_address).collect();
+    if !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_unspecified()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            dns::Sinkhole,
+        ));
+    }
+    Ok(addrs
+        .into_iter()
+        .filter(|addr| !addr.ip().is_unspecified())
+        .collect())
+}
 fn dial_order(
     addrs: &[SocketAddr],
     prefer_ipv6: bool,
     mut admitted: impl FnMut(SocketAddr) -> bool,
 ) -> Vec<SocketAddr> {
+    // Mapped IPv4 addresses use the IPv4 route, source and health admission.
+    // Canonicalize before choosing a family and avoid racing the same endpoint
+    // twice when both representations were returned.
+    let mut seen = HashSet::new();
+    let addrs: Vec<_> = addrs
+        .iter()
+        .copied()
+        .map(canonical_address)
+        .filter(|addr| seen.insert(*addr))
+        .collect();
     let mut v4 = addrs.iter().filter(|addr| addr.is_ipv4());
     let mut v6 = addrs.iter().filter(|addr| addr.is_ipv6());
     let mut ordered = Vec::new();
@@ -456,7 +488,7 @@ impl Server {
     }
     async fn system_addresses(&self, dst: &Destination) -> io::Result<Vec<SocketAddr>> {
         Ok(if let Ok(ip) = dst.host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, dst.port)]
+            vec![canonical_address(SocketAddr::new(ip, dst.port))]
         } else {
             let limit = if self.stats.dns_degraded() {
                 Duration::from_millis(100)
@@ -469,19 +501,7 @@ impl Server {
             )
             .await
             {
-                Ok(Ok(found)) => {
-                    let addrs: Vec<_> = found.take(16).collect();
-                    if !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_unspecified()) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            dns::Sinkhole,
-                        ));
-                    }
-                    addrs
-                        .into_iter()
-                        .filter(|a| !a.ip().is_unspecified())
-                        .collect()
-                }
+                Ok(Ok(found)) => system_dns_answers(found)?,
                 _ => {
                     self.stats.dns_fallback();
                     Vec::new()
@@ -894,6 +914,29 @@ mod tests {
             vec![v6a, v6b]
         );
         assert!(dial_order(&addrs, true, |_| false).is_empty());
+    }
+    #[test]
+    fn mapped_ipv4_addresses_are_dialed_as_ipv4_and_deduplicated() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:443".parse().unwrap();
+        let v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let v6: SocketAddr = "[::1]:443".parse().unwrap();
+        assert_eq!(
+            dial_order(&[mapped], false, |addr| addr.is_ipv4()),
+            vec![v4]
+        );
+        assert_eq!(dial_order(&[mapped, v4, v6], false, |_| true), vec![v4, v6]);
+    }
+    #[test]
+    fn mapped_unspecified_system_dns_answers_do_not_bypass_sinkholes() {
+        let blocked: SocketAddr = "[::ffff:0.0.0.0]:443".parse().unwrap();
+        let allowed: SocketAddr = "[::ffff:127.0.0.1]:443".parse().unwrap();
+        assert!(dns::is_sinkhole(
+            &system_dns_answers([blocked]).unwrap_err()
+        ));
+        assert_eq!(
+            system_dns_answers([blocked, allowed]).unwrap(),
+            vec!["127.0.0.1:443".parse().unwrap()]
+        );
     }
     #[tokio::test]
     async fn refused_address_starts_next_without_waiting_for_hedge() {
@@ -1706,6 +1749,92 @@ mod tests {
             assert_eq!(snapshot["down_bytes"], expected.len() as u64);
             assert_eq!(snapshot["failures"], 0);
         }
+    }
+    #[tokio::test]
+    async fn mapped_ipv4_socks_request_uses_the_admitted_ipv4_path() {
+        let mut iface = loopback_iface("fixture");
+        iface.ipv6.clear();
+        let (_dir, network, stats, server) = fixture(vec![iface]);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), port);
+        let (mut client, task) = establish(server, mapped, CancellationToken::new()).await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        client.write_all(b"mapped request").await.unwrap();
+        let mut request = [0; 14];
+        upstream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"mapped request");
+        upstream.write_all(b"mapped response").await.unwrap();
+        let mut response = [0; 15];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"mapped response");
+        client.shutdown().await.unwrap();
+        upstream.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stats.snapshot()["successes"], 1);
+        assert!(network.snapshot().iter().all(|path| path.active_flows == 0));
+    }
+    #[tokio::test]
+    async fn mapped_dns_answer_uses_ipv4_after_application_rules() {
+        let mut iface = loopback_iface("fixture");
+        iface.ipv6.clear();
+        let (_dir, network, stats, server) = fixture(vec![iface]);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), port);
+        let (mut client, task) = establish_with_preflight(
+            server,
+            "mapped.example",
+            port,
+            CancellationToken::new(),
+            async { "curl".to_string() },
+            async move { Ok(vec![mapped]) },
+        )
+        .await;
+        let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(1), backend.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        read_ipv4_reply(&mut client, 0).await;
+        client.write_all(b"payload").await.unwrap();
+        let mut payload = [0; 7];
+        upstream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"payload");
+        upstream.write_all(&payload).await.unwrap();
+        let mut echoed = [0; 7];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        client.shutdown().await.unwrap();
+        upstream.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            stats.snapshot()["effective_strategy_counts"]["bandwidth"],
+            1
+        );
+        assert!(network.snapshot().iter().all(|path| path.active_flows == 0));
+    }
+    #[tokio::test]
+    async fn mapped_ipv4_cannot_bypass_ipv4_admission_via_healthy_ipv6() {
+        let mut iface = loopback_iface("fixture");
+        iface.ipv4.clear();
+        let (_dir, network, _stats, server) = fixture(vec![iface]);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = Destination {
+            host: "::ffff:127.0.0.1".into(),
+            port: backend.local_addr().unwrap().port(),
+        };
+        assert!(
+            server
+                .dial(&dst, "balanced", FlowDirection::Unknown, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), backend.accept())
+                .await
+                .is_err()
+        );
+        assert!(network.snapshot().iter().all(|path| path.active_flows == 0));
     }
     #[tokio::test]
     async fn established_relay_survives_last_path_failure_while_new_admission_is_denied() {

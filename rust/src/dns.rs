@@ -520,7 +520,7 @@ fn parse_response(p: &[u8], id: u16, host: &str, qtype: u16) -> io::Result<(Vec<
         if let Some(ip) = ip
             && ((qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()))
         {
-            if ip.is_unspecified() {
+            if ip.to_canonical().is_unspecified() {
                 sinkhole = true;
             } else {
                 ips.push(ip);
@@ -563,6 +563,18 @@ mod tests {
         assert!(is_sinkhole(
             &parse_response(&answer("ad.test", 1, &[0, 0, 0, 0]), 42, "ad.test", 1).unwrap_err()
         ));
+    }
+    #[test]
+    fn mapped_unspecified_ipv4_dns_answer_remains_a_sinkhole() {
+        let mapped_zero = Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets();
+        let error = parse_response(
+            &answer("blocked.test", 28, &mapped_zero),
+            42,
+            "blocked.test",
+            28,
+        )
+        .unwrap_err();
+        assert!(is_sinkhole(&error));
     }
     #[test]
     fn compression_loops_and_truncation_rejected() {
