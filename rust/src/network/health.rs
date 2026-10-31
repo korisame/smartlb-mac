@@ -37,12 +37,14 @@ pub(super) struct FamilyHealth {
     pub phase: Phase,
     pub reason: String,
     pub last_round: u64,
+    invalidated_round: u64,
     pub last_probe_error: String,
     pub last_checked: Option<Instant>,
     pub last_proof: Option<Instant>,
     pub next_probe: Instant,
     event_wake_after: Instant,
     change_during_probe: bool,
+    event_cancel_pending_result: bool,
     pub until: Option<Instant>,
     pub inflight: bool,
     inflight_round: Option<u64>,
@@ -75,12 +77,14 @@ impl FamilyHealth {
             }
             .into(),
             last_round: 0,
+            invalidated_round: 0,
             last_probe_error: String::new(),
             last_checked: fixture.then_some(now),
             last_proof: fixture.then_some(now),
             next_probe: now,
             event_wake_after: now,
             change_during_probe: false,
+            event_cancel_pending_result: false,
             until: None,
             inflight: false,
             inflight_round: None,
@@ -109,12 +113,16 @@ impl FamilyHealth {
         if self.probe_cancel.is_some() {
             // Keep the slot occupied until the cancelled request has actually
             // stopped; the replacement must not overlap its TLS/DNS work.
+            if let Some(round) = self.inflight_round {
+                self.invalidated_round = self.invalidated_round.max(round);
+            }
             self.cancel_probe();
         } else {
             self.inflight = false;
             self.inflight_round = None;
         }
         self.change_during_probe = false;
+        self.event_cancel_pending_result = false;
         self.streak = (self.streak + 1).min(5);
         // Keep recovery evidence strict, but do not wait through exponential
         // quarantine timers before testing whether the connection has returned.
@@ -160,14 +168,30 @@ impl FamilyHealth {
     /// it is never positive health evidence by itself. Coalesce noisy events
     /// per family and never overlap an already running authenticated round.
     pub fn wake_on_network_change(&mut self, now: Instant) -> bool {
-        if self.admitted || self.phase == Phase::Unavailable || now < self.event_wake_after {
+        if self.admitted || self.phase == Phase::Unavailable {
             return false;
         }
         if self.inflight {
-            // The result may describe the path before this change. Let that
-            // round finish, then immediately repeat it if it failed.
+            // The request may be stuck on the pre-change route. Cancel it
+            // once and wait for its task to release the slot before retrying.
+            // Further events cannot cancel the replacement until it produces
+            // an outcome, so a route-notification storm cannot starve proofs.
+            if self.event_cancel_pending_result && now < self.event_wake_after {
+                return false;
+            }
             self.change_during_probe = true;
+            if !self.event_cancel_pending_result && self.probe_cancel.is_some() {
+                self.event_cancel_pending_result = true;
+                self.next_probe = now;
+                if let Some(round) = self.inflight_round {
+                    self.invalidated_round = self.invalidated_round.max(round);
+                }
+                self.cancel_probe();
+            }
             self.event_wake_after = now + Duration::from_secs(1);
+            return false;
+        }
+        if now < self.event_wake_after {
             return false;
         }
         if self.next_probe <= now {
@@ -179,6 +203,16 @@ impl FamilyHealth {
     }
     /// The caller assigns one ID at actual dispatch. Cached, duplicate and old
     /// results can never affect evidence, including failures.
+    pub fn accepts_round(&self, id: u64, total: usize) -> bool {
+        total > 0
+            && id > self.last_round
+            && id > self.invalidated_round
+            && !(self.inflight_round == Some(id)
+                && self
+                    .probe_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled))
+    }
     pub fn observe(
         &mut self,
         id: u64,
@@ -187,9 +221,10 @@ impl FamilyHealth {
         latency_ms: f64,
         now: Instant,
     ) {
-        if total == 0 || id <= self.last_round {
+        if !self.accepts_round(id, total) {
             return;
         }
+        self.event_cancel_pending_result = false;
         self.inflight = false;
         if self.inflight_round == Some(id) {
             self.inflight_round = None;
@@ -408,6 +443,62 @@ mod tests {
         assert_eq!(h.good, 0, "duplicate results cannot become proof");
     }
     #[test]
+    fn a_changed_route_invalidates_one_old_proof_without_starving_the_replacement() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        h.quarantine(t, "failure");
+        let old = CancellationToken::new();
+        h.begin_probe(1, old.clone());
+        h.wake_on_network_change(t + Duration::from_millis(10));
+        assert!(old.is_cancelled());
+        assert!(
+            h.inflight,
+            "the cancelled round retains its slot until it exits"
+        );
+        h.observe(1, 1, 1, 5.0, t + Duration::from_millis(11));
+        assert_eq!(
+            h.good, 0,
+            "a racing success from the cancelled round is stale"
+        );
+        assert_eq!(h.last_round, 0);
+        assert!(!h.usable(t + Duration::from_millis(11), false));
+        h.finish_probe(1);
+        let replacement = CancellationToken::new();
+        h.begin_probe(2, replacement.clone());
+        h.observe(1, 1, 1, 5.0, t + Duration::from_millis(20));
+        assert!(
+            h.inflight,
+            "late cancelled results cannot stop the replacement"
+        );
+        assert_eq!(h.good, 0);
+        for millis in [100, 1200, 2400, 3600] {
+            h.wake_on_network_change(t + Duration::from_millis(millis));
+            assert!(
+                !replacement.is_cancelled(),
+                "events must not starve the replacement"
+            );
+        }
+        h.observe(2, 1, 1, 10.0, t + Duration::from_secs(4));
+        assert_eq!(h.good, 1);
+        let next = CancellationToken::new();
+        h.begin_probe(3, next.clone());
+        h.wake_on_network_change(t + Duration::from_millis(4010));
+        assert!(
+            next.is_cancelled(),
+            "a later independent round can be refreshed"
+        );
+    }
+    #[test]
+    fn route_changes_do_not_cancel_proofs_on_an_admitted_path() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, true, t);
+        let proof = CancellationToken::new();
+        h.begin_probe(1, proof.clone());
+        assert!(!h.wake_on_network_change(t + Duration::from_millis(10)));
+        assert!(!proof.is_cancelled());
+        assert!(h.usable(t + Duration::from_millis(10), true));
+    }
+    #[test]
     fn repeated_failed_recovery_checks_back_off_but_first_check_is_fast() {
         let t = Instant::now();
         let mut h = FamilyHealth::new(true, false, t);
@@ -507,6 +598,22 @@ mod tests {
         h.inflight = true;
         h.observe(11, 1, 1, 20.0, t + Duration::from_secs(9));
         assert!(!h.inflight);
+        assert_eq!(h.good, 1);
+    }
+    #[test]
+    fn a_hard_failure_invalidates_a_cancelled_result_even_after_a_new_probe_starts() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, false, t);
+        let old = CancellationToken::new();
+        h.begin_probe(10, old.clone());
+        h.quarantine(t, "hard local");
+        assert!(old.is_cancelled());
+        h.finish_probe(10);
+        h.begin_probe(11, CancellationToken::new());
+        h.observe(10, 1, 1, 10.0, t + Duration::from_millis(10));
+        assert!(h.inflight);
+        assert_eq!(h.good, 0);
+        h.observe(11, 1, 1, 10.0, t + Duration::from_millis(20));
         assert_eq!(h.good, 1);
     }
     #[test]

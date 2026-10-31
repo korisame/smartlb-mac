@@ -867,7 +867,7 @@ impl Network {
         {
             let was_usable = link.usable(now);
             let h = link.family_mut(family);
-            if round > h.last_round && total > 0 {
+            if h.accepts_round(round, total) {
                 // This field describes the latest accepted independent round,
                 // not a historical failure that survived later fresh proofs.
                 // Duplicate/old/empty rounds cannot erase current diagnostics.
@@ -2537,6 +2537,12 @@ mod tests {
     #[tokio::test]
     async fn network_change_during_failed_probe_triggers_serial_immediate_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
         let affected = n
             .interfaces()
@@ -2581,7 +2587,8 @@ mod tests {
                     async move {
                         let count = active.fetch_add(1, Ordering::SeqCst) + 1;
                         maximum.fetch_max(count, Ordering::SeqCst);
-                        let result = if call == 0 {
+                        let _active = Active(active);
+                        if call == 0 {
                             started.notify_one();
                             finish_first.notified().await;
                             ProbeOutcome::failed("timeout")
@@ -2590,9 +2597,7 @@ mod tests {
                                 Ok(()) => ProbeOutcome::success(10.0),
                                 Err(error) => ProbeOutcome::failed(probe_class(&error)),
                             }
-                        };
-                        active.fetch_sub(1, Ordering::SeqCst);
-                        result
+                        }
                     }
                 },
                 Duration::from_secs(60),
@@ -2618,6 +2623,198 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         assert_eq!(maximum.load(Ordering::SeqCst), 1);
         assert!(server.accepted.load(Ordering::SeqCst) >= 3);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn changed_network_cancels_a_stuck_recovery_probe_without_interrupting_existing_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
+        let held = n
+            .acquire_for("balanced", FlowDirection::Download, &["alternate".into()])
+            .unwrap();
+        let affected = held.iface.clone();
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("affected").unwrap();
+            link.fixture = false;
+            link.v4.quarantine(Instant::now(), "controlled failure");
+            link.v6.phase = Phase::Unavailable;
+            link.v6.admitted = false;
+        }
+        assert!(!n.can_transfer(&affected));
+        assert!(n.can_continue_stream(&affected));
+        let server = TlsFixture::new().await;
+        let client = server.client(true, Duration::from_secs(2));
+        let url = format!("{}/ok", server.url);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let interfaces = n.interfaces();
+        let task = {
+            let calls = calls.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started = started.clone();
+            tokio::spawn(n.clone().run_inner(
+                cancel.clone(),
+                changed.clone(),
+                move || {
+                    let interfaces = interfaces.clone();
+                    async move { Ok(interfaces) }
+                },
+                move |network, iface, family| {
+                    assert_eq!(iface.name, "affected");
+                    assert_eq!(family, Family::V4);
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let active = active.clone();
+                    let maximum = maximum.clone();
+                    let started = started.clone();
+                    let client = client.clone();
+                    let url = url.clone();
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(count, Ordering::SeqCst);
+                        let _active = Active(active);
+                        if call == 0 {
+                            started.notify_one();
+                            std::future::pending::<ProbeOutcome>().await
+                        } else {
+                            match network.fetch_payload(&iface, client, &url, "proof").await {
+                                Ok(()) => ProbeOutcome::success(10.0),
+                                Err(error) => ProbeOutcome::failed(probe_class(&error)),
+                            }
+                        }
+                    }
+                },
+                Duration::from_secs(60),
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        let began = Instant::now();
+        changed.notify_one();
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while !n.can_transfer(&affected) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a pre-change stuck proof delayed recovery");
+        println!(
+            "controlled_event_recovery_ms={:.3}",
+            began.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            maximum.load(Ordering::SeqCst),
+            1,
+            "successive probe rounds must not overlap"
+        );
+        assert!(server.accepted.load(Ordering::SeqCst) >= 3);
+        assert!(n.can_continue_stream(&held.iface));
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn repeated_route_events_do_not_starve_a_recovering_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let (_dir, n) = fixture(vec![iface("affected"), iface("alternate")]);
+        let affected = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "affected")
+            .unwrap();
+        {
+            let mut state = n.lock();
+            let link = state.links.get_mut("affected").unwrap();
+            link.fixture = false;
+            link.v4.quarantine(Instant::now(), "controlled failure");
+            link.v6.phase = Phase::Unavailable;
+            link.v6.admitted = false;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let interfaces = n.interfaces();
+        let task = {
+            let calls = calls.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started = started.clone();
+            tokio::spawn(n.clone().run_inner(
+                cancel.clone(),
+                changed.clone(),
+                move || {
+                    let interfaces = interfaces.clone();
+                    async move { Ok(interfaces) }
+                },
+                move |_, _, _| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let active = active.clone();
+                    let maximum = maximum.clone();
+                    let started = started.clone();
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(count, Ordering::SeqCst);
+                        let _active = Active(active);
+                        if call == 0 {
+                            started.notify_one();
+                            std::future::pending::<ProbeOutcome>().await
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            ProbeOutcome::success(10.0)
+                        }
+                    }
+                },
+                Duration::from_secs(60),
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        changed.notify_one();
+        let events = tokio::spawn(async move {
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                changed.notify_one();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !n.can_transfer(&affected) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("route-event bursts starved healthy independent proofs");
+        assert!(calls.load(Ordering::SeqCst) >= 4);
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        events.await.unwrap();
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
