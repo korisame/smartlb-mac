@@ -9,6 +9,9 @@ use std::{
 };
 use tokio::process::Command;
 
+#[cfg(target_os = "macos")]
+mod mac_classifier;
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Rule {
     #[serde(default)]
@@ -170,6 +173,52 @@ async fn lsof_port(port: u16) -> std::io::Result<std::process::Output> {
     command.arg(format!("-iTCP:{port}"));
     command.kill_on_drop(true).output().await
 }
+async fn lsof_snapshot(
+    peer: SocketAddr,
+    listener: SocketAddr,
+) -> std::io::Result<HashMap<Flow, String>> {
+    let out = lsof_port(listener.port()).await?;
+    let out = if out.stdout.is_empty() || out.stdout.len() > 2 * 1024 * 1024 {
+        lsof_port(peer.port()).await?
+    } else {
+        out
+    };
+    if out.stdout.len() > 2 * 1024 * 1024 {
+        return Ok(HashMap::new());
+    }
+    Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(target_os = "macos")]
+async fn hedged_snapshot<F, S>(
+    key: Flow,
+    fast: F,
+    slow: S,
+    delay: Duration,
+) -> std::io::Result<HashMap<Flow, String>>
+where
+    F: std::future::Future<Output = std::io::Result<HashMap<Flow, String>>>,
+    S: std::future::Future<Output = std::io::Result<HashMap<Flow, String>>>,
+{
+    tokio::pin!(fast, slow);
+    let early = tokio::select! {
+        result = &mut fast => Some(result),
+        _ = tokio::time::sleep(delay) => None,
+    };
+    if let Some(result) = early {
+        return match result {
+            Ok(flows) if flows.contains_key(&key) => Ok(flows),
+            _ => slow.await,
+        };
+    }
+    tokio::select! {
+        result = &mut fast => match result {
+            Ok(flows) if flows.contains_key(&key) => Ok(flows),
+            _ => slow.await,
+        },
+        result = &mut slow => result,
+    }
+}
 impl Classifier {
     pub async fn process(&self, peer: SocketAddr, listener: SocketAddr) -> String {
         let key = (peer, listener);
@@ -196,24 +245,30 @@ impl Classifier {
             }
             expired
         };
-        // Every client in a burst shares the listener port. One snapshot can
-        // classify all of them while the complete socket pair remains the key.
-        // Retain a narrow lookup when that snapshot is empty or oversized.
-        // The common deadline covers both calls, and kill_on_drop terminates a
-        // stalled child when this timeout fires.
-        let out = tokio::time::timeout(Duration::from_millis(300), async {
-            let out = lsof_port(listener.port()).await?;
-            if out.stdout.is_empty() || out.stdout.len() > 2 * 1024 * 1024 {
-                lsof_port(peer.port()).await
-            } else {
-                Ok(out)
+        // Every client in a burst shares the listener port. On macOS, try a
+        // bounded TCP snapshot and independently verify each candidate's full
+        // socket pair through libproc. Any uncertainty falls back to lsof.
+        // A slow fast-path gets a short head start before lsof starts in
+        // parallel. The common deadline covers both; dropped children are killed.
+        let flows = tokio::time::timeout(Duration::from_millis(300), async {
+            #[cfg(target_os = "macos")]
+            {
+                hedged_snapshot(
+                    key,
+                    mac_classifier::snapshot(listener),
+                    lsof_snapshot(peer, listener),
+                    Duration::from_millis(25),
+                )
+                .await
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                lsof_snapshot(peer, listener).await
             }
         })
         .await;
-        let flows = match out {
-            Ok(Ok(out)) if out.stdout.len() <= 2 * 1024 * 1024 => {
-                parse_lsof(&String::from_utf8_lossy(&out.stdout))
-            }
+        let flows = match flows {
+            Ok(Ok(flows)) => flows,
             _ => HashMap::new(),
         };
         let answer = flows.get(&key).cloned().unwrap_or_default();
@@ -233,6 +288,146 @@ impl Classifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn slow_or_incomplete_native_lookup_keeps_the_lsof_fallback_available() {
+        let key = (
+            "127.0.0.1:40001".parse().unwrap(),
+            "127.0.0.1:1080".parse().unwrap(),
+        );
+        let expected = HashMap::from([(key, "nc".to_string())]);
+        let fallback = tokio::time::timeout(
+            Duration::from_secs(1),
+            hedged_snapshot(
+                key,
+                std::future::pending(),
+                async { Ok(expected.clone()) },
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fallback, expected);
+        let missing = tokio::time::timeout(
+            Duration::from_millis(200),
+            hedged_snapshot(
+                key,
+                async { Ok(HashMap::new()) },
+                async { Ok(expected.clone()) },
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(missing, expected);
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            hedged_snapshot(
+                key,
+                async { Ok(expected.clone()) },
+                std::future::pending(),
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, expected);
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn classifier_attributes_sequential_real_clients() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let classifier = Classifier::default();
+        let mut times = Vec::new();
+        for _ in 0..12 {
+            let mut child = Command::new("/usr/bin/nc")
+                .args(["127.0.0.1", &address.port().to_string()])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (server, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let start = Instant::now();
+            let name = classifier.process(peer, address).await;
+            times.push(start.elapsed().as_micros());
+            assert_eq!(name, "nc", "the live socket must be assigned to its owner");
+            child.kill().await.unwrap();
+            let _ = child.wait().await;
+            drop(server);
+        }
+        times.sort_unstable();
+        println!(
+            "12 sequential local clients: median_us={}",
+            (times[5] + times[6]) / 2
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn long_names_fall_back_to_the_existing_complete_socket_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir
+            .path()
+            .join("smartlb-guard-very-long-process-name-fixture");
+        std::fs::copy(std::env::current_exe().unwrap(), &command).unwrap();
+        // Warm the OS's first-launch executable validation outside the socket deadline.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                Command::new(&command)
+                    .arg("--list")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut child = Command::new(&command)
+            .args([
+                "--exact",
+                "proxy::tests::loopback_probe_fixture_client_process",
+                "--nocapture",
+            ])
+            .env("SMARTLB_TEST_PROBE_ADDRESS", address.to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (server, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let lsof = lsof_port(address.port()).await.unwrap();
+        let expected = parse_lsof(&String::from_utf8_lossy(&lsof.stdout))
+            .remove(&(peer, address))
+            .expect("fixture must be visible to lsof");
+        assert!(expected.starts_with("smartlb-guard"));
+        assert_eq!(
+            expected.len(),
+            31,
+            "fixture must exercise truncated-name fallback"
+        );
+        assert_eq!(Classifier::default().process(peer, address).await, expected);
+        child.kill().await.unwrap();
+        let _ = child.wait().await;
+        drop(server);
+    }
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn classifier_batches_new_flows_without_mixing_apps() {
