@@ -10,6 +10,7 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
+    collections::HashSet,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -19,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -385,7 +386,11 @@ impl Server {
         let primary_name = primary.iface.name.clone();
         excluded.push(primary_name.clone());
         let mut pending = FuturesUnordered::new();
-        pending.push(self.attempt(primary, dst, &system, bulk));
+        // A scoped DNS result may start the next proven path while the first
+        // path retries its addresses. Keep explicit DNS sinkholes authoritative.
+        let (early_failure, mut early_failures) = mpsc::channel(8);
+        let mut finished_failures = HashSet::new();
+        pending.push(self.attempt(primary, dst, &system, bulk, early_failure.clone()));
         let mut primary_failed = false;
         let mut last = io::Error::new(io::ErrorKind::NotConnected, "no usable network path");
         let mut exhausted = false;
@@ -403,6 +408,7 @@ impl Server {
         loop {
             let mut advance = false;
             tokio::select! {
+                biased;
                 result = pending.next(), if !pending.is_empty() => {
                     if let Some((lease,result)) = result {
                         match result {
@@ -413,10 +419,17 @@ impl Server {
                             Err(e) => {
                                 if dns::is_sinkhole(&e) {return Err(e);}
                                 if lease.iface.name==primary_name {primary_failed=true;}
-                                last=e;advance=true;
+                                finished_failures.insert(lease.iface.name.clone());
+                                advance=true;
+                                last=e;
                             }
                         }
                     }
+                },
+                Some(name) = early_failures.recv(), if !exhausted => {
+                    // A result can win the select before its queued signal.
+                    // Do not advance a second time for that stale message.
+                    advance = !finished_failures.contains(&name);
                 },
                 _ = hedge.tick(), if !exhausted => {advance=true;}
             }
@@ -424,7 +437,7 @@ impl Server {
                 if excluded.len() < 8 {
                     if let Some(next) = self.network.acquire_for(strategy, direction, &excluded) {
                         excluded.push(next.iface.name.clone());
-                        pending.push(self.attempt(next, dst, &system, bulk));
+                        pending.push(self.attempt(next, dst, &system, bulk, early_failure.clone()));
                     } else {
                         exhausted = true;
                     }
@@ -443,6 +456,7 @@ impl Server {
         dst: &Destination,
         system: &[SocketAddr],
         bulk: bool,
+        early_failure: mpsc::Sender<String>,
     ) -> (PathLease, io::Result<TcpStream>) {
         let mut result = self.connect_addresses(&lease.iface, system, bulk).await;
         if result.is_err() && dst.host.parse::<IpAddr>().is_err() {
@@ -455,7 +469,10 @@ impl Server {
             )
             .await
             {
-                Ok(addrs) => self.connect_addresses(&lease.iface, &addrs, bulk).await,
+                Ok(addrs) => {
+                    let _ = early_failure.try_send(lease.iface.name.clone());
+                    self.connect_addresses(&lease.iface, &addrs, bulk).await
+                }
                 Err(e) => {
                     if !dns::is_sinkhole(&e) {
                         self.network.failed(&lease.iface, &dst.host, &e);
@@ -1179,6 +1196,277 @@ mod tests {
         assert_eq!(snapshot["successes"], 1);
         assert_eq!(snapshot["failures"], 0);
         assert!(network.snapshot().iter().all(|s| s.active_flows == 0));
+    }
+    #[cfg(target_os = "macos")]
+    fn unassigned_loopback_alias() -> Option<Ipv4Addr> {
+        (2..=254).find_map(|n| {
+            let ip = Ipv4Addr::new(127, 0, 0, n);
+            match std::net::TcpListener::bind((ip, 0)) {
+                Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => Some(ip),
+                _ => None,
+            }
+        })
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn scoped_retry_does_not_hold_up_a_healthy_alternate() {
+        let Some(absent) = unassigned_loopback_alias() else {
+            return; // This Mac has no unassigned loopback alias to simulate a failed source.
+        };
+        let mut elapsed = Vec::new();
+        for _ in 0..3 {
+            let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dns_address = dns.local_addr().unwrap();
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = backend.local_addr().unwrap().port();
+            let responder = tokio::spawn(async move {
+                let mut query = [0u8; 512];
+                let (first_len, first_peer) = dns.recv_from(&mut query).await.unwrap();
+                let first = (query[..first_len].to_vec(), first_peer);
+
+                // The system's first ::1 attempt has already failed. Once
+                // scoped DNS begins, fill a new IPv6 listener's accept queue
+                // so a retry hangs, while IPv4 on the other path remains open.
+                let hold = socket2::Socket::new(
+                    socket2::Domain::IPV6,
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )
+                .unwrap();
+                hold.set_only_v6(true).unwrap();
+                hold.bind(&SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port).into())
+                    .unwrap();
+                hold.listen(1).unwrap();
+                let mut queued = Vec::new();
+                let mut saturated = false;
+                for _ in 0..256 {
+                    match tokio::time::timeout(
+                        Duration::from_millis(50),
+                        TcpStream::connect(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => queued.push(stream),
+                        Err(_) => {
+                            saturated = true;
+                            break;
+                        }
+                        Ok(Err(error)) => panic!("loopback queue setup failed: {error}"),
+                    }
+                }
+                assert!(saturated);
+                let _resources = (hold, queued);
+                let mut first = Some(first);
+                loop {
+                    let (query, peer) = if let Some(first) = first.take() {
+                        first
+                    } else {
+                        let (n, peer) = dns.recv_from(&mut query).await.unwrap();
+                        (query[..n].to_vec(), peer)
+                    };
+                    if query.len() < 16 {
+                        continue;
+                    }
+                    let mut answer = query.clone();
+                    answer[2] = 0x81;
+                    answer[3] = 0x80;
+                    if query[query.len() - 4..query.len() - 2] == [0, 28] {
+                        answer[7] = 1;
+                        answer.extend_from_slice(&[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 30, 0, 16]);
+                        answer.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+                    }
+                    dns.send_to(&answer, peer).await.unwrap();
+                }
+            });
+            let mut good = loopback_iface("good");
+            good.ipv6.clear();
+            let mut bad = loopback_iface("z-bad");
+            bad.ipv4 = absent.to_string();
+            bad.dns = vec![dns_address.to_string()];
+            let (_dir, network, stats, server) = fixture(vec![good, bad]);
+            let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut old_client = TcpStream::connect(client_listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut relay_client, _) = client_listener.accept().await.unwrap();
+            let old_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut relay_upstream = TcpStream::connect(old_backend.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut old_upstream, _) = old_backend.accept().await.unwrap();
+            let old_lease = network
+                .acquire_for("balanced", FlowDirection::Unknown, &["z-bad".into()])
+                .unwrap();
+            let old_iface = old_lease.iface.clone();
+            let old_network = network.clone();
+            let cancel = CancellationToken::new();
+            let old_cancel = cancel.clone();
+            let existing_relay = tokio::spawn(async move {
+                let _lease = old_lease;
+                relay(
+                    &mut relay_client,
+                    &mut relay_upstream,
+                    &old_iface,
+                    &old_network,
+                    &stats,
+                    false,
+                    None,
+                    old_cancel,
+                )
+                .await
+            });
+            old_client.write_all(b"before").await.unwrap();
+            let mut before = [0; 6];
+            old_upstream.read_exact(&mut before).await.unwrap();
+            assert_eq!(&before, b"before");
+            let destination = Destination {
+                host: "localhost".into(),
+                port,
+            };
+            let started = Instant::now();
+            let (mut stream, lease, outcome) = tokio::time::timeout(
+                Duration::from_millis(650),
+                server.dial(&destination, "balanced", FlowDirection::Unknown, false),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            elapsed.push(started.elapsed().as_millis());
+            assert_eq!(lease.iface.name, "good");
+            assert!(matches!(outcome, Outcome::HedgeWin));
+            let (mut accepted, _) = backend.accept().await.unwrap();
+            stream.write_all(b"SmartLB failover").await.unwrap();
+            let mut payload = [0; 16];
+            accepted.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"SmartLB failover");
+            accepted.write_all(&payload).await.unwrap();
+            let mut echoed = [0; 16];
+            stream.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, payload);
+            drop((stream, accepted, lease));
+            old_upstream.write_all(b"after").await.unwrap();
+            let mut after = [0; 5];
+            old_client.read_exact(&mut after).await.unwrap();
+            assert_eq!(&after, b"after");
+            cancel.cancel();
+            existing_relay.await.unwrap().unwrap();
+            assert!(network.snapshot().iter().all(|s| s.active_flows == 0));
+            responder.abort();
+            let _ = responder.await;
+        }
+        println!("controlled_failover_ms={elapsed:?}");
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn scoped_sinkhole_blocks_before_a_healthy_alternate_is_attempted() {
+        let Some(absent) = unassigned_loopback_alias() else {
+            return;
+        };
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            loop {
+                let mut query = [0u8; 512];
+                let (n, peer) = dns.recv_from(&mut query).await.unwrap();
+                if n < 16 || query[n - 4..n - 2] != [0, 1] {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                let mut answer = query[..n].to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 0, 0, 0, 0]);
+                dns.send_to(&answer, peer).await.unwrap();
+                break;
+            }
+        });
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut good = loopback_iface("good");
+        good.ipv6.clear();
+        let mut bad = loopback_iface("z-bad");
+        bad.ipv4 = absent.to_string();
+        bad.dns = vec![dns_address.to_string()];
+        let (_dir, network, _stats, server) = fixture(vec![good, bad]);
+        let destination = Destination {
+            host: "localhost".into(),
+            port: backend.local_addr().unwrap().port(),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            server.dial(&destination, "balanced", FlowDirection::Unknown, false),
+        )
+        .await
+        .unwrap();
+        match result {
+            Err(error) => assert!(dns::is_sinkhole(&error)),
+            Ok(_) => panic!("scoped DNS sinkhole was bypassed"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), backend.accept())
+                .await
+                .is_err()
+        );
+        assert!(network.snapshot().iter().all(|s| s.active_flows == 0));
+        responder.await.unwrap();
+    }
+    #[tokio::test]
+    async fn early_failure_keeps_scoped_dns_fallback_and_sinkhole_protection() {
+        for (host, ip, blocked) in [
+            ("smartlb-valid.local", [127, 0, 0, 1], false),
+            ("smartlb-blocked.local", [0, 0, 0, 0], true),
+        ] {
+            let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dns_address = dns.local_addr().unwrap();
+            let responder = tokio::spawn(async move {
+                loop {
+                    let mut query = [0u8; 512];
+                    let (n, peer) = dns.recv_from(&mut query).await.unwrap();
+                    if n < 16 || query[n - 4..n - 2] != [0, 1] {
+                        continue;
+                    }
+                    let mut answer = query[..n].to_vec();
+                    answer[2] = 0x81;
+                    answer[3] = 0x80;
+                    answer[7] = 1;
+                    answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+                    answer.extend_from_slice(&ip);
+                    dns.send_to(&answer, peer).await.unwrap();
+                }
+            });
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut iface = loopback_iface("fixture");
+            iface.ipv6.clear();
+            iface.dns = vec![dns_address.to_string()];
+            let (_dir, network, _stats, server) = fixture(vec![iface]);
+            let lease = network
+                .acquire_for("balanced", FlowDirection::Unknown, &[])
+                .unwrap();
+            let destination = Destination {
+                host: host.into(),
+                port: backend.local_addr().unwrap().port(),
+            };
+            let (tx, mut rx) = mpsc::channel(8);
+            let (lease, result) = tokio::time::timeout(
+                Duration::from_secs(2),
+                server.attempt(lease, &destination, &[], false, tx),
+            )
+            .await
+            .unwrap();
+            if blocked {
+                assert!(rx.try_recv().is_err());
+                assert!(dns::is_sinkhole(&result.unwrap_err()));
+            } else {
+                assert_eq!(rx.try_recv().unwrap(), "fixture");
+                let stream = result.unwrap();
+                let (accepted, _) = backend.accept().await.unwrap();
+                drop((stream, accepted));
+            }
+            drop(lease);
+            assert!(network.snapshot().iter().all(|s| s.active_flows == 0));
+            responder.abort();
+            let _ = responder.await;
+        }
     }
     #[tokio::test]
     async fn cancellation_closes_idle_relay_without_path_failure() {
