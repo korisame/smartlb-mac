@@ -95,6 +95,7 @@ impl Snapshot {
 }
 pub enum Request {
     Evaluate,
+    RecheckNetworks,
     Toggle {
         enable: bool,
         retry_now: bool,
@@ -431,7 +432,7 @@ async fn evaluate(paths: &Paths, client: &reqwest::Client, h: &mut History) -> S
         message: h.snapshot.message.take(),
     }
 }
-async fn download_request(
+async fn api_request(
     paths: &Paths,
     client: &reqwest::Client,
     path: &str,
@@ -463,7 +464,7 @@ async fn download_request(
     Ok(data)
 }
 async fn jobs(paths: &Paths, client: &reqwest::Client) -> Result<Vec<DownloadJob>, String> {
-    let value = download_request(paths, client, "/downloads", None).await?;
+    let value = api_request(paths, client, "/downloads", None).await?;
     let mut jobs: Vec<DownloadJob> = serde_json::from_value(value).map_err(|e| e.to_string())?;
     jobs.reverse();
     Ok(jobs)
@@ -488,6 +489,16 @@ pub fn start(paths: Paths) -> Worker {
                 let mut history = History::default();
                 while let Ok(request) = requests.recv() {
                     match request {
+                        Request::RecheckNetworks => {
+                            let result = api_request(&paths, &client, "/networks/recheck", Some(json!({}))).await;
+                            history.snapshot.message = Some(match result {
+                                Ok(_) => "Nuova verifica richiesta. Le reti rientrano dopo la prova Internet.".into(),
+                                Err(error) => format!("Verifica non avviata: {error}"),
+                            });
+                            let snapshot = evaluate(&paths, &client, &mut history).await;
+                            history.snapshot = snapshot.clone();
+                            let _ = events.send(Event::Snapshot { snapshot: Box::new(snapshot), manual: true });
+                        }
                         Request::Evaluate => {
                             let snapshot = evaluate(&paths, &client, &mut history).await;
                             history.snapshot = snapshot.clone();
@@ -573,7 +584,7 @@ pub fn start(paths: Paths) -> Worker {
                                 if !hash.trim().is_empty() {
                                     payload["sha256"] = json!(hash.trim());
                                 }
-                                download_request(&paths, &client, "/downloads", Some(payload))
+                                api_request(&paths, &client, "/downloads", Some(payload))
                                     .await?;
                                 jobs(&paths, &client).await
                             }
@@ -582,7 +593,7 @@ pub fn start(paths: Paths) -> Worker {
                         }
                         Request::Cancel(id) => {
                             let result = async {
-                                download_request(
+                                api_request(
                                     &paths,
                                     &client,
                                     &format!("/downloads/{id}/cancel"),

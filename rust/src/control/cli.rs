@@ -75,11 +75,53 @@ async fn enough_verified_paths() -> bool {
     };
     sufficient_verified_paths(&value)
 }
+
+async fn recheck_networks(addr: &str) -> i32 {
+    // The private token must never follow a user-supplied remote address or a
+    // redirect. The command only talks to the local authenticated engine API.
+    let endpoint: std::net::SocketAddr = match addr.parse::<std::net::SocketAddr>() {
+        Ok(value) if value.ip().is_loopback() => value,
+        _ => return fail("recheck-networks richiede un indirizzo numerico loopback"),
+    };
+    let result = async {
+        let token =
+            tokio::fs::read_to_string(super::proxyctl::default_dir().join("api-token")).await?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_built_in_native_certs(false)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(std::io::Error::other)?;
+        let response = client
+            .post(format!("http://{endpoint}/networks/recheck"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .map_err(std::io::Error::other)?;
+        if response.status() != reqwest::StatusCode::ACCEPTED {
+            return Err(std::io::Error::other(format!(
+                "verifica non avviata: HTTP {}",
+                response.status()
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            println!("Nuova verifica richiesta; disponibilità Internet ancora da verificare.");
+            0
+        }
+        Err(error) => fail(error),
+    }
+}
 fn fail(message: impl std::fmt::Display) -> i32 {
     eprintln!("errore: {message}");
     1
 }
 pub fn help() {
+    println!("  recheck-networks   Rileggi le reti e riprova Internet senza forzare lo sblocco\n");
     println!(
         "smartlbctl [comando]\n\nSenza comando: tabella stato live\n\n  sysproxy-on       Attiva SOCKS5 di sistema (solo se il daemon e' vivo)\n  sysproxy-off      Disattiva il proxy di sistema\n  sysproxy-status   Stato proxy per ogni rete\n  proxy-state       Stato del coordinatore in JSON\n  check-connectivity [--route socks|direct]  Prova payload HTTPS, sola lettura\n  proxy-pref        Preferenza persistente: automatic|on|off\n  captive           Helper captive portal (spegne proxy + apre login)\n  panic             Kill switch: ripristina internet a default\n  help              Questo help\n\nOpzioni sysproxy-on/off:\n  --mode manual|auto|safety\n  --generation N\n  --reason TESTO\n  --force (solo manual)\n\nUscita: 0 fatto, 3 rifiutato, 1 errore"
     );
@@ -227,6 +269,12 @@ pub async fn run(mut args: Vec<String>) -> i32 {
     let rest = &args[1..];
     let ctl = Controller::default();
     match command.as_str() {
+        "recheck-networks" => {
+            if !rest.is_empty() {
+                return fail("uso: smartlbctl recheck-networks");
+            }
+            recheck_networks(&addr).await
+        }
         "help" | "-h" | "--help" => {
             help();
             0

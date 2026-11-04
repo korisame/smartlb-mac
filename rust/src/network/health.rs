@@ -153,12 +153,12 @@ impl FamilyHealth {
             cancel.cancel();
         }
     }
-    /// No alternate path exists: keep monitoring, but do not quarantine the
-    /// user's last interface. An unproven path is still not admitted to SOCKS.
+    /// No proven Internet alternative exists: keep monitoring without
+    /// quarantine. An unproven path is still not admitted to SOCKS.
     pub fn protect_last_path(&mut self, now: Instant) {
         if self.phase == Phase::Quarantined {
             self.phase = Phase::Suspect;
-            self.reason = "only connection; monitoring without quarantine".into();
+            self.reason = "no proven Internet alternative; monitoring without quarantine".into();
             self.until = None;
             self.next_probe = now;
             self.bad = 0;

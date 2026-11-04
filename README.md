@@ -35,6 +35,10 @@ Use the [complete migration and rollback contract](docs/all-rust.md) before acti
 
 WAN quarantine preserves direct access to connected local networks, including diagnostic Ethernet adapters. The privileged helper prevents a failed WAN path from becoming the default without requiring local applications to bind their sockets. An Internet probe failure therefore does not establish that a local device is unreachable. Updating this behavior requires installing the rebuilt privileged helper, not just restarting the menu app.
 
+The menu's **Riprova reti** action and `smartlbctl recheck-networks` request fresh interface discovery and the existing authenticated recovery checks. They preserve active streams, quotas and health requirements; a click never declares a failed path healthy. Repeated requests are coalesced. The local API requires its private token and rejects cross-site mutations. **Internet escluso** describes exclusion from Internet distribution, not a disconnected Wi-Fi radio or blocked local subnet.
+
+When an Internet fallback disappears, its proof expires or its data quota is reached, a connected diagnostic LAN no longer delays the remaining path's return to monitoring. This does not admit unproven Internet traffic.
+
 ```sh
 smartlbctl check-connectivity --route socks
 smartlbctl check-connectivity --route direct

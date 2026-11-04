@@ -142,6 +142,8 @@ pub struct Network {
     config: NetworkConfig,
     state: Mutex<State>,
     admission_changes: tokio::sync::watch::Sender<()>,
+    manual_recheck: tokio::sync::Notify,
+    last_manual_recheck: Mutex<Option<Instant>>,
     persist_lock: Mutex<()>,
     proof_clients: Mutex<BTreeMap<ProofClientKey, CachedProofClient>>,
     // Hold the exclusive usage owner lock throughout this engine's lifetime.
@@ -439,6 +441,8 @@ impl Network {
             }),
             config,
             admission_changes: tokio::sync::watch::Sender::new(()),
+            manual_recheck: tokio::sync::Notify::new(),
+            last_manual_recheck: Mutex::new(None),
             persist_lock: Mutex::new(()),
             proof_clients: Mutex::new(BTreeMap::new()),
             _usage_lock: usage_lock,
@@ -466,6 +470,22 @@ impl Network {
     }
     pub fn config_dir(&self) -> &Path {
         &self.config.config_dir
+    }
+    /// Queue fresh interface discovery and the ordinary recovery checks. This
+    /// is not health evidence: never clear quarantine, change an epoch, cancel
+    /// an established stream or bypass quota/admission because of a UI click.
+    pub fn request_recheck(&self) -> bool {
+        let mut last = self
+            .last_manual_recheck
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1)) {
+            return false;
+        }
+        *last = Some(now);
+        self.manual_recheck.notify_one();
+        true
     }
     #[cfg(test)]
     pub(crate) fn set_fixture_admitted(&self, name: &str, admitted: bool) -> bool {
@@ -744,6 +764,7 @@ impl Network {
                 Some(result)=discoveries.join_next(),if !discoveries.is_empty()=>result.unwrap_or(false),
                 _=discovery.tick()=>{discovery_requested=true; false}
                 _=changed.notified()=>{discovery_requested=true; change_requested=true; false}
+                _=self.manual_recheck.notified()=>{discovery_requested=true; change_requested=true; false}
             };
             if dispatch {
                 let now = Instant::now();
@@ -1862,13 +1883,6 @@ fn direction_weight(link: &Link, strategy: &str, direction: FlowDirection, now: 
     }) * reliability
 }
 fn refresh_standby(state: &mut State, now: Instant) {
-    // A previously quarantined link may become the only remaining interface
-    // when another interface disappears, without a new probe result arriving.
-    if state.links.len() == 1 {
-        let link = state.links.values_mut().next().unwrap();
-        link.v4.protect_last_path(now);
-        link.v6.protect_last_path(now);
-    }
     let healthy: Vec<_> = state
         .links
         .values()
@@ -1883,6 +1897,19 @@ fn refresh_standby(state: &mut State, now: Instant) {
             )
         })
         .collect();
+    // A diagnostic LAN is not an Internet fallback. Reconcile immediately
+    // when a proven alternate disappears, expires or reaches its quota,
+    // without waiting for another probe result from the quarantined link.
+    // This changes monitoring only: protect_last_path never grants admission.
+    for link in state.links.values_mut() {
+        if !healthy
+            .iter()
+            .any(|(name, _, _, _)| *name != link.iface.name)
+        {
+            link.v4.protect_last_path(now);
+            link.v6.protect_last_path(now);
+        }
+    }
     let best = healthy
         .iter()
         .map(|(_, rtt, _, _)| *rtt)
@@ -2506,7 +2533,16 @@ mod tests {
                 Duration::from_secs(60),
             ))
         };
-        changed.notify_one();
+        // Exercise the same entry point used by the authenticated API/UI.
+        assert!(n.request_recheck());
+        for _ in 0..20 {
+            assert!(!n.request_recheck(), "coalesce repeated clicks");
+        }
+        assert!(!n.can_transfer(&affected), "a click is not Internet proof");
+        assert!(
+            n.can_continue_stream(&affected),
+            "recheck preserves existing streams"
+        );
         tokio::time::timeout(Duration::from_millis(2500), async {
             loop {
                 if n.can_transfer(&affected) {
@@ -4090,6 +4126,65 @@ mod tests {
             n.acquire_for("balanced", FlowDirection::Unknown, &[])
                 .is_none()
         );
+    }
+    #[test]
+    fn diagnostic_lan_does_not_count_as_a_proven_internet_alternative() {
+        for loss in ["removed", "expired", "quota"] {
+            let (_dir, n) = fixture(vec![iface("wifi"), iface("tether"), iface("diagnostic")]);
+            let wifi = n
+                .interfaces()
+                .into_iter()
+                .find(|i| i.name == "wifi")
+                .unwrap();
+            {
+                let mut state = n.lock();
+                let local = state.links.get_mut("diagnostic").unwrap();
+                local.v4 = FamilyHealth::new(true, false, Instant::now());
+                local.v6 = FamilyHealth::new(false, false, Instant::now());
+                local.fixture = false;
+            }
+            n.failed(
+                &wifi,
+                "example.invalid",
+                &io::Error::from_raw_os_error(libc::ENETDOWN),
+            );
+            assert_eq!(n.lock().links["wifi"].v4.phase, Phase::Quarantined);
+            let old_proof = n.lock().links["wifi"].v4.last_proof;
+            {
+                let mut state = n.lock();
+                match loss {
+                    "removed" => {
+                        state.links.remove("tether");
+                    }
+                    "expired" => {
+                        let tether = state.links.get_mut("tether").unwrap();
+                        tether.fixture = false;
+                        tether.v4.last_proof = Some(
+                            Instant::now()
+                                - crate::model::HEALTH_PROOF_FRESHNESS
+                                - Duration::from_secs(1),
+                        );
+                        tether.v6.last_proof = tether.v4.last_proof;
+                    }
+                    "quota" => {
+                        state.budget.caps.insert("tether".into(), 1);
+                        state.budget.add("tether", 1);
+                    }
+                    _ => unreachable!(),
+                }
+                refresh_standby(&mut state, Instant::now());
+                let link = &state.links["wifi"];
+                assert_eq!(link.v4.phase, Phase::Suspect, "{loss}");
+                assert_eq!(link.v4.last_proof, old_proof, "no fabricated proof");
+                assert_eq!(link.iface.epoch, wifi.epoch, "no forced reconnect");
+            }
+            assert!(!n.can_transfer(&wifi), "{loss}: no unproven traffic");
+            assert!(
+                n.acquire_for("balanced", FlowDirection::Unknown, &[])
+                    .is_none(),
+                "{loss}: quota and proof gates remain"
+            );
+        }
     }
     #[test]
     fn hard_failure_quarantines_one_of_two_without_cutting_existing_stream() {

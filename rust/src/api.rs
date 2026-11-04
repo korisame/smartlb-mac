@@ -100,6 +100,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/dashboard", get(dashboard))
         .route("/status", get(status))
         .route("/healthz", get(healthz))
+        .route("/networks/recheck", post(recheck_networks))
         .route("/downloads", get(list_downloads).post(start_download))
         // An older engine has no such route, so callers cannot accidentally
         // treat an ignored JSON field as a verified representation contract.
@@ -125,6 +126,18 @@ pub async fn serve(bind: SocketAddr, state: ApiState, cancel: CancellationToken)
 
 async fn healthz() -> Json<Value> {
     Json(json!({"ok":true,"engine":"rust","version":env!("CARGO_PKG_VERSION")}))
+}
+
+async fn recheck_networks(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let scheduled = state.network.request_recheck();
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"scheduled":scheduled,"health_verified":false})),
+    )
+        .into_response()
 }
 
 async fn status(State(state): State<ApiState>) -> Json<Value> {
@@ -330,6 +343,38 @@ mod tests {
         assert_eq!(status["engine"], "rust");
         assert_eq!(status["telemetry_scope"], "socks_user_payload");
         assert!(!status.to_string().contains("test-only-private-token"));
+        assert_eq!(
+            client
+                .post(format!("{base}/networks/recheck"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/networks/recheck"))
+                .bearer_auth("test-only-private-token")
+                .header("Origin", "https://untrusted.test")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (attempt, scheduled) in [(0, true), (1, false)] {
+            let response = client
+                .post(format!("{base}/networks/recheck"))
+                .bearer_auth("test-only-private-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "attempt {attempt}");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["scheduled"], scheduled);
+            assert_eq!(body["health_verified"], false);
+        }
         assert_eq!(
             client
                 .get(format!("{base}/downloads"))

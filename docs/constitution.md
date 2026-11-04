@@ -40,6 +40,8 @@ Tests cover observable contracts, cross-process races, failures and recovery usi
 
 ## Verification and release
 
+Manual network rechecks request interface rediscovery followed by the existing bounded recovery path. Never reset health, epochs, quotas, native ranks or established streams merely because the user requests another check. Coalesce repeated requests, authenticate the loopback API and reject cross-site mutations. The UI must distinguish exclusion from Internet distribution from access to a local subnet; a queued check is not a successful connection.
+
 WAN quarantine must preserve ordinary access to connected local subnets. The privileged helper uses macOS primary rank Never (3) for unusable WAN paths, retaining First (1) on a verified fallback. Scoped (4) is not appropriate: it also hides subnet routes from applications that do not explicitly bind an interface. Keep the same bounded protocol, lease expiry, rollback, VPN handling and authenticated WAN admission. This does not classify a failed WAN probe as proof that a local device is reachable.
 
 Run cargo fmt, clippy with warnings denied, all Rust tests and a locked release build, native UI self-tests, portal form/coordinator fixtures, architectural ownership review and isolated real-executable smoke. Relevant old Go/Swift contracts must be represented by Rust tests before removing those sources. Narrow unsafe macOS boundaries document ownership, lifetimes, threading and cleanup. Retain old versions in history and a reproducible local binary/job rollback before activation.

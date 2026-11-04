@@ -598,6 +598,7 @@ impl Ui {
         }
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         for (title, tag, key) in [
+            ("Riprova reti", 32, "r"),
             ("Login Wi-Fi", 30, "l"),
             ("Apri dashboard", 40, "d"),
             ("Esci (torna a internet default)", 50, "q"),
@@ -661,6 +662,14 @@ impl Ui {
             31 => {
                 portal::with_portal(|p| p.set_enabled(!p.enabled));
                 self.render(delegate);
+            }
+            32 => {
+                if !self.switching && !self.quitting {
+                    self.switching = true;
+                    self.snapshot.message = Some("Richiedo una nuova verifica delle reti…".into());
+                    self.send(Request::RecheckNetworks);
+                    self.render(delegate);
+                }
             }
             40 => {
                 let url =
@@ -1605,7 +1614,7 @@ pub fn panel_view(
         } else if matches!(link.health.as_str(), "suspect" | "probing") {
             "in verifica"
         } else if link.quarantined {
-            "in quarantena"
+            "Internet escluso"
         } else if link.standby {
             if link.automatic_eligible == Some(true) {
                 "automatica"
@@ -1721,6 +1730,19 @@ pub fn panel_view(
         y = top + height + 7.;
     }
     y += 6.;
+    tinted_button(
+        &view,
+        "Riprova reti",
+        "arrow.clockwise",
+        rect(16., y, 340., 28.),
+        32,
+        target,
+        link_color(),
+        snapshot.daemon,
+        true,
+        true,
+    );
+    y += 34.;
     tinted_button(
         &view,
         "Login Wi-Fi",

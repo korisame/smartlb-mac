@@ -87,8 +87,14 @@ impl IfaceStatus {
     pub fn evidence(&self) -> Option<String> {
         if self.quarantined {
             return Some(match self.retry_after_ms.filter(|v| *v > 0) {
-                Some(v) => format!("Verifica non riuscita. Riprovo tra {} s", v.div_ceil(1000)),
-                None => "Verifica non riuscita, controllo il rientro".into(),
+                Some(v) => format!(
+                    "Internet non verificato. Riprovo tra {} s. Accesso locale non bloccato.",
+                    v.div_ceil(1000)
+                ),
+                None => {
+                    "Internet non verificato. Controllo il rientro; accesso locale non bloccato."
+                        .into()
+                }
             });
         }
         if ["probing", "suspect", "recovering"].contains(&self.health.as_str()) {

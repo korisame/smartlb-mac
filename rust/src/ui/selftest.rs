@@ -448,6 +448,12 @@ fn downloads() -> Result<(), String> {
     link.automatic_eligible = Some(false);
     require(!link.usable(), "explicit exclusion wins")?;
     link.quarantined = true;
+    require(
+        link.evidence().is_some_and(|s| {
+            s.contains("Internet non verificato") && s.contains("accesso locale non bloccato")
+        }),
+        "WAN exclusion does not claim a LAN block",
+    )?;
     link.ipv4_health = Some("quarantined".into());
     link.ipv4_probe_error = Some("dns+timeout".into());
     link.ipv6_health = Some("suspect".into());
