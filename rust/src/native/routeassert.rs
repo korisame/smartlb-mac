@@ -15,7 +15,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 pub const FIRST: u32 = 1;
-pub const SCOPED: u32 = 4;
+// macOS Never excludes default traffic while preserving ordinary subnet-local
+// access. Scoped (4) would also require every LAN client to bind its interface,
+// breaking diagnostic adapters, NAS access and captive-portal discovery.
+// https://github.com/apple-oss-distributions/configd/blob/main/SystemConfiguration.fproj/SCNetworkConfigurationPrivate.h
+pub const NEVER: u32 = 3;
 pub const LEASE_TIME: Duration = Duration::from_secs(7);
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +84,7 @@ impl<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> Lease<F> {
             order.push(plan.fallback);
         }
         for device in plan.failed {
-            if device.is_empty() || target.insert(device.clone(), SCOPED).is_some() {
+            if device.is_empty() || target.insert(device.clone(), NEVER).is_some() {
                 return Err(io::Error::other("duplicate or empty interface"));
             }
             order.push(device);
@@ -347,7 +351,7 @@ pub async fn serve_at<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
 }
 
 fn validate_device(device: &str, rank: u32) -> io::Result<()> {
-    if rank != FIRST && rank != SCOPED {
+    if rank != FIRST && rank != NEVER {
         return Err(io::Error::other("invalid rank"));
     }
     if device.is_empty()
@@ -526,7 +530,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             r.borrow().events,
-            vec![("wifi".into(), FIRST), ("phone".into(), SCOPED)]
+            vec![("wifi".into(), FIRST), ("phone".into(), NEVER)]
         );
         assert!(
             l.renew(
@@ -540,7 +544,7 @@ mod tests {
         );
         assert_eq!(l.deadline, Some(now + LEASE_TIME));
         assert_eq!(l.held["wifi"].rank, FIRST);
-        assert_eq!(l.held["phone"].rank, SCOPED);
+        assert_eq!(l.held["phone"].rank, NEVER);
         assert!(r.borrow().events.contains(&("new".into(), 0)));
         l.expire(now + LEASE_TIME - Duration::from_nanos(1))
             .unwrap();
@@ -578,6 +582,43 @@ mod tests {
         for data in [b"{\"command\":\"shell\"}".as_slice(), b"{} {}"] {
             assert!(serde_json::from_slice::<Plan>(data).is_err());
         }
+    }
+    #[tokio::test]
+    async fn quarantine_wire_plan_preserves_unbound_subnet_access() {
+        let records = Rc::new(RefCell::new(Record::default()));
+        let observed = records.clone();
+        let mut lease = Lease::new(move |device, rank| {
+            observed.borrow_mut().events.push((device.into(), rank));
+            Ok(Box::new(Fake {
+                device: device.into(),
+                record: observed.clone(),
+            }) as Box<dyn Assertion>)
+        });
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let request = async {
+            // A healthy tether carries WAN traffic while Wi-Fi and a local
+            // diagnostic Ethernet network have failed Internet probes.
+            client
+                .write_all(b"{\"fallback\":\"en7\",\"failed\":[\"en0\",\"en8\"]}\n")
+                .await
+                .unwrap();
+            let response = read_line(&mut client).await.unwrap();
+            assert!(serde_json::from_slice::<Response>(&response).unwrap().ok);
+        };
+        tokio::join!(handle(server, &mut lease), request);
+        // Independent macOS SPI contract: First=1 selects the WAN fallback;
+        // Never=3 excludes default traffic but preserves unbound subnet access.
+        // Scoped=4 would also hide the local network from ordinary applications.
+        assert_eq!(
+            records.borrow().events,
+            vec![("en7".into(), 1), ("en0".into(), 3), ("en8".into(), 3)]
+        );
+        records.borrow_mut().events.clear();
+        lease.expire(Instant::now() + LEASE_TIME).unwrap();
+        assert_eq!(
+            records.borrow().events,
+            vec![("en0".into(), 0), ("en7".into(), 0), ("en8".into(), 0)]
+        );
     }
     #[tokio::test]
     async fn bounded_socket_requests() {

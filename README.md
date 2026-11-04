@@ -33,6 +33,8 @@ Use the [complete migration and rollback contract](docs/all-rust.md) before acti
 
 ## Diagnostics and downloads
 
+WAN quarantine preserves direct access to connected local networks, including diagnostic Ethernet adapters. The privileged helper prevents a failed WAN path from becoming the default without requiring local applications to bind their sockets. An Internet probe failure therefore does not establish that a local device is unreachable. Updating this behavior requires installing the rebuilt privileged helper, not just restarting the menu app.
+
 ```sh
 smartlbctl check-connectivity --route socks
 smartlbctl check-connectivity --route direct
