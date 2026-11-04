@@ -5,7 +5,15 @@ use tokio::io::AsyncReadExt;
 const NS: &str = "/usr/sbin/networksetup";
 const ROUTE: &str = "/sbin/route";
 const SCUTIL: &str = "/usr/sbin/scutil";
-const BYPASS: [&str; 2] = ["*.local", "169.254/16"];
+const BYPASS: [&str; 7] = [
+    "*.local",
+    "localhost",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+];
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 trait Runner: Send + Sync {
     fn run<'a>(&'a self, ctx: &'a Operation, path: &'a str, args: &'a [&'a str]) -> RunFuture<'a>;
@@ -172,17 +180,15 @@ impl SysApplier {
             ctx.check()?;
             let bypass = self.run(ctx, NS, &["-getproxybypassdomains", &svc]).await;
             ctx.check()?;
-            if bypass
-                .as_ref()
-                .map_or(true, |s| !bypass_matches(s, &BYPASS))
+            // Preserve user exceptions and fail closed if the current list
+            // cannot be read; networksetup replaces the entire list.
+            if let Ok(raw) = bypass
+                && let Some(domains) = merge_bypass_domains(&raw, &BYPASS)
+                && !bypass_matches(&raw, &domains)
             {
-                let _ = self
-                    .run(
-                        ctx,
-                        NS,
-                        &["-setproxybypassdomains", &svc, BYPASS[0], BYPASS[1]],
-                    )
-                    .await;
+                let mut args = vec!["-setproxybypassdomains", svc.as_str()];
+                args.extend(domains.iter().map(String::as_str));
+                let _ = self.run(ctx, NS, &args).await;
             }
             ctx.check()?;
         }
@@ -210,13 +216,8 @@ impl SysApplier {
             let _ = self
                 .run(ctx, NS, &["-setsecurewebproxystate", svc, "off"])
                 .await;
-            let _ = self
-                .run(
-                    ctx,
-                    NS,
-                    &["-setproxybypassdomains", svc, BYPASS[0], BYPASS[1]],
-                )
-                .await;
+            // Bypass domains belong to the user and remain useful while the
+            // proxy is off; never replace or clear them during disable.
         }
         if failures.is_empty() {
             Ok(modified)
@@ -290,14 +291,43 @@ fn parse_settings(raw: &str) -> Option<Settings> {
         authenticated,
     })
 }
-fn bypass_matches(raw: &str, domains: &[&str]) -> bool {
+fn bypass_domains(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || (trimmed.starts_with("There aren't any bypass domains set on ")
+            && trimmed.ends_with('.'))
+    {
+        return Some(Vec::new());
+    }
+    let mut domains = Vec::new();
+    for line in trimmed.lines().map(str::trim) {
+        if line.is_empty() || line.split_whitespace().count() != 1 {
+            return None;
+        }
+        domains.push(line.to_owned());
+    }
+    Some(domains)
+}
+fn merge_bypass_domains(raw: &str, required: &[&str]) -> Option<Vec<String>> {
+    let mut domains = bypass_domains(raw)?;
+    for domain in required {
+        if !domains
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(domain))
+        {
+            domains.push((*domain).to_owned());
+        }
+    }
+    Some(domains)
+}
+fn bypass_matches(raw: &str, domains: &[String]) -> bool {
     !domains.is_empty()
         && !raw.trim().is_empty()
         && raw
-            .trim()
             .lines()
             .map(str::trim)
-            .eq(domains.iter().copied())
+            .filter(|line| !line.is_empty())
+            .eq(domains.iter().map(String::as_str))
         && raw.lines().all(|l| l.split_whitespace().count() == 1)
 }
 fn prioritize(services: &mut [String], active: &str) {
@@ -346,6 +376,7 @@ mod tests {
         fail_service: Option<String>,
         fail_flag: Option<&'static str>,
         cancel_at: Option<&'static str>,
+        bypass_raw: &'static str,
     }
     impl Runner for Fake {
         fn run<'a>(
@@ -374,6 +405,9 @@ mod tests {
                 if args.first() == Some(&"-listnetworkserviceorder") {
                     return Ok("(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) iPhone USB\n(Hardware Port: iPhone USB, Device: en7)\n".into());
                 }
+                if args.first() == Some(&"-getproxybypassdomains") {
+                    return Ok(self.bypass_raw.into());
+                }
                 if args.first() == Some(&"-setsocksfirewallproxystate")
                     && self.fail_service.as_deref() == args.get(1).copied()
                 {
@@ -392,9 +426,6 @@ mod tests {
                                 .into(),
                         );
                     }
-                    if args.first() == Some(&"-getproxybypassdomains") {
-                        return Ok("*.local\n169.254/16\n".into());
-                    }
                 }
                 Ok(String::new())
             })
@@ -411,6 +442,7 @@ mod tests {
             fail_service: fail.map(str::to_owned),
             fail_flag: None,
             cancel_at,
+            bypass_raw: "*.local\nlocalhost\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\n127.0.0.0/8\n",
         });
         (SysApplier { runner: f.clone() }, f)
     }
@@ -429,9 +461,39 @@ mod tests {
         ] {
             assert!(parse_settings(raw).is_none(), "{raw}");
         }
-        assert!(bypass_matches("*.local\n169.254/16\n", &BYPASS));
-        assert!(!bypass_matches("", &BYPASS));
-        assert!(!bypass_matches("169.254/16\n*.local", &BYPASS));
+        let expected: Vec<String> = BYPASS.iter().map(|s| (*s).into()).collect();
+        assert!(bypass_matches(&expected.join("\n"), &expected));
+        assert!(!bypass_matches("", &expected));
+        assert_eq!(
+            merge_bypass_domains("custom.example\n*.local\n", &BYPASS),
+            Some(
+                vec![
+                    "custom.example",
+                    "*.local",
+                    "localhost",
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "127.0.0.0/8"
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            )
+        );
+        assert_eq!(merge_bypass_domains("", &BYPASS), Some(expected.clone()));
+        assert_eq!(
+            merge_bypass_domains("There aren't any bypass domains set on Wi-Fi.", &BYPASS),
+            Some(expected)
+        );
+        for unknown in [
+            "networksetup failed unexpectedly",
+            "custom domain with spaces",
+            "domain.example\nnot a domain",
+        ] {
+            assert_eq!(merge_bypass_domains(unknown, &BYPASS), None, "{unknown}");
+        }
     }
     #[tokio::test]
     async fn confirmed_settings_skip_writes_but_are_read_fresh_each_time() {
@@ -473,10 +535,85 @@ mod tests {
             "-setsocksfirewallproxystate",
             "-setwebproxystate",
             "-setsecurewebproxystate",
-            "-setproxybypassdomains",
         ] {
             assert_eq!(c.iter().filter(|c| c[0] == flag).count(), 3);
         }
+        assert_eq!(
+            c.iter()
+                .filter(|c| c[0] == "-setproxybypassdomains")
+                .count(),
+            0
+        );
+    }
+    #[tokio::test]
+    async fn enable_appends_lan_bypasses_without_discarding_user_exceptions() {
+        let f = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            known: false,
+            fail_service: None,
+            fail_flag: None,
+            cancel_at: None,
+            bypass_raw: "custom.example\n*.local\n169.254/16\n",
+        });
+        let a = SysApplier { runner: f.clone() };
+        a.enable_socks(&Operation::new(Duration::from_secs(5)), "127.0.0.1", 1080)
+            .await
+            .unwrap();
+        let calls = f.calls.lock().unwrap();
+        let write = calls
+            .iter()
+            .find(|c| c.first().is_some_and(|arg| arg == "-setproxybypassdomains"))
+            .unwrap();
+        assert_eq!(
+            &write[2..],
+            [
+                "custom.example",
+                "*.local",
+                "169.254/16",
+                "localhost",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "127.0.0.0/8",
+            ]
+        );
+    }
+    #[tokio::test]
+    async fn disable_never_rewrites_user_bypass_domains() {
+        let (a, f) = fixture(false, None, None);
+        a.disable_socks(&Operation::new(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(
+            !f.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| { c.first().is_some_and(|arg| arg == "-setproxybypassdomains") })
+        );
+    }
+    #[tokio::test]
+    async fn unreadable_bypass_list_is_never_overwritten() {
+        let f = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            known: false,
+            fail_service: None,
+            fail_flag: Some("-getproxybypassdomains"),
+            cancel_at: None,
+            bypass_raw: "",
+        });
+        SysApplier { runner: f.clone() }
+            .enable_socks(&Operation::new(Duration::from_secs(5)), "127.0.0.1", 1080)
+            .await
+            .unwrap();
+        assert!(
+            !f.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| { c.first().is_some_and(|arg| arg == "-setproxybypassdomains") })
+        );
     }
     #[tokio::test]
     async fn critical_enable_errors_propagate_and_accessory_errors_remain_tolerated() {
@@ -493,6 +630,7 @@ mod tests {
                 fail_service: None,
                 fail_flag: Some(flag),
                 cancel_at: None,
+                bypass_raw: "",
             });
             let result = SysApplier { runner: fake }
                 .enable_socks(&Operation::new(Duration::from_secs(5)), "127.0.0.1", 1080)

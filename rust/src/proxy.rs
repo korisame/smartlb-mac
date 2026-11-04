@@ -50,6 +50,8 @@ struct Server {
     rules: Mutex<(Instant, Arc<RuleSet>)>,
     traffic: Arc<TrafficMemory>,
     connect_slots: Arc<Semaphore>,
+    #[cfg(test)]
+    legacy_loopback_wan_fixture: std::sync::atomic::AtomicBool,
 }
 impl Server {
     fn new(c: ProxyConfig) -> Self {
@@ -64,6 +66,8 @@ impl Server {
             connect_slots: Arc::new(Semaphore::new(
                 active_flow_limit().min(MAX_PENDING_CONNECTS),
             )),
+            #[cfg(test)]
+            legacy_loopback_wan_fixture: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn rules(&self) -> Arc<RuleSet> {
@@ -155,6 +159,18 @@ fn canonical_address(addr: SocketAddr) -> SocketAddr {
             .to_ipv4_mapped()
             .map_or(addr, |v4| SocketAddr::new(IpAddr::V4(v4), v6.port())),
         SocketAddr::V4(_) => addr,
+    }
+}
+fn is_direct_lan_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
 }
 fn system_dns_answers(addrs: impl IntoIterator<Item = SocketAddr>) -> io::Result<Vec<SocketAddr>> {
@@ -398,6 +414,14 @@ impl Server {
         C: Future<Output = String>,
         R: Future<Output = io::Result<Vec<SocketAddr>>>,
     {
+        if let Ok(ip) = request.host.parse::<IpAddr>()
+            && is_direct_lan_ip(ip)
+            && !self.is_legacy_loopback_wan_fixture(ip)
+        {
+            return self
+                .handle_direct_lan(client, canonical_ip(ip), request.port, cancel)
+                .await;
+        }
         // The app decides the strategy, and DNS can veto a connection. Run
         // these independent checks together, but don't acquire a path or dial
         // until both have finished. A changed network invalidates early DNS.
@@ -485,6 +509,61 @@ impl Server {
             cancel,
         )
         .await
+    }
+
+    fn is_legacy_loopback_wan_fixture(&self, ip: IpAddr) -> bool {
+        #[cfg(test)]
+        {
+            canonical_ip(ip).is_loopback()
+                && self
+                    .legacy_loopback_wan_fixture
+                    .load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = ip;
+            false
+        }
+    }
+
+    async fn handle_direct_lan(
+        &self,
+        mut client: TcpStream,
+        ip: IpAddr,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> io::Result<()> {
+        let connect = async {
+            let _permit = self
+                .connect_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| io::Error::other("proxy connect admission closed"))?;
+            TcpStream::connect(SocketAddr::new(ip, port)).await
+        };
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(5), connect) =>
+                result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "LAN connect deadline"))),
+        };
+        let mut upstream = match result {
+            Ok(stream) => stream,
+            Err(error) => {
+                let code = if error.kind() == io::ErrorKind::ConnectionRefused {
+                    5
+                } else {
+                    4
+                };
+                let _ = reply(&mut client, code, None).await;
+                return Err(error);
+            }
+        };
+        reply(&mut client, 0, upstream.local_addr().ok()).await?;
+        tokio::select! {
+            _ = cancel.cancelled() => Ok(()),
+            result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => result.map(|_| ()),
+        }
     }
     async fn system_addresses(&self, dst: &Destination) -> io::Result<Vec<SocketAddr>> {
         Ok(if let Ok(ip) = dst.host.parse::<IpAddr>() {
@@ -1364,6 +1443,11 @@ mod tests {
             config_dir: dir.path().into(),
             stats: stats.clone(),
         }));
+        // Existing routing tests use host loopback as a stand-in for WAN
+        // interfaces. Opt that fixture into the legacy route path explicitly.
+        server
+            .legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         (dir, network, stats, server)
     }
     async fn establish_with_preflight<C, R>(
@@ -1397,6 +1481,131 @@ mod tests {
         client.read_exact(&mut choice).await.unwrap();
         assert_eq!(choice, [5, 0]);
         (client, task)
+    }
+    #[tokio::test]
+    async fn literal_lan_ip_bypasses_wan_admission_and_dns_rewrite() {
+        let (_dir, network, server) = direct_fixture();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let (mut client, task) = establish_with_preflight(
+            server,
+            "::ffff:127.0.0.1",
+            port,
+            CancellationToken::new(),
+            async { panic!("LAN literal must skip application classification") },
+            async { panic!("LAN literal must skip DNS resolution") },
+        )
+        .await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        read_ipv4_reply(&mut client, 0).await;
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut request = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), upstream.read_to_end(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request, b"request");
+        upstream.write_all(b"response").await.unwrap();
+        upstream.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, b"response");
+        task.await.unwrap().unwrap();
+        assert!(network.snapshot().is_empty());
+    }
+    fn direct_fixture() -> (tempfile::TempDir, Arc<Network>, Arc<Server>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.fixed_interfaces = Some(vec![]);
+        config.allow_loopback_tests = true;
+        let network = Network::new(config).unwrap();
+        let stats = Telemetry::new();
+        let server = Arc::new(Server::new(ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            network: network.clone(),
+            config_dir: dir.path().into(),
+            stats,
+        }));
+        (dir, network, server)
+    }
+    #[test]
+    fn direct_lan_classifier_covers_private_local_and_link_local_only() {
+        for ip in [
+            "10.1.2.3",
+            "172.31.255.1",
+            "192.168.16.5",
+            "127.0.0.1",
+            "169.254.1.2",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:192.168.16.5",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_direct_lan_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "192.167.1.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "2001:4860:4860::8888",
+            "::",
+            "ff02::1",
+        ] {
+            assert!(!is_direct_lan_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+    #[tokio::test]
+    async fn refused_direct_lan_connection_returns_socks_refused_reply() {
+        let (_dir, _network, server) = direct_fixture();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (mut client, task) = establish_with_preflight(
+            server,
+            "127.0.0.1",
+            port,
+            CancellationToken::new(),
+            async { panic!("LAN literal must skip classification") },
+            async { panic!("LAN literal must skip DNS") },
+        )
+        .await;
+        read_ipv4_reply(&mut client, 5).await;
+        assert!(task.await.unwrap().is_err());
+    }
+    #[tokio::test]
+    async fn cancellation_closes_direct_lan_relay() {
+        let (_dir, _network, server) = direct_fixture();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let cancel = CancellationToken::new();
+        let (mut client, task) = establish_with_preflight(
+            server,
+            "127.0.0.1",
+            port,
+            cancel.clone(),
+            async { panic!("LAN literal must skip classification") },
+            async { panic!("LAN literal must skip DNS") },
+        )
+        .await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        read_ipv4_reply(&mut client, 0).await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut byte = [0];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+        let _ = upstream.shutdown().await;
     }
     async fn read_ipv4_reply(client: &mut TcpStream, code: u8) {
         let mut reply = [0; 10];
