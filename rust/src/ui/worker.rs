@@ -490,14 +490,19 @@ pub fn start(paths: Paths) -> Worker {
                 while let Ok(request) = requests.recv() {
                     match request {
                         Request::RecheckNetworks => {
-                            let result = api_request(&paths, &client, "/networks/recheck", Some(json!({}))).await;
-                            history.snapshot.message = Some(match result {
-                                Ok(_) => "Nuova verifica richiesta. Le reti rientrano dopo la prova Internet.".into(),
-                                Err(error) => format!("Verifica non avviata: {error}"),
-                            });
+                            let result =
+                                api_request(&paths, &client, "/networks/recheck", Some(json!({})))
+                                    .await;
+                            history.snapshot.message = match result {
+                                Ok(_) => None,
+                                Err(error) => Some(format!("Verifica non avviata: {error}")),
+                            };
                             let snapshot = evaluate(&paths, &client, &mut history).await;
                             history.snapshot = snapshot.clone();
-                            let _ = events.send(Event::Snapshot { snapshot: Box::new(snapshot), manual: true });
+                            let _ = events.send(Event::Snapshot {
+                                snapshot: Box::new(snapshot),
+                                manual: true,
+                            });
                         }
                         Request::Evaluate => {
                             let snapshot = evaluate(&paths, &client, &mut history).await;
@@ -584,8 +589,7 @@ pub fn start(paths: Paths) -> Worker {
                                 if !hash.trim().is_empty() {
                                     payload["sha256"] = json!(hash.trim());
                                 }
-                                api_request(&paths, &client, "/downloads", Some(payload))
-                                    .await?;
+                                api_request(&paths, &client, "/downloads", Some(payload)).await?;
                                 jobs(&paths, &client).await
                             }
                             .await;

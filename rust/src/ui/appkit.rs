@@ -1474,27 +1474,6 @@ pub fn panel_view(
         );
         y += 41.;
     }
-    compact_label(
-        &view,
-        "Download e upload automatici",
-        16.,
-        &mut y,
-        340.,
-        11.,
-        true,
-        false,
-    );
-    compact_label(
-        &view,
-        "Per le app che usano SmartLB, con proxy attivo.",
-        16.,
-        &mut y,
-        340.,
-        9.5,
-        false,
-        true,
-    );
-    y += 2.;
     let (up, down, duration) = snapshot
         .status
         .as_ref()
