@@ -1553,26 +1553,6 @@ pub fn panel_view(
         }
         compact_label(&view, &line, 16., &mut y, 340., 9.5, false, true);
     }
-    compact_label(
-        &view,
-        "Nuove connessioni TCP · UDP/QUIC esclusi",
-        16.,
-        &mut y,
-        340.,
-        9.,
-        false,
-        true,
-    );
-    compact_label(
-        &view,
-        "Traffico SOCKS dall’avvio · quote dell’ultimo minuto",
-        16.,
-        &mut y,
-        340.,
-        9.,
-        false,
-        true,
-    );
     y += 10.;
     if !links.is_empty() {
         let heading = single_label(
