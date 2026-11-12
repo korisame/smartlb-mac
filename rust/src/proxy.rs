@@ -52,6 +52,17 @@ struct Server {
     connect_slots: Arc<Semaphore>,
     #[cfg(test)]
     legacy_loopback_wan_fixture: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    connect_pause: Mutex<Option<Arc<ConnectPause>>>,
+}
+// A per-server test boundary for an in-flight connect. Kernel accept-queue
+// overflow can reject a socket instead of leaving its handshake pending.
+#[cfg(test)]
+struct ConnectPause {
+    iface: String,
+    address: SocketAddr,
+    entered: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
 }
 impl Server {
     fn new(c: ProxyConfig) -> Self {
@@ -68,6 +79,8 @@ impl Server {
             )),
             #[cfg(test)]
             legacy_loopback_wan_fixture: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            connect_pause: Mutex::new(None),
         }
     }
     fn rules(&self) -> Arc<RuleSet> {
@@ -741,6 +754,22 @@ impl Server {
                 // own a pending socket; the accepted relay has its flow budget.
                 let result = match self.connect_slots.clone().acquire_owned().await {
                     Ok(_permit) => {
+                        #[cfg(test)]
+                        {
+                            let pause = self
+                                .connect_pause
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .filter(|pause| pause.iface == iface.name && pause.address == addr)
+                                .cloned();
+                            if let Some(pause) = pause {
+                                pause
+                                    .entered
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                pause.release.notified().await;
+                            }
+                        }
                         platform::connect_bound(iface, addr, Duration::from_millis(1600)).await
                     }
                     Err(_) => Err(io::Error::other("proxy connect admission closed")),
@@ -2292,64 +2321,37 @@ mod tests {
         assert!(network.snapshot().iter().all(|s| s.active_flows == 0));
     }
     #[cfg(target_os = "macos")]
-    fn unassigned_loopback_alias() -> Option<Ipv4Addr> {
-        (2..=254).find_map(|n| {
-            let ip = Ipv4Addr::new(127, 0, 0, n);
-            match std::net::TcpListener::bind((ip, 0)) {
-                Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => Some(ip),
-                _ => None,
-            }
-        })
-    }
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn scoped_retry_does_not_hold_up_a_healthy_alternate() {
-        let Some(absent) = unassigned_loopback_alias() else {
-            return; // This Mac has no unassigned loopback alias to simulate a failed source.
-        };
         let mut elapsed = Vec::new();
         for _ in 0..3 {
-            let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dns = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
             let dns_address = dns.local_addr().unwrap();
             let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = backend.local_addr().unwrap().port();
+            let mut good = loopback_iface("good");
+            good.ipv6.clear();
+            let mut bad = loopback_iface("z-bad");
+            bad.ipv4.clear();
+            bad.dns = vec![dns_address.to_string()];
+            let (_dir, network, stats, server) = fixture(vec![good, bad]);
+            let pause = Arc::new(ConnectPause {
+                iface: "z-bad".into(),
+                address: SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+                entered: std::sync::atomic::AtomicBool::new(false),
+                release: tokio::sync::Notify::new(),
+            });
+            let retry_pause = pause.clone();
+            let retry_server = server.clone();
             let responder = tokio::spawn(async move {
                 let mut query = [0u8; 512];
                 let (first_len, first_peer) = dns.recv_from(&mut query).await.unwrap();
                 let first = (query[..first_len].to_vec(), first_peer);
 
-                // The system's first ::1 attempt has already failed. Once
-                // scoped DNS begins, fill a new IPv6 listener's accept queue
-                // so a retry hangs, while IPv4 on the other path remains open.
-                let hold = socket2::Socket::new(
-                    socket2::Domain::IPV6,
-                    socket2::Type::STREAM,
-                    Some(socket2::Protocol::TCP),
-                )
-                .unwrap();
-                hold.set_only_v6(true).unwrap();
-                hold.bind(&SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port).into())
-                    .unwrap();
-                hold.listen(1).unwrap();
-                let mut queued = Vec::new();
-                let mut saturated = false;
-                for _ in 0..256 {
-                    match tokio::time::timeout(
-                        Duration::from_millis(50),
-                        TcpStream::connect(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) => queued.push(stream),
-                        Err(_) => {
-                            saturated = true;
-                            break;
-                        }
-                        Ok(Err(error)) => panic!("loopback queue setup failed: {error}"),
-                    }
-                }
-                assert!(saturated);
-                let _resources = (hold, queued);
+                // The actual system-address connect has failed. Pause only
+                // the scoped IPv6 retry before its socket connect; DNS and
+                // the healthy IPv4 path still use real loopback sockets.
+                *retry_server.connect_pause.lock().unwrap() = Some(retry_pause);
                 let mut first = Some(first);
                 loop {
                     let (query, peer) = if let Some(first) = first.take() {
@@ -2372,12 +2374,6 @@ mod tests {
                     dns.send_to(&answer, peer).await.unwrap();
                 }
             });
-            let mut good = loopback_iface("good");
-            good.ipv6.clear();
-            let mut bad = loopback_iface("z-bad");
-            bad.ipv4 = absent.to_string();
-            bad.dns = vec![dns_address.to_string()];
-            let (_dir, network, stats, server) = fixture(vec![good, bad]);
             let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut old_client = TcpStream::connect(client_listener.local_addr().unwrap())
                 .await
@@ -2417,6 +2413,7 @@ mod tests {
                 host: "localhost".into(),
                 port,
             };
+            let connect_slots = server.connect_slots.available_permits();
             let started = Instant::now();
             let (mut stream, lease, outcome) = tokio::time::timeout(
                 Duration::from_millis(650),
@@ -2426,6 +2423,8 @@ mod tests {
             .unwrap()
             .unwrap();
             elapsed.push(started.elapsed().as_millis());
+            assert!(pause.entered.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(server.connect_slots.available_permits(), connect_slots);
             assert_eq!(lease.iface.name, "good");
             assert!(matches!(outcome, Outcome::HedgeWin));
             let (mut accepted, _) = backend.accept().await.unwrap();
@@ -2453,10 +2452,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn scoped_sinkhole_blocks_before_a_healthy_alternate_is_attempted() {
-        let Some(absent) = unassigned_loopback_alias() else {
-            return;
-        };
-        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
         let dns_address = dns.local_addr().unwrap();
         let responder = tokio::spawn(async move {
             loop {
@@ -2479,7 +2475,7 @@ mod tests {
         let mut good = loopback_iface("good");
         good.ipv6.clear();
         let mut bad = loopback_iface("z-bad");
-        bad.ipv4 = absent.to_string();
+        bad.ipv4.clear();
         bad.dns = vec![dns_address.to_string()];
         let (_dir, network, _stats, server) = fixture(vec![good, bad]);
         let destination = Destination {

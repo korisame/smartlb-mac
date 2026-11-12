@@ -287,13 +287,23 @@ async fn query_servers(
     // unusable AAAA server delay every otherwise healthy IPv4 connection.
     let collect = async {
         while let Some(result) = pending.next().await {
-            if let Ok((found, life)) = result {
-                ips.extend(found);
-                ttl = ttl.min(life);
+            match result {
+                Ok((found, life)) => {
+                    ips.extend(found);
+                    ttl = ttl.min(life);
+                }
+                // The collection window still observes DNS answers. A
+                // positive family must not hide an explicit blocking answer
+                // that the other family or resolver delivered during it.
+                Err(error) if is_sinkhole(&error) => return Err(error),
+                Err(_) => {}
             }
         }
+        Ok(())
     };
-    let _ = tokio::time::timeout(Duration::from_millis(40), collect).await;
+    if let Ok(result) = tokio::time::timeout(Duration::from_millis(40), collect).await {
+        result?;
+    }
     ips.sort();
     ips.dedup();
     Ok((ips, ttl))
@@ -725,6 +735,65 @@ mod tests {
         .unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 3);
         fixture.abort();
+    }
+    #[tokio::test]
+    async fn late_family_sinkhole_overrides_a_positive_answer_but_other_errors_do_not() {
+        for (positive_type, sinkhole) in [(1, true), (28, true), (1, false), (28, false)] {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let fixture = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                for _ in 0..2 {
+                    let mut request = [0u8; 512];
+                    let (n, peer) = udp.recv_from(&mut request).await.unwrap();
+                    requests.push((request[..n].to_vec(), peer));
+                }
+                requests.sort_by_key(|(request, _)| {
+                    u16_at(request, request.len() - 4).unwrap() != positive_type
+                });
+                for (index, (request, peer)) in requests.into_iter().enumerate() {
+                    let qtype = u16_at(&request, request.len() - 4).unwrap();
+                    let mut response = if index == 0 || sinkhole {
+                        let ip = match (qtype, index == 0) {
+                            (1, true) => vec![127, 0, 0, 8],
+                            (1, false) => vec![0; 4],
+                            (28, true) => Ipv6Addr::LOCALHOST.octets().to_vec(),
+                            (28, false) => vec![0; 16],
+                            _ => unreachable!(),
+                        };
+                        answer("late-family.local", qtype, &ip)
+                    } else {
+                        let mut response = request.clone();
+                        response[2] = 0x81;
+                        response[3] = 0x83;
+                        response
+                    };
+                    response[..2].copy_from_slice(&request[..2]);
+                    if index == 1 {
+                        // Let the positive response enter the ordinary 40 ms
+                        // family-collection window before sending the veto.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    udp.send_to(&response, peer).await.unwrap();
+                }
+            });
+            let result =
+                query_servers(&fixture_interface(), "late-family.local", vec![addr], None).await;
+            tokio::time::timeout(Duration::from_secs(2), fixture)
+                .await
+                .unwrap()
+                .unwrap();
+            if sinkhole {
+                assert!(is_sinkhole(&result.unwrap_err()));
+            } else {
+                let expected = if positive_type == 1 {
+                    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 8))
+                } else {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                };
+                assert_eq!(result.unwrap().0, [expected]);
+            }
+        }
     }
     #[tokio::test]
     async fn ipv6_udp_and_response_id_are_validated() {
