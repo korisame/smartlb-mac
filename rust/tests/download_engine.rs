@@ -8,7 +8,6 @@ use smartlb::{
     telemetry::Telemetry,
 };
 use std::{
-    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -732,24 +731,27 @@ async fn cancellation_and_new_output_race_preserve_user_files() {
     assert!(manager.start(request(&fixture.url, &output)).await.is_err());
 }
 #[tokio::test]
-async fn shared_budget_stops_inflight_body_without_publishing() {
-    let fixture = Fixture::new(payload(), Mode::Slow).await;
+async fn download_ignores_exhausted_legacy_quota() {
+    let data = payload();
+    let fixture = Fixture::new(data.clone(), Mode::Normal).await;
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("artifact.bin");
-    let caps: BTreeMap<String, u64> = [("fixture0".into(), 32768)].into();
-    std::fs::write(dir.path().join("usage.json"),serde_json::to_vec(&serde_json::json!({"month":chrono::Local::now().format("%Y-%m").to_string(),"used":{},"caps":caps})).unwrap()).unwrap();
+    let legacy_usage = serde_json::json!({
+        "month": chrono::Local::now().format("%Y-%m").to_string(),
+        "used": {"fixture0": 32768},
+        "caps": {"fixture0": 32768},
+    });
+    std::fs::write(
+        dir.path().join("usage.json"),
+        serde_json::to_vec(&legacy_usage).unwrap(),
+    )
+    .unwrap();
     let manager = DownloadManager::new(network(dir.path(), 1));
     let job = manager.start(request(&fixture.url, &output)).await.unwrap();
     let done = terminal(&manager, &job.id).await;
-    assert_eq!(done.state, "failed");
-    assert!(!output.exists());
-    assert!(
-        (32768..=65536).contains(&done.network_bytes),
-        "{}",
-        done.network_bytes
-    );
-    assert_eq!(done.completed_bytes, 0);
-    assert!(done.error.unwrap().contains("budget"));
+    assert_eq!(done.state, "completed");
+    assert_eq!(std::fs::read(output).unwrap(), data.as_slice());
+    assert!(done.network_bytes > 32768);
 }
 #[tokio::test]
 async fn validation_rejects_http_credentials_and_bad_hash_before_creating_files() {

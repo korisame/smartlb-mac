@@ -14,4 +14,4 @@ Stato: `smartlbctl proxy-state`; diagnostica solo lettura: `smartlbctl check-con
 
 Arresto ordinato per manutenzione: disattivare il proxy attraverso `smartlbctl sysproxy-off`, fermare menu e guard, quindi `launchctl bootout "gui/$(id -u)/com.shaun.smartlbd"`. Il collegamento diretto deve essere verificato prima del cambio. Per riavviare usare gli stessi plist in `~/Library/LaunchAgents`; attendere heartbeat fresco dell'app e prove SOCKS valide prima di riabilitare. Non disabilitare la protezione né duplicare i writer dello stato.
 
-Per rimuovere i soli elementi di avvio, dopo aver spento il proxy, eseguire il `bootout` dei tre label e conservare i relativi plist prima di rimuoverli. Dati, quota e preferenze restano in `~/.config/smartlb`. Non rimuovere globalmente i dati degli elementi login per cambiare un nome.
+Per rimuovere i soli elementi di avvio, dopo aver spento il proxy, eseguire il `bootout` dei tre label e conservare i relativi plist prima di rimuoverli. Dati di utilizzo e preferenze restano in `~/.config/smartlb`. Non rimuovere globalmente i dati degli elementi login per cambiare un nome.

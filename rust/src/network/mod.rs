@@ -1,7 +1,7 @@
 //! Epoch-isolated path admission, scoped authenticated proofs, fair leases and
-//! a single durable monthly budget. No system network setting is modified.
-mod budget;
+//! persistent traffic statistics. No system network setting is modified.
 mod health;
+mod usage;
 mod watch;
 
 use crate::{
@@ -9,7 +9,6 @@ use crate::{
     model::{Interface, LinkStatus, NetworkConfig},
     platform,
 };
-use budget::Budget;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use health::{Family, FamilyHealth, Phase};
 use std::{
@@ -25,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+use usage::Usage;
 
 const CAPACITY_TTL: Duration = Duration::from_secs(300);
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -245,7 +245,7 @@ fn request_failure(error: reqwest::Error, body: bool) -> io::Error {
 }
 struct State {
     links: BTreeMap<String, Link>,
-    budget: Budget,
+    usage: Usage,
     next_round: u64,
     sequence: u64,
     automatic_sequence: [u64; 3],
@@ -428,11 +428,11 @@ impl Network {
                 "invalid network strategy",
             ));
         }
-        let (budget, usage_lock) = Budget::load(&config.config_dir)?;
+        let (usage, usage_lock) = Usage::load(&config.config_dir)?;
         let network = Arc::new(Self {
             state: Mutex::new(State {
                 links: BTreeMap::new(),
-                budget,
+                usage,
                 next_round: 0,
                 sequence: 0,
                 automatic_sequence: [0; 3],
@@ -473,7 +473,7 @@ impl Network {
     }
     /// Queue fresh interface discovery and the ordinary recovery checks. This
     /// is not health evidence: never clear quarantine, change an epoch, cancel
-    /// an established stream or bypass quota/admission because of a UI click.
+    /// an established stream or bypass admission because of a UI click.
     pub fn request_recheck(&self) -> bool {
         let mut last = self
             .last_manual_recheck
@@ -574,19 +574,19 @@ impl Network {
     }
     pub fn month(&self) -> String {
         let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
-        state.budget.month.clone()
+        state.usage.roll(&Usage::current_month());
+        state.usage.month.clone()
     }
     pub fn persist(&self) -> io::Result<()> {
         // Serial saves keep snapshots ordered, without holding the shared path
         // state during fsync/rename or blocking health and transfer admission.
         let _writer = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let budget = {
+        let usage = {
             let mut state = self.lock();
-            state.budget.roll(&Budget::current_month());
-            state.budget.clone()
+            state.usage.roll(&Usage::current_month());
+            state.usage.clone()
         };
-        budget.save(&self.config.config_dir)
+        usage.save(&self.config.config_dir)
     }
     fn refresh(&self, interfaces: Vec<Interface>) {
         let now = Instant::now();
@@ -667,13 +667,7 @@ impl Network {
         let profiles = std::fs::read(self.config.config_dir.join("profiles.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&b).ok());
-        let cap = std::fs::read_to_string(self.config.config_dir.join("cellcap-gb"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|gb| (gb * 1024.0 * 1024.0 * 1024.0).min(u64::MAX as f64) as u64);
         let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
         state.strategy = profiles
             .as_ref()
             .and_then(|all| all.get(&state.ssid))
@@ -682,19 +676,6 @@ impl Network {
             .filter(|strategy| valid_strategy(strategy))
             .unwrap_or(&self.config.strategy)
             .to_owned();
-        // When absent, preserve migrated usage.json caps rather than silently
-        // resetting an existing quota at startup.
-        if let Some(cap) = cap {
-            let names: Vec<_> = state
-                .links
-                .values()
-                .filter(|l| l.iface.cellular)
-                .map(|l| l.iface.name.clone())
-                .collect();
-            for name in names {
-                state.budget.caps.insert(name, cap);
-            }
-        }
     }
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
         let changed = Arc::new(tokio::sync::Notify::new());
@@ -770,7 +751,6 @@ impl Network {
                 let now = Instant::now();
                 let work = {
                     let mut state = self.lock();
-                    state.budget.roll(&Budget::current_month());
                     for link in state.links.values_mut() {
                         link.measure_rate(now);
                     }
@@ -778,9 +758,6 @@ impl Network {
                     let mut work = Vec::new();
                     let names: Vec<_> = state.links.keys().cloned().collect();
                     for name in names {
-                        if state.budget.over(&name) {
-                            continue;
-                        }
                         for family in [Family::V4, Family::V6] {
                             let due = state.links.get(&name).is_some_and(|l| {
                                 !l.fixture
@@ -875,11 +852,10 @@ impl Network {
             error,
         } = result;
         let mut state = self.lock();
-        let no_alternative = !state.links.values().any(|other| {
-            other.iface.name != iface.name
-                && other.usable(now)
-                && !state.budget.over(&other.iface.name)
-        });
+        let no_alternative = !state
+            .links
+            .values()
+            .any(|other| other.iface.name != iface.name && other.usable(now));
         let mut became_usable = false;
         if let Some(link) = state
             .links
@@ -1169,7 +1145,7 @@ impl Network {
         Ok(())
     }
     /// Admit a new ordinary proxy flow. Balanced and bandwidth use every
-    /// healthy, under-budget path, including quality standby. Explicit latency
+    /// healthy path, including quality standby. Explicit latency
     /// and stability retain their existing preferred-path and failover rules.
     pub fn acquire_for(
         self: &Arc<Self>,
@@ -1179,7 +1155,6 @@ impl Network {
     ) -> Option<PathLease> {
         let now = Instant::now();
         let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
         refresh_standby(&mut state, now);
         let strategy = if valid_strategy(strategy) {
             strategy.to_owned()
@@ -1193,11 +1168,7 @@ impl Network {
         let mut candidates: Vec<_> = state
             .links
             .values()
-            .filter(|link| {
-                link.usable(now)
-                    && !state.budget.over(&link.iface.name)
-                    && !excluded.contains(&link.iface.name)
-            })
+            .filter(|link| link.usable(now) && !excluded.contains(&link.iface.name))
             .map(|link| {
                 let score = direction_weight(link, &strategy, direction, now)
                     / (1.0 + link.pressure(direction, now));
@@ -1314,7 +1285,6 @@ impl Network {
     ) -> Option<PathLease> {
         let now = Instant::now();
         let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
         refresh_standby(&mut state, now);
         let strategy = if valid_strategy(strategy) {
             strategy
@@ -1324,12 +1294,7 @@ impl Network {
         let mut candidates: Vec<_> = state
             .links
             .values()
-            .filter(|l| {
-                l.usable(now)
-                    && !state.budget.over(&l.iface.name)
-                    && !excluded.contains(&l.iface.name)
-                    && (bulk || !l.standby)
-            })
+            .filter(|l| l.usable(now) && !excluded.contains(&l.iface.name) && (bulk || !l.standby))
             .map(|l| {
                 (
                     l.iface.name.clone(),
@@ -1350,11 +1315,7 @@ impl Network {
             candidates = state
                 .links
                 .values()
-                .filter(|l| {
-                    l.usable(now)
-                        && !state.budget.over(&l.iface.name)
-                        && !excluded.contains(&l.iface.name)
-                })
+                .filter(|l| l.usable(now) && !excluded.contains(&l.iface.name))
                 .map(|l| (l.iface.name.clone(), weight(l, strategy, now), l.active))
                 .collect();
         }
@@ -1374,7 +1335,6 @@ impl Network {
                 .filter(|link| {
                     link.usable(now)
                         && !link.only_suspect(now)
-                        && !state.budget.over(&link.iface.name)
                         && !excluded.contains(&link.iface.name)
                 })
                 .map(|link| {
@@ -1482,27 +1442,21 @@ impl Network {
         self.can_transfer(iface)
     }
     pub fn can_transfer(&self, iface: &Interface) -> bool {
-        let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
-        !state.budget.over(&iface.name)
-            && state
-                .links
-                .get(&iface.name)
-                .is_some_and(|l| l.iface.epoch == iface.epoch && l.usable(Instant::now()))
+        self.lock()
+            .links
+            .get(&iface.name)
+            .is_some_and(|l| l.iface.epoch == iface.epoch && l.usable(Instant::now()))
     }
     /// Continuation gate for an already established, interface-bound stream.
     /// Independent health probes govern new admission; they cannot revoke a
     /// working TCP/TLS stream. Its socket keeps its original binding and still
-    /// stops on interface removal/replacement, quota, cancellation or I/O error.
+    /// stops on interface removal/replacement, cancellation or I/O error.
     /// Never use this gate to admit or reconnect a new socket or download job.
     pub fn can_continue_stream(&self, iface: &Interface) -> bool {
-        let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
-        !state.budget.over(&iface.name)
-            && state
-                .links
-                .get(&iface.name)
-                .is_some_and(|link| link.iface.epoch == iface.epoch)
+        self.lock()
+            .links
+            .get(&iface.name)
+            .is_some_and(|link| link.iface.epoch == iface.epoch)
     }
     /// Keep IPv6 preference when both families are comparable, but do not give
     /// a suspect or unavailable IPv6 family a head start over proven IPv4.
@@ -1519,12 +1473,7 @@ impl Network {
             })
     }
     pub fn validate_addr(&self, iface: &Interface, addr: SocketAddr, _bulk: bool) -> bool {
-        let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
-        if state.budget.over(&iface.name) {
-            return false;
-        }
-        state
+        self.lock()
             .links
             .get(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
@@ -1570,11 +1519,10 @@ impl Network {
         // cannot quarantine a separately proven family. Physical removal can.
         let hard = physical_hard || family_hard;
         let mut state = self.lock();
-        let no_alternative = !state.links.values().any(|other| {
-            other.iface.name != iface.name
-                && other.usable(now)
-                && !state.budget.over(&other.iface.name)
-        });
+        let no_alternative = !state
+            .links
+            .values()
+            .any(|other| other.iface.name != iface.name && other.usable(now));
         let dispatched_round = state.next_round;
         if let Some(link) = state
             .links
@@ -1628,10 +1576,10 @@ impl Network {
     fn account(&self, iface: &Interface, up: u64, down: u64, probe: bool) {
         let now = Instant::now();
         let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
-        // Physically consumed bytes remain chargeable even if an epoch changed
-        // while an old flow completed. They must not affect new path capacity.
-        state.budget.add(&iface.name, up.saturating_add(down));
+        state.usage.roll(&Usage::current_month());
+        // Count bytes from a previous interface epoch in total usage only.
+        // They must not affect the current path capacity.
+        state.usage.add(&iface.name, up.saturating_add(down));
         if let Some(link) = state
             .links
             .get_mut(&iface.name)
@@ -1701,7 +1649,7 @@ impl Network {
     pub fn snapshot(&self) -> Vec<LinkStatus> {
         let now = Instant::now();
         let mut state = self.lock();
-        state.budget.roll(&Budget::current_month());
+        state.usage.roll(&Usage::current_month());
         refresh_standby(&mut state, now);
         let total_bytes: u64 = state
             .links
@@ -1712,7 +1660,7 @@ impl Network {
         let total_weight: f64 = state
             .links
             .values()
-            .filter(|l| l.usable(now) && !state.budget.over(&l.iface.name) && !l.standby)
+            .filter(|l| l.usable(now) && !l.standby)
             .map(|l| weight(l, &state.strategy, now))
             .sum();
         state
@@ -1720,13 +1668,10 @@ impl Network {
             .values()
             .map(|link| {
                 let h = link.best_health(now);
-                let over = state.budget.over(&link.iface.name);
                 let usable = link.usable(now);
-                let eligible = usable && !over && !link.standby;
+                let eligible = usable && !link.standby;
                 let stale = h.admitted && !usable;
-                let reason = if over {
-                    "monthly data cap reached".into()
-                } else if stale {
+                let reason = if stale {
                     "authenticated payload proof expired; awaiting fresh round".into()
                 } else if link.standby {
                     "healthy quality standby; available to automatic balancing, bulk and failover"
@@ -1768,21 +1713,10 @@ impl Network {
                             || link.v6.phase == Phase::Quarantined),
                     standby: link.standby,
                     eligible,
-                    automatic_eligible: usable && !over && !link.only_suspect(now),
-                    bulk_eligible: usable && !over,
+                    automatic_eligible: usable && !link.only_suspect(now),
+                    bulk_eligible: usable,
                     active_flows: link.active,
-                    used_bytes: state
-                        .budget
-                        .used
-                        .get(&link.iface.name)
-                        .copied()
-                        .unwrap_or(0),
-                    cap_bytes: state
-                        .budget
-                        .caps
-                        .get(&link.iface.name)
-                        .copied()
-                        .unwrap_or(0),
+                    used_bytes: state.usage.used.get(&link.iface.name).copied().unwrap_or(0),
                     up_bytes: link.up,
                     down_bytes: link.down,
                     share_pct: if eligible && total_weight > 0.0 {
@@ -1886,7 +1820,7 @@ fn refresh_standby(state: &mut State, now: Instant) {
     let healthy: Vec<_> = state
         .links
         .values()
-        .filter(|l| l.usable(now) && !state.budget.over(&l.iface.name))
+        .filter(|l| l.usable(now))
         .map(|l| {
             let h = l.best_health(now);
             (
@@ -1898,7 +1832,7 @@ fn refresh_standby(state: &mut State, now: Instant) {
         })
         .collect();
     // A diagnostic LAN is not an Internet fallback. Reconcile immediately
-    // when a proven alternate disappears, expires or reaches its quota,
+    // when a proven alternate disappears or its proof expires,
     // without waiting for another probe result from the quarantined link.
     // This changes monitoring only: protect_last_path never grants admission.
     for link in state.links.values_mut() {
@@ -1917,8 +1851,8 @@ fn refresh_standby(state: &mut State, now: Instant) {
         .fold(f64::INFINITY, f64::min);
     // Absolute jitter thresholds and recovery hysteresis can otherwise bench
     // every usable link. Choose one current preferred path by measured quality,
-    // and admit it immediately even if it was the previous standby. Quota and
-    // authenticated health are already required by the candidate set.
+    // and admit it immediately even if it was the previous standby. The
+    // candidate set already requires authenticated health.
     let preferred = healthy
         .iter()
         .min_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.1.total_cmp(&b.1)))
@@ -3287,15 +3221,8 @@ mod tests {
         }
     }
     #[test]
-    fn early_range_sampling_respects_path_health_quality_and_budget() {
-        for case in [
-            "idle",
-            "known",
-            "standby",
-            "unadmitted",
-            "excluded",
-            "capped",
-        ] {
+    fn early_range_sampling_respects_path_health_quality_and_exclusions() {
+        for case in ["idle", "known", "standby", "unadmitted", "excluded"] {
             let (_dir, n) = fixture(vec![iface("fast"), iface("new")]);
             set_direction_capacities(&n, "fast", 20.0, 20.0);
             if case == "known" {
@@ -3312,11 +3239,6 @@ mod tests {
             if case == "unadmitted" {
                 assert!(n.set_fixture_admitted("new", false));
             }
-            if case == "capped" {
-                let mut state = n.lock();
-                state.budget.caps.insert("new".into(), 1);
-                state.budget.add("new", 1);
-            }
             let excluded = if case == "excluded" {
                 vec!["new".into()]
             } else {
@@ -3326,7 +3248,7 @@ mod tests {
                 .acquire_for_range(&excluded, 100_000_000, Duration::from_secs(1))
                 .unwrap();
             assert!(!next.early_bulk_probe, "unexpected early sample: {case}");
-            if ["unadmitted", "excluded", "capped"].contains(&case) {
+            if ["unadmitted", "excluded"].contains(&case) {
                 assert_eq!(next.iface.name, "fast", "ineligible path selected: {case}");
             }
         }
@@ -3738,13 +3660,8 @@ mod tests {
         assert_eq!(lease.iface.name, "fast");
     }
     #[test]
-    fn automatic_admission_keeps_quota_health_exclusion_and_epoch_boundaries() {
-        let (_dir, n) = fixture(vec![iface("quota"), iface("unproven"), iface("good")]);
-        {
-            let mut state = n.lock();
-            state.budget.caps.insert("quota".into(), 100);
-            state.budget.used.insert("quota".into(), 100);
-        }
+    fn automatic_admission_keeps_health_exclusion_and_epoch_boundaries() {
+        let (_dir, n) = fixture(vec![iface("unproven"), iface("good")]);
         assert!(n.set_fixture_admitted("unproven", false));
         for direction in [
             FlowDirection::Unknown,
@@ -3844,26 +3761,6 @@ mod tests {
             n.acquire("balanced", false, &[]).unwrap().iface.name,
             "phone"
         );
-        {
-            let mut state = n.lock();
-            state.budget.caps.insert("phone".into(), 1);
-            state.budget.used.insert("phone".into(), 1);
-        }
-        let status = n.snapshot();
-        assert!(
-            status
-                .iter()
-                .find(|l| l.iface.name == "wifi")
-                .unwrap()
-                .eligible
-        );
-        assert!(
-            !status
-                .iter()
-                .find(|l| l.iface.name == "phone")
-                .unwrap()
-                .bulk_eligible
-        );
     }
     #[test]
     fn both_families_and_bulk_standby_remain_independent() {
@@ -3953,12 +3850,16 @@ mod tests {
         assert!(n.validate_addr(&one, "[::1]:443".parse().unwrap(), false));
     }
     #[test]
-    fn budget_separates_user_and_probe_bytes_and_revalidates_live_cap() {
-        let (dir, n) = fixture(vec![iface("one")]);
+    fn usage_separates_user_and_probe_bytes_and_ignores_legacy_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cellcap-gb"), "0.00000001").unwrap();
+        let mut link = iface("one");
+        link.cellular = true;
+        let mut config = NetworkConfig::new(dir.path().into());
+        config.fixed_interfaces = Some(vec![link]);
+        config.allow_loopback_tests = true;
+        let n = Network::new(config).unwrap();
         let one = n.interfaces().remove(0);
-        {
-            n.lock().budget.caps.insert("one".into(), 100);
-        }
         n.add_probe_bytes(&one, 5, 10);
         n.add_bytes(&one, 20, 30);
         let status = &n.snapshot()[0];
@@ -3966,8 +3867,8 @@ mod tests {
         assert_eq!(status.up_bytes, 20);
         assert_eq!(status.down_bytes, 30);
         n.add_bytes(&one, 0, 35);
-        assert!(!n.can_transfer(&one));
-        assert!(n.acquire("balanced", true, &[]).is_none());
+        assert!(n.can_transfer(&one));
+        assert!(n.acquire("balanced", true, &[]).is_some());
         n.persist().unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("usage.json")).unwrap()).unwrap();
@@ -4129,7 +4030,7 @@ mod tests {
     }
     #[test]
     fn diagnostic_lan_does_not_count_as_a_proven_internet_alternative() {
-        for loss in ["removed", "expired", "quota"] {
+        for loss in ["removed", "expired"] {
             let (_dir, n) = fixture(vec![iface("wifi"), iface("tether"), iface("diagnostic")]);
             let wifi = n
                 .interfaces()
@@ -4166,10 +4067,6 @@ mod tests {
                         );
                         tether.v6.last_proof = tether.v4.last_proof;
                     }
-                    "quota" => {
-                        state.budget.caps.insert("tether".into(), 1);
-                        state.budget.add("tether", 1);
-                    }
                     _ => unreachable!(),
                 }
                 refresh_standby(&mut state, Instant::now());
@@ -4182,7 +4079,7 @@ mod tests {
             assert!(
                 n.acquire_for("balanced", FlowDirection::Unknown, &[])
                     .is_none(),
-                "{loss}: quota and proof gates remain"
+                "{loss}: proof gates remain"
             );
         }
     }
@@ -4479,8 +4376,8 @@ mod tests {
         assert_eq!(n.snapshot()[0].active_flows, 1);
     }
     #[test]
-    fn established_stream_continuation_still_rejects_quota_epoch_and_removal() {
-        for boundary in ["quota", "epoch", "removed"] {
+    fn established_stream_continuation_rejects_epoch_changes_and_removal() {
+        for boundary in ["epoch", "removed"] {
             let (_dir, n) = fixture(vec![iface("one")]);
             let lease = n
                 .acquire_for("balanced", FlowDirection::Unknown, &[])
@@ -4488,10 +4385,6 @@ mod tests {
             let path = lease.iface.clone();
             assert!(n.can_continue_stream(&path));
             match boundary {
-                "quota" => {
-                    n.lock().budget.caps.insert("one".into(), 100);
-                    n.add_bytes(&path, 100, 0);
-                }
                 "epoch" => {
                     let mut replacement = path.clone();
                     replacement.dns.push("127.0.0.53".into());

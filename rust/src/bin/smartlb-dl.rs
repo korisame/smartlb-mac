@@ -1,4 +1,4 @@
-//! Thin authenticated client for the daemon's shared-budget download engine.
+//! Thin authenticated client for the daemon's download engine.
 use clap::Parser;
 use reqwest::{Client, StatusCode};
 use smartlb::download::{DownloadRequest, JobStatus};
@@ -8,7 +8,7 @@ use url::Url;
 #[derive(Debug, Parser)]
 #[command(
     name = "smartlb-dl-rust",
-    about = "Download through the running SmartLB daemon and its shared network budget"
+    about = "Download through the running SmartLB daemon"
 )]
 struct Args {
     /// Artifact URL (HTTPS in normal operation).

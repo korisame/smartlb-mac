@@ -659,14 +659,6 @@ impl DownloadManager {
                 changes = Some(self.network.subscribe_admission_changes());
                 continue;
             }
-            let paths = self.network.snapshot();
-            if !paths.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| path.cap_bytes > 0 && path.used_bytes >= path.cap_bytes)
-            {
-                return Err("all network paths reached their data budget".into());
-            }
             // Waiting does not consume an HTTP retry or admit a stale epoch. A
             // recovered path still has to pass Network.acquire before any I/O.
             tokio::select! {
@@ -675,8 +667,7 @@ impl DownloadManager {
                 _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
                 _ = tokio::time::sleep_until(deadline) => return Err("no healthy admitted path recovered within 30 seconds".into()),
                 _ = changes.as_mut().expect("subscribed before waiting").changed() => {},
-                // Preserve the previous bounded retry for budget changes and
-                // other conditions that don't emit an admission event.
+                // Recheck conditions that do not emit an admission event.
                 _ = tokio::time::sleep(recheck) => {},
             }
         }
@@ -854,7 +845,7 @@ impl DownloadManager {
                         let result = async {
                             let body = body?;
                             if !self.network.can_continue_stream(iface) {
-                                return Err("interface epoch or budget changed".into());
+                                return Err("interface epoch changed".into());
                             }
                             let length = body.len() as u64;
                             let destination = file.clone();
@@ -993,7 +984,7 @@ impl DownloadManager {
                         return Err("complete artifact exceeded declared size".into());
                     }
                     if !self.network.can_continue_stream(iface) {
-                        return Err("interface epoch or budget changed".into());
+                        return Err("interface epoch changed".into());
                     }
                     let destination = file.clone();
                     let offset = received - bytes.len() as u64;
@@ -1006,7 +997,7 @@ impl DownloadManager {
                     return Err("complete artifact body is truncated".into());
                 }
                 if !self.network.can_continue_stream(iface) {
-                    return Err("interface epoch or budget changed".into());
+                    return Err("interface epoch changed".into());
                 }
                 job.status.lock().unwrap().total_bytes = received;
                 job.committed(iface, received);
@@ -1105,7 +1096,7 @@ impl DownloadManager {
     async fn client(&self, job: &Job, url: &Url, iface: &Interface) -> Result<BoundClient, String> {
         check_cancel(job)?;
         if !self.network.validate(iface, true) {
-            return Err("interface epoch, health or budget changed".into());
+            return Err("interface epoch or health changed".into());
         }
         bound_interface_name(iface, self.network.allow_loopback_tests())?;
         let host = url
@@ -1244,7 +1235,7 @@ impl DownloadManager {
             .remote_addr()
             .ok_or("transport: missing bound artifact peer address")?;
         if !self.network.validate_addr(iface, remote, true) {
-            return Err("interface epoch, health or budget changed".into());
+            return Err("interface epoch or health changed".into());
         }
         self.network.connected(iface);
         Ok(response)
@@ -1290,7 +1281,7 @@ impl DownloadManager {
                 return Err("range body exceeds declared range".into());
             }
             if !self.network.can_continue_stream(iface) {
-                return Err("interface epoch or budget changed".into());
+                return Err("interface epoch changed".into());
             }
             buffer.extend_from_slice(&bytes);
         }
@@ -1320,7 +1311,7 @@ impl DownloadManager {
                 // Admission was checked before the request and when its
                 // response arrived. Later negative proofs cannot by themselves
                 // interrupt useful bytes already arriving on this socket.
-                _ = continuation.tick() => { if !self.network.can_continue_stream(iface) { return Err("interface epoch or budget changed".into()); } },
+                _ = continuation.tick() => { if !self.network.can_continue_stream(iface) { return Err("interface epoch changed".into()); } },
                 value = stream.next() => return value.transpose().map_err(|_| "transport: artifact body transfer failed".into()),
             }
         }

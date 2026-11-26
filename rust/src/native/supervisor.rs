@@ -20,8 +20,6 @@ pub struct Link {
     pub ipv4_probe_error: String,
     pub cellular: bool,
     pub quarantined: bool,
-    pub used_bytes: u64,
-    pub cap_bytes: u64,
 }
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(default)]
@@ -34,31 +32,25 @@ pub fn route_paths(snapshot: &Snapshot) -> Vec<RoutePath> {
     snapshot
         .ifaces
         .iter()
-        .map(|l| {
-            let over_quota = l.cap_bytes > 0 && l.used_bytes >= l.cap_bytes;
-            RoutePath {
-                device: l.name.clone(),
-                epoch: l.epoch,
-                score: l.score,
-                tether: l.cellular,
-                verified: l.ipv4_health == "active"
-                    && (0..=15000).contains(&l.ipv4_proof_age_ms)
-                    && !l.quarantined
-                    && !over_quota,
-                provisional_fallback: l.ipv4_health == "active"
-                    && (0..=10000).contains(&l.ipv4_proof_age_ms)
-                    && !l.quarantined
-                    && !over_quota,
-                // One failed authenticated round is a provisional warning,
-                // not quarantine. A verified alternative may be preferred for
-                // new native traffic while this path is independently checked.
-                provisional_failure: l.ipv4_health == "suspect" && !l.ipv4_probe_error.is_empty(),
-                unusable: over_quota
-                    || l.quarantined
-                    || ["quarantined", "down", "unavailable", "stale"]
-                        .contains(&l.ipv4_health.as_str())
-                    || l.ipv4_proof_age_ms > HEALTH_PROOF_FRESHNESS.as_millis() as i64,
-            }
+        .map(|l| RoutePath {
+            device: l.name.clone(),
+            epoch: l.epoch,
+            score: l.score,
+            tether: l.cellular,
+            verified: l.ipv4_health == "active"
+                && (0..=15000).contains(&l.ipv4_proof_age_ms)
+                && !l.quarantined,
+            provisional_fallback: l.ipv4_health == "active"
+                && (0..=10000).contains(&l.ipv4_proof_age_ms)
+                && !l.quarantined,
+            // One failed authenticated round is a provisional warning,
+            // not quarantine. A verified alternative may be preferred for
+            // new native traffic while this path is independently checked.
+            provisional_failure: l.ipv4_health == "suspect" && !l.ipv4_probe_error.is_empty(),
+            unusable: l.quarantined
+                || ["quarantined", "down", "unavailable", "stale"]
+                    .contains(&l.ipv4_health.as_str())
+                || l.ipv4_proof_age_ms > HEALTH_PROOF_FRESHNESS.as_millis() as i64,
         })
         .collect()
 }
@@ -233,13 +225,6 @@ mod tests {
                     ipv4_proof_age_ms: -1,
                     ..Default::default()
                 },
-                Link {
-                    name: "quota".into(),
-                    ipv4_health: "active".into(),
-                    used_bytes: 1024,
-                    cap_bytes: 1024,
-                    ..Default::default()
-                },
             ],
             ..Default::default()
         };
@@ -247,7 +232,6 @@ mod tests {
         assert!(paths[0].verified && !paths[0].unusable);
         assert!(!paths[1].verified && !paths[1].unusable);
         assert!(!paths[2].verified && !paths[2].unusable);
-        assert!(!paths[3].verified && paths[3].unusable);
     }
     #[test]
     fn native_failure_waits_until_core_proof_freshness_expires() {
@@ -279,7 +263,7 @@ mod tests {
         }
     }
     #[test]
-    fn failed_ipv4_phase_and_quota_override_fresh_proof() {
+    fn failed_ipv4_phase_and_quarantine_override_fresh_proof() {
         for phase in ["quarantined", "down", "unavailable", "stale"] {
             let path = route_paths(&Snapshot {
                 ifaces: vec![Link {
@@ -293,22 +277,18 @@ mod tests {
             .unwrap();
             assert!(!path.verified && path.unusable, "phase={phase}");
         }
-        for (quarantined, used_bytes, cap_bytes) in [(true, 0, 0), (false, 1024, 1024)] {
-            let path = route_paths(&Snapshot {
-                ifaces: vec![Link {
-                    ipv4_health: "active".into(),
-                    ipv4_proof_age_ms: 1000,
-                    quarantined,
-                    used_bytes,
-                    cap_bytes,
-                    ..Default::default()
-                }],
+        let path = route_paths(&Snapshot {
+            ifaces: vec![Link {
+                ipv4_health: "active".into(),
+                ipv4_proof_age_ms: 1000,
+                quarantined: true,
                 ..Default::default()
-            })
-            .pop()
-            .unwrap();
-            assert!(!path.verified && path.unusable);
-        }
+            }],
+            ..Default::default()
+        })
+        .pop()
+        .unwrap();
+        assert!(!path.verified && path.unusable);
     }
     #[test]
     fn only_a_suspect_path_with_a_current_probe_error_is_provisional() {

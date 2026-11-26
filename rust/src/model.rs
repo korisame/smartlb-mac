@@ -60,13 +60,12 @@ pub struct LinkStatus {
     pub quarantined: bool,
     pub standby: bool,
     pub eligible: bool,
-    /// Proven beyond a suspect-only state and within budget; may include standby.
+    /// Proven beyond a suspect-only state; may include standby.
     #[serde(default)]
     pub automatic_eligible: bool,
     pub bulk_eligible: bool,
     pub active_flows: u64,
     pub used_bytes: u64,
-    pub cap_bytes: u64,
     pub up_bytes: u64,
     pub down_bytes: u64,
     pub share_pct: f64,

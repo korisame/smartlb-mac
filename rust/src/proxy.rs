@@ -892,7 +892,7 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin + AsRef<TcpS
             if !network.can_continue_stream(iface) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "established stream interface epoch or budget no longer valid",
+                    "established stream interface epoch no longer valid",
                 ));
             }
             let written = write.write(&buffer[sent..n]).await?;
@@ -1445,22 +1445,7 @@ mod tests {
     fn fixture(
         ifaces: Vec<Interface>,
     ) -> (tempfile::TempDir, Arc<Network>, Arc<Telemetry>, Arc<Server>) {
-        fixture_with_cap(ifaces, None)
-    }
-    fn fixture_with_cap(
-        ifaces: Vec<Interface>,
-        cap: Option<(&str, u64)>,
-    ) -> (tempfile::TempDir, Arc<Network>, Arc<Telemetry>, Arc<Server>) {
         let dir = tempfile::tempdir().unwrap();
-        if let Some((name, bytes)) = cap {
-            let caps = std::collections::BTreeMap::from([(name.to_owned(), bytes)]);
-            let usage = serde_json::json!({"month": chrono::Local::now().format("%Y-%m").to_string(), "used": {}, "caps": caps});
-            std::fs::write(
-                dir.path().join("usage.json"),
-                serde_json::to_vec(&usage).unwrap(),
-            )
-            .unwrap();
-        }
         let mut config = crate::model::NetworkConfig::new(dir.path().into());
         config.fixed_interfaces = Some(ifaces);
         config.allow_loopback_tests = true;
@@ -2132,37 +2117,6 @@ mod tests {
                 .is_none()
         );
         assert_eq!(stats.snapshot()["up_bytes"], uploaded.len() as u64 + 5);
-    }
-    #[tokio::test]
-    async fn established_relay_still_cuts_off_at_the_monthly_quota() {
-        let (_dir, network, _stats, server) =
-            fixture_with_cap(vec![loopback_iface("fixture")], Some(("fixture", 1)));
-        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (mut client, task) = establish(
-            server,
-            backend.local_addr().unwrap(),
-            CancellationToken::new(),
-        )
-        .await;
-        let (mut upstream, _) = backend.accept().await.unwrap();
-        let iface = network.interfaces().remove(0);
-        network.add_bytes(&iface, 1, 0);
-        client.write_all(b"over quota").await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        let mut byte = [0; 1];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), upstream.read(&mut byte))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
-        assert_eq!(network.snapshot()[0].used_bytes, 1);
-        assert_eq!(network.snapshot()[0].active_flows, 0);
     }
     #[tokio::test]
     async fn generic_tcp_transfers_use_both_paths_automatically_and_learn_upload() {
