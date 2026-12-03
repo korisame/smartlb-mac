@@ -3,7 +3,11 @@ use super::contracts::*;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -27,7 +31,18 @@ impl Paths {
                         .map(PathBuf::from)
                 })
             })
-            .unwrap_or_else(|| home.join("ClaudeCode/smartlb-mac"));
+            .or_else(|| {
+                [
+                    PathBuf::from("/opt/homebrew/opt/smartlb/libexec"),
+                    PathBuf::from("/usr/local/opt/smartlb/libexec"),
+                    home.join(".local/share/smartlb"),
+                ]
+                .into_iter()
+                .find(|p| p.join("bin/smartlbctl").exists())
+            })
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| home.join(".local/share/smartlb"))
+            });
         let state = std::env::var_os("SMARTLB_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config/smartlb"));
@@ -44,6 +59,7 @@ impl Paths {
 pub struct Snapshot {
     pub daemon: bool,
     pub proxy: bool,
+    pub preference: Preference,
     pub mode: String,
     pub net_state: String,
     pub status: Option<Status>,
@@ -56,16 +72,27 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn line(&self) -> &str {
-        match self.mode.as_str() {
-            "manual-off" => match self.net_state.as_str() {
+        self.line_in(Lang::It)
+    }
+    pub fn line_in(&self, lang: Lang) -> &str {
+        match (lang, self.mode.as_str()) {
+            (Lang::It, "manual-off") => match self.net_state.as_str() {
                 "captive" => "Proxy spento da te, login rete richiesto",
                 "offline" => "Proxy spento da te, nessuna connessione",
                 _ => "Proxy spento da te, internet diretto",
             },
-            "dns-fallback" => "DNS di sistema rotto, risolve SmartLB",
-            "direct" => "Internet diretto verificato",
-            "fallback" => "Proxy in pausa, internet diretto",
-            _ => {
+            (Lang::En, "manual-off") => match self.net_state.as_str() {
+                "captive" => "Paused manually, Wi-Fi login required",
+                "offline" => "Paused manually, no Internet access",
+                _ => "Paused manually, direct Internet",
+            },
+            (Lang::It, "dns-fallback") => "DNS di sistema rotto, risolve SmartLB",
+            (Lang::En, "dns-fallback") => "System DNS unreachable, SmartLB resolving",
+            (Lang::It, "direct") => "Internet diretto verificato",
+            (Lang::En, "direct") => "Direct Internet verified",
+            (Lang::It, "fallback") => "Proxy in pausa, internet diretto",
+            (Lang::En, "fallback") => "Proxy paused, direct Internet active",
+            (Lang::It, _) => {
                 if !self.daemon {
                     if self.net_state == "open" {
                         "Daemon fermo, internet diretto"
@@ -94,6 +121,35 @@ impl Snapshot {
                     "In pausa, proxy fermo"
                 }
             }
+            (Lang::En, _) => {
+                if !self.daemon {
+                    if self.net_state == "open" {
+                        "Engine stopped, direct Internet"
+                    } else {
+                        "Engine stopped, connectivity unverified"
+                    }
+                } else if matches!(self.mode.as_str(), "verifica" | "offline") {
+                    if self.proxy {
+                        "Proxy configured, verifying connectivity"
+                    } else {
+                        "Verifying connectivity"
+                    }
+                } else if self.mode == "attesa" && self.net_state == "open" {
+                    "Direct Internet verified, proxy cooling down"
+                } else if self.proxy {
+                    if self.mode == "balanced" {
+                        "Proxy verified, traffic balanced"
+                    } else {
+                        "Proxy active"
+                    }
+                } else if self.net_state == "captive" {
+                    "Wi-Fi captive login required"
+                } else if self.net_state == "offline" {
+                    "No Internet connection"
+                } else {
+                    "Paused, proxy off"
+                }
+            }
         }
     }
 }
@@ -104,6 +160,13 @@ pub enum Request {
         enable: bool,
         retry_now: bool,
     },
+    SetPreference(Preference),
+    CheckUpdates {
+        manual: bool,
+    },
+    InstallUpdate,
+    DismissUpdate(String),
+    SetAutoCheckUpdates(bool),
     Downloads,
     Start {
         url: String,
@@ -119,6 +182,12 @@ pub enum Event {
     Snapshot {
         snapshot: Box<Snapshot>,
         manual: bool,
+    },
+    UpdateState {
+        banner: Option<UpdateBanner>,
+        menubar_dot: Option<(String, String)>,
+        auto_check_enabled: bool,
+        manual_note: Option<String>,
     },
     Downloads(Result<Vec<DownloadJob>, String>),
     Migration(bool),
@@ -655,6 +724,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
     Snapshot {
         daemon,
         proxy,
+        preference: coord.preference,
         mode: if is_captive {
             "captive".into()
         } else {
@@ -711,6 +781,65 @@ async fn jobs(paths: &Paths, client: &reqwest::Client) -> Result<Vec<DownloadJob
     jobs.reverse();
     Ok(jobs)
 }
+fn emit_update_state(
+    state_dir: &std::path::Path,
+    events: &mpsc::Sender<Event>,
+    installing: bool,
+    manual_note: Option<String>,
+) {
+    let st = crate::control::update::load_state(state_dir);
+    let current = env!("CARGO_PKG_VERSION");
+    let menubar_dot = crate::control::update::cached_available_update_for(&st, current, true);
+    let banner = crate::control::update::cached_available_update_for(&st, current, false).map(
+        |(tag, html_url)| UpdateBanner {
+            tag,
+            html_url,
+            installing,
+        },
+    );
+    let _ = events.send(Event::UpdateState {
+        banner,
+        menubar_dot,
+        auto_check_enabled: st.auto_check_enabled,
+        manual_note,
+    });
+}
+
+fn spawn_update_check(
+    state_dir: PathBuf,
+    events: mpsc::Sender<Event>,
+    in_flight: Arc<AtomicBool>,
+    install_flag: Arc<AtomicBool>,
+    manual: bool,
+) {
+    if in_flight.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let res = crate::control::update::check_updates_once(&state_dir, manual).await;
+        let installing = install_flag.load(Ordering::SeqCst);
+        let manual_note = if manual {
+            match &res {
+                Ok(st) => {
+                    match crate::control::update::cached_available_update_for(
+                        st,
+                        env!("CARGO_PKG_VERSION"),
+                        true,
+                    ) {
+                        Some((tag, _)) => Some(format!("Update {tag} available")),
+                        None => Some(format!("Up to date (v{})", env!("CARGO_PKG_VERSION"))),
+                    }
+                }
+                Err(e) => Some(format!("Update check failed: {e}")),
+            }
+        } else {
+            None
+        };
+        emit_update_state(&state_dir, &events, installing, manual_note);
+        in_flight.store(false, Ordering::SeqCst);
+    });
+}
+
 pub fn start(paths: Paths) -> Worker {
     let (tx, requests) = mpsc::channel();
     let (events, rx) = mpsc::channel();
@@ -725,6 +854,11 @@ pub fn start(paths: Paths) -> Worker {
                 let clients = ProbeClients::new();
                 let client = &clients.api;
                 let mut history = History::default();
+                let booted_at = Instant::now();
+                let mut last_update_gate = Instant::now() - Duration::from_secs(600);
+                let update_in_flight = Arc::new(AtomicBool::new(false));
+                let install_in_progress = Arc::new(AtomicBool::new(false));
+                emit_update_state(&paths.state, &events, false, None);
                 while let Ok(first) = requests.recv() {
                     let mut batch = vec![first];
                     while let Ok(more) = requests.try_recv() {
@@ -795,6 +929,122 @@ pub fn start(paths: Paths) -> Worker {
                                     snapshot: Box::new(snapshot),
                                     manual: false,
                                 });
+                                if booted_at.elapsed() >= Duration::from_secs(20)
+                                    && last_update_gate.elapsed() >= Duration::from_secs(300)
+                                {
+                                    last_update_gate = Instant::now();
+                                    let st = crate::control::update::load_state(&paths.state);
+                                    if crate::control::update::should_check_now(
+                                        &st,
+                                        crate::control::update::now_secs(),
+                                    ) {
+                                        spawn_update_check(
+                                            paths.state.clone(),
+                                            events.clone(),
+                                            update_in_flight.clone(),
+                                            install_in_progress.clone(),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            Request::SetPreference(pref) => {
+                                let val = match pref {
+                                    Preference::Automatic => "automatic",
+                                    Preference::On => "on",
+                                    Preference::Off => "off",
+                                };
+                                let r = ctl(&paths, &["proxy-pref", val]).await;
+                                if r.status != 0 {
+                                    history.snapshot.message =
+                                        Some(first_line(r.error_text()).to_string());
+                                } else {
+                                    history.snapshot.message = None;
+                                }
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::CheckUpdates { manual } => {
+                                spawn_update_check(
+                                    paths.state.clone(),
+                                    events.clone(),
+                                    update_in_flight.clone(),
+                                    install_in_progress.clone(),
+                                    manual,
+                                );
+                            }
+                            Request::InstallUpdate => {
+                                if !install_in_progress.swap(true, Ordering::SeqCst) {
+                                    emit_update_state(&paths.state, &events, true, None);
+                                    let ctl_path = paths.ctl();
+                                    let state_dir = paths.state.clone();
+                                    let ev_tx = events.clone();
+                                    let flag = install_in_progress.clone();
+                                    tokio::spawn(async move {
+                                        let launched = tokio::task::spawn_blocking(move || {
+                                            crate::control::update::spawn_detached_self_update(
+                                                &ctl_path,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(e.to_string()));
+                                        match launched {
+                                            Ok(()) => {
+                                                crate::control::update::send_notification(
+                                                    "SmartLB",
+                                                    "Installing update in the background…",
+                                                );
+                                                tokio::time::sleep(Duration::from_secs(120)).await;
+                                                flag.store(false, Ordering::SeqCst);
+                                                emit_update_state(&state_dir, &ev_tx, false, None);
+                                            }
+                                            Err(err) => {
+                                                flag.store(false, Ordering::SeqCst);
+                                                emit_update_state(
+                                                    &state_dir,
+                                                    &ev_tx,
+                                                    false,
+                                                    Some(format!("Update launch failed: {err}")),
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            Request::DismissUpdate(tag) => {
+                                crate::control::update::dismiss_tag(&paths.state, &tag);
+                                emit_update_state(
+                                    &paths.state,
+                                    &events,
+                                    install_in_progress.load(Ordering::SeqCst),
+                                    None,
+                                );
+                            }
+                            Request::SetAutoCheckUpdates(enabled) => {
+                                crate::control::update::set_auto_check_enabled(
+                                    &paths.state,
+                                    enabled,
+                                );
+                                emit_update_state(
+                                    &paths.state,
+                                    &events,
+                                    install_in_progress.load(Ordering::SeqCst),
+                                    None,
+                                );
+                                if enabled {
+                                    spawn_update_check(
+                                        paths.state.clone(),
+                                        events.clone(),
+                                        update_in_flight.clone(),
+                                        install_in_progress.clone(),
+                                        false,
+                                    );
+                                }
                             }
                             Request::Toggle { enable, retry_now } => {
                                 let mut message = None;

@@ -9,15 +9,15 @@
 	<key>CFBundleIconFile</key>
 	<string>SmartLB</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.shaun.smartlb</string>
+	<string>io.github.korisame.smartlb</string>
 	<key>CFBundleName</key>
 	<string>SmartLB</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>4.0.0</string>
+	<string>4.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>4.0.0</string>
+	<string>4.1.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

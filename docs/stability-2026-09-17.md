@@ -34,10 +34,7 @@ No running SmartLB processes existed at installation; none were started.
 Final scutil verification: HTTPEnable=0, HTTPSEnable=0, SOCKSEnable=0,
 ProxyAutoConfigEnable=0. Physical Wi-Fi/USB transitions remain untested.
 
-The installation backup was removed from the project at Shaun's request.
-Automatic approval rejected permanent deletion; the backup was moved to
-`~/.Trash/smartlb-backup-stability-20260917.i6sfLq.noindex` instead.
-Current application and source are retained.
+The temporary installation backup was removed from the project directory, retaining current source and binaries.
 
 Installed SHA-256:
 

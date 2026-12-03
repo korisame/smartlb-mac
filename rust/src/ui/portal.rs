@@ -48,7 +48,8 @@ pub fn warmup() {
     ONCE.call_once(|| unsafe {
         let monitor = nw_path_monitor_create();
         if !monitor.is_null() {
-            let queue = dispatch2::DispatchQueue::new("com.shaun.smartlb.network-warmup", None);
+            let queue =
+                dispatch2::DispatchQueue::new("io.github.korisame.smartlb.network-warmup", None);
             let block = RcBlock::new(|_: *mut c_void| {});
             nw_path_monitor_set_update_handler(monitor, &block);
             nw_path_monitor_set_queue(monitor, &*queue);

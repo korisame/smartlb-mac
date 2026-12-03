@@ -1,6 +1,6 @@
 # Automatic traffic, 19 October 2026
 
-Shaun wants available connections used automatically for browsing, downloads and uploads, without having to open the separate file downloader. For now the deployment must remain Mac-only; a remote relay is acceptable for later evaluation only if free and suitable for high traffic.
+Goal: use available connections automatically for browsing, downloads and uploads, without having to open the separate file downloader. Deployment remains Mac-only; a remote relay is acceptable for later evaluation only if free/self-hosted and suitable for high traffic.
 
 ## Current deliverable
 
@@ -33,7 +33,7 @@ A future bonding relay candidate is [mqvpn at commit 94f2774](https://github.com
 3. Payload direction is learned only after a meaningful byte threshold, has bounded memory and expiry, and is not persisted. Later matching flows can use it; existing flows remain intact. Probe traffic never trains user hints.
 4. Real local SOCKS upload/download fixtures verify complete payload/hash and half-close, automatic use of both controlled paths, and existing failures/cancellation/quota/epoch contracts. Cargo fmt/clippy/tests/release and affected Swift/Go/native integration gates pass.
 5. Verify staged executable before installing, preserve prior binaries, usage and services, and monitor direct Internet, SOCKS payload, API and proxy authority during activation. No physical interface changes or experimental TUN activation.
-6. Update the existing private GitHub repository with only reviewed source, after inventory, a complete source/history scan, secret/privacy review and remote verification. Preserve unrelated local documents and hooks.
+6. Update the GitHub repository with only reviewed source, after inventory, a complete source/history scan, secret/privacy review and remote verification. Preserve unrelated local documents and hooks.
 
 ## Rollback
 
@@ -83,9 +83,9 @@ After installation, the same Wi-Fi endpoint was tested again against the still-i
 
 If system-resolved addresses fail and scoped DNS returns permitted addresses, a proven alternate now starts while that path retries, without skipping the scoped DNS check. A loopback fixture made the scoped retry stall while a second path remained available; three connections took 752 to 755 ms before and 115 to 119 ms afterward, with correct bidirectional payload and released leases. An established relay carried data before and after the transition. A separate delayed sinkhole fixture verifies that a blocked name is not bypassed before the existing hedge. Physical two-interface failover has not yet been measured for this change.
 
-An address that definitively refuses a SOCKS connect now advances the next eligible address immediately, while pending attempts retain their stagger and may still win. In identical optimized-build loopback tests with an immediately refused IPv6 address followed by a working IPv4 listener, five connects took 60–62 ms before and under 1 ms afterward, with the same verified payload. This isolates the removed scheduling delay; it is not an Internet latency or physical failover measurement. Controlled asynchronous tests also cover the pending head start, cancellation of the loser and failure reporting.
+An address that definitively refuses a SOCKS connect now advances the next eligible address immediately, while pending attempts retain their stagger and may still win. In identical optimized-build loopback tests with an immediately refused IPv6 address followed by a working IPv4 listener, five connects took 60-62 ms before and under 1 ms afterward, with the same verified payload. This isolates the removed scheduling delay; it is not an Internet latency or physical failover measurement. Controlled asynchronous tests also cover the pending head start, cancellation of the loser and failure reporting.
 
-When all scoped DNS queries return a definite non-sinkhole error, the existing public fallback now starts immediately instead of waiting for the 450 ms head start. Pending scoped resolvers retain that head start and can still return a blocking answer; local-only names do not use public fallback. In optimized-build loopback fixtures with a fast scoped NXDOMAIN and a working fallback, five resolutions took 451–452 ms before and under 2 ms afterward. These are isolated scheduling measurements, not a claim about normal Internet DNS latency.
+When all scoped DNS queries return a definite non-sinkhole error, the existing public fallback now starts immediately instead of waiting for the 450 ms head start. Pending scoped resolvers retain that head start and can still return a blocking answer; local-only names do not use public fallback. In optimized-build loopback fixtures with a fast scoped NXDOMAIN and a working fallback, five resolutions took 451-452 ms before and under 2 ms afterward. These are isolated scheduling measurements, not a claim about normal Internet DNS latency.
 
 ## Checkpoint
 

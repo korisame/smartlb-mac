@@ -1,8 +1,8 @@
 # Browser download diagnostic
 
 Run `tests/browser_parallel/run.zsh` on macOS after building the Rust release
-daemon. The diagnostic needs Google Chrome, MacPilot, Node.js, Rust, OpenSSL,
-curl, and jq. Set `SMARTLB_DAEMON` or `SMARTLB_PILOT` to override their paths.
+daemon. The diagnostic needs Google Chrome, a Chrome CDP controller binary,
+Node.js, Rust, OpenSSL, curl, and jq. Set `SMARTLB_DAEMON` and `SMARTLB_PILOT`.
 
 The script starts its own SmartLB daemon and two logical loopback interfaces.
 It uses disposable headless Chrome profiles and a SOCKS filter that permits

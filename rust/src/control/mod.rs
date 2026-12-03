@@ -6,6 +6,7 @@ pub mod logfile;
 pub mod obs;
 pub mod proxyctl;
 mod sysproxy;
+pub mod update;
 
 /// Read-only check whether any physical macOS network service has SOCKS5 enabled.
 #[cfg(feature = "native-ui")]

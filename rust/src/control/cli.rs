@@ -132,8 +132,10 @@ Senza comando: tabella stato live\n\n\
   check-connectivity [--route socks|direct]  Prova payload HTTPS, sola lettura\n\
   proxy-pref        Preferenza persistente: automatic|on|off\n\
   captive           Helper captive portal (spegne proxy + apre login)\n\
+  update [--check]  Controlla o installa aggiornamenti da GitHub Releases\n\
+  version           Mostra la versione installata\n\
   panic             Kill switch: ripristina internet a default\n\
-  help              Questo help\n\n\
+  help              Questo help\n\n\\
 Opzioni sysproxy-on/off:\n\
   --mode manual|auto|safety\n\
   --generation N\n\
@@ -213,6 +215,9 @@ async fn panic(ctl: &Controller) -> i32 {
     // SAFETY: getuid has no arguments, pointers or ownership requirements.
     let uid = unsafe { libc::getuid() };
     for label in [
+        "io.github.korisame.smartlb-menubar",
+        "io.github.korisame.smartlb-guard",
+        "io.github.korisame.smartlbd",
         "com.shaun.smartlb-menubar",
         "com.shaun.smartlb-guard",
         "com.shaun.smartlb",
@@ -232,7 +237,7 @@ async fn panic(ctl: &Controller) -> i32 {
     ] {
         let _ = run_os("/usr/bin/pkill", &["-9", "-x", name]).await;
     }
-    let rank_socket = crate::native::routeassert::socket_path(uid);
+    let rank_socket = crate::native::routeassert::active_socket_path(uid);
     if rank_socket.exists()
         && let Err(error) = crate::native::routeassert::client_at(
             &rank_socket,
@@ -425,6 +430,21 @@ pub async fn run(mut args: Vec<String>) -> i32 {
             }
             println!("Fai il login. Poi, se vuoi SLB: smartlbctl sysproxy-on");
             result.err().map_or(0, |e| e.exit_code())
+        }
+        "update" => {
+            let check_only = rest.iter().any(|s| s == "--check");
+            let notify = rest.iter().any(|s| s == "--notify");
+            if rest.iter().any(|s| s != "--check" && s != "--notify") {
+                return fail("uso: smartlbctl update [--check] [--notify]");
+            }
+            match super::update::run_update(check_only, notify).await {
+                Ok(()) => 0,
+                Err(e) => fail(e),
+            }
+        }
+        "version" | "--version" | "-V" => {
+            println!("smartlbctl {}", env!("CARGO_PKG_VERSION"));
+            0
         }
         "panic" => panic(&ctl).await,
         _ => {

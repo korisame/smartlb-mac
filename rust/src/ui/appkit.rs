@@ -1,6 +1,7 @@
-//! Programmatic AppKit interface. No Swift, web frontend, or event-loop worker threads.
+//! Native AppKit interface for SmartLB. Zero Swift, zero webviews for chrome, zero idle polling.
 use super::{
     contracts::*,
+    l10n::tr,
     portal::{self, PORTAL, Portal},
     worker::{self, Event, Paths, Request, Snapshot, Worker},
 };
@@ -26,15 +27,52 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const PANEL_WIDTH: f64 = 392.;
+const PANEL_PAD: f64 = 16.;
+const CONTENT_WIDTH: f64 = PANEL_WIDTH - PANEL_PAD * 2.; // 360.0
+const HEADER_HEIGHT: f64 = 58.;
+const TABS_HEIGHT: f64 = 30.;
+const FOOTER_HEIGHT: f64 = 48.;
+
+const ACTION_PROXY_TOGGLE: isize = 1;
+const ACTION_PROXY_RETRY: isize = 2;
+const ACTION_OPEN_DOWNLOADS: isize = 10;
+const ACTION_PANIC: isize = 20;
+const ACTION_WIFI_LOGIN: isize = 30;
+const ACTION_PORTAL_AUTO: isize = 31;
+const ACTION_RECHECK: isize = 32;
+const ACTION_OPEN_DASHBOARD: isize = 40;
+const ACTION_QUIT: isize = 50;
+const ACTION_UPDATE_INSTALL: isize = 60;
+const ACTION_UPDATE_NOTES: isize = 61;
+const ACTION_UPDATE_DISMISS: isize = 62;
+const ACTION_UPDATE_AUTO_DAILY: isize = 63;
+const ACTION_UPDATE_CHECK_NOW: isize = 64;
+const ACTION_OPEN_KOFI: isize = 65;
+const ACTION_WAKE_CHECK: isize = 66;
+const ACTION_TAB_OVERVIEW: isize = 70;
+const ACTION_TAB_LINKS: isize = 71;
+const ACTION_TAB_SETTINGS: isize = 72;
+const ACTION_PREF_AUTO: isize = 75;
+const ACTION_PREF_ON: isize = 76;
+const ACTION_PREF_OFF: isize = 77;
+const ACTION_LANG_AUTO: isize = 80;
+const ACTION_LANG_EN: isize = 81;
+const ACTION_LANG_IT: isize = 82;
+const ACTION_DL_CHOOSE: isize = 100;
+const ACTION_DL_START: isize = 101;
+const ACTION_DL_HASH_TOGGLE: isize = 102;
+
 thread_local! {
-    static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
     // AppKit can call an action synchronously during native menu tracking while
     // toggle_panel still borrows UI. Queue the intent independently and apply
     // it on the next UI tick after the menu releases that borrow.
-    static PENDING_ACTIONS:RefCell<std::collections::VecDeque<isize>>=const{RefCell::new(std::collections::VecDeque::new())};
-    static TERMINATION_REQUESTED:Cell<bool>=const{Cell::new(false)};
-    static SHUTDOWN_READY:Cell<bool>=const{Cell::new(false)};
+    static PENDING_ACTIONS: RefCell<std::collections::VecDeque<isize>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    static TERMINATION_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static SHUTDOWN_READY: Cell<bool> = const { Cell::new(false) };
 }
+
 fn with_ui(f: impl FnOnce(&mut Ui)) {
     UI.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut()
@@ -44,74 +82,141 @@ fn with_ui(f: impl FnOnce(&mut Ui)) {
         }
     });
 }
+
 fn drain_pending_actions() -> Vec<isize> {
     PENDING_ACTIONS.with(|q| q.borrow_mut().drain(..).collect())
 }
+
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
 define_class!(
     #[unsafe(super=NSView)] #[thread_kind=MainThreadOnly] pub struct FlippedView;
-    impl FlippedView { #[unsafe(method(isFlipped))] fn is_flipped(&self)->bool{true} }
     impl FlippedView {
-        #[unsafe(method(isOpaque))] fn opaque(&self)->bool { false }
+        #[unsafe(method(isFlipped))] fn is_flipped(&self) -> bool { true }
+        #[unsafe(method(isOpaque))] fn opaque(&self) -> bool { false }
     }
 );
+
 define_class!(
     #[unsafe(super=NSTextField)] #[thread_kind=MainThreadOnly] struct DecorativeLabel;
     impl DecorativeLabel {
-        #[unsafe(method(hitTest:))] fn hit_test(&self,_:NSPoint)->*mut NSView{std::ptr::null_mut()}
+        #[unsafe(method(hitTest:))] fn hit_test(&self, _: NSPoint) -> *mut NSView { std::ptr::null_mut() }
     }
 );
+
 define_class!(
     #[unsafe(super=NSImageView)] #[thread_kind=MainThreadOnly] struct DecorativeImage;
     impl DecorativeImage {
-        #[unsafe(method(hitTest:))] fn hit_test(&self,_:NSPoint)->*mut NSView{std::ptr::null_mut()}
+        #[unsafe(method(hitTest:))] fn hit_test(&self, _: NSPoint) -> *mut NSView { std::ptr::null_mut() }
     }
 );
+
 impl FlippedView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        unsafe { msg_send![Self::alloc(mtm),initWithFrame:frame] }
+        unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] }
     }
 }
 
 struct SurfaceVisual {
     color: Retained<NSColor>,
+    end_color: Option<Retained<NSColor>>,
+    stroke: Option<Retained<NSColor>>,
+    stroke_width: f64,
     radius: f64,
     wash: bool,
 }
+
 define_class!(
     #[unsafe(super=NSView)] #[thread_kind=MainThreadOnly]
     #[ivars=SurfaceVisual] struct SurfaceView;
     impl SurfaceView {
-        #[unsafe(method(isFlipped))] fn flipped(&self)->bool{true}
-        #[unsafe(method(isOpaque))] fn opaque(&self)->bool{false}
-        #[unsafe(method(hitTest:))] fn hit_test(&self,_:NSPoint)->*mut NSView{std::ptr::null_mut()}
-        #[unsafe(method(drawRect:))] fn draw(&self,_:NSRect) {
-            let visual=self.ivars();
-            let path=NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(),visual.radius,visual.radius);
+        #[unsafe(method(isFlipped))] fn flipped(&self) -> bool { true }
+        #[unsafe(method(isOpaque))] fn opaque(&self) -> bool { false }
+        #[unsafe(method(hitTest:))] fn hit_test(&self, _: NSPoint) -> *mut NSView { std::ptr::null_mut() }
+        #[unsafe(method(drawRect:))] fn draw(&self, _: NSRect) {
+            let visual = self.ivars();
+            let bounds = self.bounds();
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, visual.radius, visual.radius);
             if visual.wash {
-                let gradient=NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(),
-                    &visual.color.colorWithAlphaComponent(0.12), &link_color().colorWithAlphaComponent(0.025));
-                if let Some(gradient)=gradient { gradient.drawInBezierPath_angle(&path,45.); }
-            } else { visual.color.setFill(); path.fill(); }
+                let end = visual.end_color.clone().unwrap_or_else(|| visual.color.colorWithAlphaComponent(0.0));
+                if let Some(gradient) = NSGradient::initWithStartingColor_endingColor(
+                    NSGradient::alloc(),
+                    &visual.color,
+                    &end,
+                ) {
+                    gradient.drawInBezierPath_angle(&path, 135.);
+                }
+            } else {
+                visual.color.setFill();
+                path.fill();
+            }
+            if let Some(stroke) = visual.stroke.as_ref()
+                && visual.stroke_width > 0.
+                && bounds.size.width > 2.
+                && bounds.size.height > 2.
+            {
+                let inset = visual.stroke_width * 0.5;
+                let border_rect = NSRect::new(
+                    NSPoint::new(bounds.origin.x + inset, bounds.origin.y + inset),
+                    NSSize::new(bounds.size.width - visual.stroke_width, bounds.size.height - visual.stroke_width),
+                );
+                let border_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    border_rect,
+                    (visual.radius - inset).max(0.),
+                    (visual.radius - inset).max(0.),
+                );
+                border_path.setLineWidth(visual.stroke_width);
+                stroke.setStroke();
+                border_path.stroke();
+            }
         }
     }
 );
+
 struct ButtonVisual {
-    color: Retained<NSColor>,
+    fill: Retained<NSColor>,
+    stroke: Option<Retained<NSColor>>,
+    radius: f64,
     prominent: bool,
+    neutral_fill: bool,
 }
+
 define_class!(
     #[unsafe(super=NSButton)] #[thread_kind=MainThreadOnly]
     #[ivars=ButtonVisual] struct TintedButton;
     impl TintedButton {
-        #[unsafe(method(drawRect:))] fn draw(&self,dirty:NSRect) {
-            let alpha=if self.isHighlighted(){0.34}else if self.ivars().prominent{0.22}else{0.14};
-            self.ivars().color.colorWithAlphaComponent(if self.isEnabled(){alpha}else{alpha*0.45}).setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(),9.,9.).fill();
-            unsafe { let _:()=msg_send![super(self),drawRect:dirty]; }
+        #[unsafe(method(drawRect:))] fn draw(&self, dirty: NSRect) {
+            let v = self.ivars();
+            let bounds = self.bounds();
+            let radius = v.radius;
+            let fill = if v.neutral_fill {
+                let mult = if !self.isEnabled() { 0.45 } else if self.isHighlighted() { 1.6 } else { 1.0 };
+                v.fill.colorWithAlphaComponent((v.fill.alphaComponent() * mult).min(0.45))
+            } else {
+                let alpha = if self.isHighlighted() { 0.30 } else if v.prominent { 0.20 } else { 0.13 };
+                v.fill.colorWithAlphaComponent(if self.isEnabled() { alpha } else { alpha * 0.45 })
+            };
+            fill.setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
+            if let Some(stroke) = v.stroke.as_ref()
+                && bounds.size.width > 2.
+                && bounds.size.height > 2.
+            {
+                let inset = 0.375;
+                let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect(inset, inset, bounds.size.width - 0.75, bounds.size.height - 0.75),
+                    (radius - inset).max(0.),
+                    (radius - inset).max(0.),
+                );
+                border.setLineWidth(0.75);
+                stroke.setStroke();
+                border.stroke();
+            }
+            unsafe {
+                let _: () = msg_send![super(self), drawRect: dirty];
+            }
         }
     }
 );
@@ -120,19 +225,28 @@ define_class!(
     #[unsafe(super=NSObject)] #[thread_kind=MainThreadOnly] pub struct Delegate;
     unsafe impl NSObjectProtocol for Delegate {}
     unsafe impl NSApplicationDelegate for Delegate {
-        #[unsafe(method(applicationDidFinishLaunching:))] fn launched(&self,_:&NSNotification){with_ui(|ui|ui.launch(self));}
-        #[unsafe(method(applicationShouldTerminate:))] fn should_terminate(&self,_app:&NSApplication)->NSApplicationTerminateReply {
+        #[unsafe(method(applicationDidFinishLaunching:))] fn launched(&self, _: &NSNotification) { with_ui(|ui| ui.launch(self)); }
+        #[unsafe(method(applicationShouldTerminate:))] fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             if SHUTDOWN_READY.with(Cell::get) { NSApplicationTerminateReply::TerminateNow }
-            else { TERMINATION_REQUESTED.with(|q|q.set(true)); NSApplicationTerminateReply::TerminateLater }
+            else { TERMINATION_REQUESTED.with(|q| q.set(true)); NSApplicationTerminateReply::TerminateLater }
         }
-        #[unsafe(method(applicationWillTerminate:))] fn terminated(&self,_:&NSNotification){with_ui(|ui|ui.cleanup());}
-        #[unsafe(method(applicationDidResignActive:))] fn resigned(&self,_:&NSNotification){with_ui(|ui|unsafe { ui.popover.performClose(None) });}
+        #[unsafe(method(applicationWillTerminate:))] fn terminated(&self, _: &NSNotification) { with_ui(|ui| ui.cleanup()); }
+        #[unsafe(method(applicationDidResignActive:))] fn resigned(&self, _: &NSNotification) { with_ui(|ui| unsafe { ui.popover.performClose(None) }); }
     }
     impl Delegate {
-        #[unsafe(method(action:))] fn action(&self,sender:&AnyObject){let tag:isize=unsafe{msg_send![sender,tag]};PENDING_ACTIONS.with(|q|q.borrow_mut().push_back(tag));}
-        #[unsafe(method(togglePanel:))] fn panel(&self,_sender:&AnyObject){with_ui(|ui|ui.toggle_panel(self));}
+        #[unsafe(method(action:))] fn action(&self, sender: &AnyObject) {
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            PENDING_ACTIONS.with(|q| q.borrow_mut().push_back(tag));
+        }
+        #[unsafe(method(togglePanel:))] fn panel(&self, _sender: &AnyObject) {
+            with_ui(|ui| ui.toggle_panel(self));
+        }
+        #[unsafe(method(workspaceDidWake:))] fn woke(&self, _: &NSNotification) {
+            PENDING_ACTIONS.with(|q| q.borrow_mut().push_back(ACTION_WAKE_CHECK));
+        }
     }
 );
+
 impl Delegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
@@ -161,7 +275,7 @@ impl MonitorActivity {
         self.token = Some(
             NSProcessInfo::processInfo().beginActivityWithOptions_reason(
                 NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-                ns_string!("SmartLB: monitoraggio del proxy e heartbeat della UI"),
+                ns_string!("SmartLB: proxy guard and main-thread heartbeat"),
             ),
         );
         true
@@ -182,6 +296,7 @@ impl Drop for MonitorActivity {
         self.stop();
     }
 }
+
 /// This timer belongs to the actual main run loop, including AppKit nested modes.
 /// No worker writes the heartbeat, so a blocked main thread remains detectable.
 pub fn main_timer(interval: f64, callback: impl Fn() + 'static) -> Retained<NSTimer> {
@@ -203,6 +318,7 @@ pub fn main_timer(interval: f64, callback: impl Fn() + 'static) -> Retained<NSTi
     }
     timer
 }
+
 fn lock(paths: &Paths) -> Option<File> {
     let _ = std::fs::create_dir_all(&paths.state);
     let _ = std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700));
@@ -227,6 +343,7 @@ fn lock(paths: &Paths) -> Option<File> {
         }
     }
 }
+
 pub fn write_heartbeat(paths: &Paths) -> std::io::Result<()> {
     let value = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -238,6 +355,109 @@ pub fn write_heartbeat(paths: &Paths) -> std::io::Result<()> {
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(temp, paths.state.join("app-heartbeat"))
 }
+
+struct Theme {
+    dark: bool,
+    brand: Retained<NSColor>,
+    ok: Retained<NSColor>,
+    warn: Retained<NSColor>,
+    danger: Retained<NSColor>,
+    violet: Retained<NSColor>,
+    card_fill: Retained<NSColor>,
+    card_stroke: Retained<NSColor>,
+    control_fill: Retained<NSColor>,
+    control_stroke: Retained<NSColor>,
+    track_fill: Retained<NSColor>,
+    hairline: Retained<NSColor>,
+}
+
+impl Theme {
+    fn for_mtm(mtm: MainThreadMarker) -> Self {
+        let dark = match std::env::var("SMARTLB_RENDER_APPEARANCE").ok().as_deref() {
+            Some("dark") => true,
+            Some("light") => false,
+            _ => NSApplication::sharedApplication(mtm)
+                .effectiveAppearance()
+                .name()
+                .to_string()
+                .contains("Dark"),
+        };
+        if dark {
+            Self {
+                dark: true,
+                brand: NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.70, 0.98, 1.),
+                ok: NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.80, 0.56, 1.),
+                warn: NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.67, 0.22, 1.),
+                danger: NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.30, 0.33, 1.),
+                violet: NSColor::colorWithSRGBRed_green_blue_alpha(0.60, 0.48, 0.96, 1.),
+                card_fill: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.058),
+                card_stroke: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.105),
+                control_fill: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.095),
+                control_stroke: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.155),
+                track_fill: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.055),
+                hairline: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.09),
+            }
+        } else {
+            Self {
+                dark: false,
+                brand: NSColor::colorWithSRGBRed_green_blue_alpha(0.05, 0.43, 0.85, 1.),
+                ok: NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.54, 0.35, 1.),
+                warn: NSColor::colorWithSRGBRed_green_blue_alpha(0.75, 0.45, 0.02, 1.),
+                danger: NSColor::colorWithSRGBRed_green_blue_alpha(0.78, 0.15, 0.19, 1.),
+                violet: NSColor::colorWithSRGBRed_green_blue_alpha(0.42, 0.28, 0.80, 1.),
+                card_fill: NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.84),
+                card_stroke: NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 0.10),
+                control_fill: NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 0.06),
+                control_stroke: NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 0.12),
+                track_fill: NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 0.055),
+                hairline: NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 0.09),
+            }
+        }
+    }
+
+    fn mode_color(&self, snapshot: &Snapshot) -> Retained<NSColor> {
+        match snapshot.mode.as_str() {
+            "balanced" | "proxy-on" => self.brand.clone(),
+            "direct" | "fallback" | "manual-off" => self.ok.clone(),
+            "offline" => self.danger.clone(),
+            _ => self.warn.clone(),
+        }
+    }
+
+    fn link_swatch(&self, idx: usize) -> Retained<NSColor> {
+        match idx % 4 {
+            0 => self.brand.clone(),
+            1 => self.ok.clone(),
+            2 => self.violet.clone(),
+            _ => self.warn.clone(),
+        }
+    }
+}
+
+fn resolve_lang(pref: UiLanguage) -> Lang {
+    if let Ok(override_lang) = std::env::var("SMARTLB_RENDER_LANG") {
+        if override_lang.eq_ignore_ascii_case("it") {
+            return Lang::It;
+        }
+        if override_lang.eq_ignore_ascii_case("en") {
+            return Lang::En;
+        }
+    }
+    match pref {
+        UiLanguage::En => Lang::En,
+        UiLanguage::It => Lang::It,
+        UiLanguage::Auto => {
+            let langs = NSLocale::preferredLanguages();
+            let first = langs.to_vec().into_iter().next().map(|s| s.to_string());
+            if first.is_some_and(|s| s.to_ascii_lowercase().starts_with("it")) {
+                Lang::It
+            } else {
+                Lang::En
+            }
+        }
+    }
+}
+
 struct DownloadWindow {
     window: Retained<NSWindow>,
     url: Retained<NSTextField>,
@@ -256,11 +476,18 @@ struct DownloadWindow {
     jobs_top: f64,
     starting: bool,
 }
+
 struct Ui {
     mtm: MainThreadMarker,
     paths: Paths,
     worker: Worker,
     snapshot: Snapshot,
+    active_tab: PanelTab,
+    lang_pref: UiLanguage,
+    update_banner: Option<UpdateBanner>,
+    menubar_update: Option<(String, String)>,
+    auto_check_updates: bool,
+    manual_update_note: Option<String>,
     status_item: Option<Retained<NSStatusItem>>,
     popover: Retained<NSPopover>,
     controller: Retained<NSViewController>,
@@ -281,13 +508,19 @@ struct Ui {
     last_download: Instant,
     last_portal: Instant,
     last_portal_render: (bool, String),
-    rendered_status_key: Option<(String, usize, usize, &'static str)>,
+    rendered_status_key: Option<(String, usize, usize, &'static str, Option<String>)>,
     status_icons: HashMap<(usize, usize, &'static str), Retained<NSImage>>,
     panel_dirty: bool,
     _lock: File,
 }
+
 impl Ui {
     fn new(mtm: MainThreadMarker, paths: Paths, lock: File) -> Self {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let lang_pref = defaults
+            .stringForKey(ns_string!("uiLanguage"))
+            .map(|s| UiLanguage::parse(&s.to_string()))
+            .unwrap_or_default();
         Self {
             mtm,
             worker: worker::start(paths.clone()),
@@ -296,6 +529,12 @@ impl Ui {
                 mode: "offline".into(),
                 ..Default::default()
             },
+            active_tab: PanelTab::Overview,
+            lang_pref,
+            update_banner: None,
+            menubar_update: None,
+            auto_check_updates: true,
+            manual_update_note: None,
             status_item: None,
             popover: NSPopover::new(mtm),
             controller: NSViewController::new(mtm),
@@ -322,9 +561,15 @@ impl Ui {
             _lock: lock,
         }
     }
+
     fn send(&self, request: Request) {
         let _ = self.worker.tx.send(request);
     }
+
+    fn lang(&self) -> Lang {
+        resolve_lang(self.lang_pref)
+    }
+
     fn launch(&mut self, delegate: &Delegate) {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(self.mtm) {
@@ -352,10 +597,23 @@ impl Ui {
                 let _ = write_heartbeat(&heartbeat_paths);
             }
         }));
-        let delegate =
+        let delegate_retained =
             unsafe { Retained::retain((delegate as *const Delegate).cast_mut()).unwrap() };
-        self.timers
-            .push(main_timer(0.1, move || with_ui(|ui| ui.tick(&delegate))));
+        self.timers.push(main_timer(0.1, move || {
+            with_ui(|ui| ui.tick(&delegate_retained))
+        }));
+
+        // Trigger a silent 24h-throttled update check when the Mac wakes from sleep.
+        unsafe {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            center.addObserver_selector_name_object(
+                delegate,
+                sel!(workspaceDidWake:),
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+        }
+
         let defaults = NSUserDefaults::standardUserDefaults();
         if !defaults.boolForKey(ns_string!("proxyPreferenceMigrated")) {
             self.send(Request::MigratePreference(
@@ -366,6 +624,7 @@ impl Ui {
         }
         self.evaluate();
     }
+
     fn evaluate(&mut self) {
         if self.evaluating || self.quitting {
             return;
@@ -374,6 +633,7 @@ impl Ui {
         self.last_eval = Instant::now();
         self.send(Request::Evaluate);
     }
+
     fn tick(&mut self, delegate: &Delegate) {
         if TERMINATION_REQUESTED.with(|q| q.replace(false)) {
             self.termination_pending = true;
@@ -411,12 +671,29 @@ impl Ui {
                     portal::with_portal(|p| p.observe(&s.wifi_key, &s.wifi_device, &s.wifi_state));
                     changed = true;
                 }
+                Event::UpdateState {
+                    banner,
+                    menubar_dot,
+                    auto_check_enabled,
+                    manual_note,
+                } => {
+                    self.update_banner = banner;
+                    self.menubar_update = menubar_dot;
+                    self.auto_check_updates = auto_check_enabled;
+                    if let Some(note) = manual_note {
+                        self.manual_update_note = Some(note);
+                    }
+                    changed = true;
+                }
                 Event::Downloads(result) => {
                     self.download_refresh = false;
+                    let l = tr(self.lang());
                     if let Some(downloads) = self.downloads.as_mut() {
                         downloads.starting = false;
                         downloads.start_button.setEnabled(true);
-                        downloads.start_button.setTitle(ns_string!("Scarica"));
+                        downloads
+                            .start_button
+                            .setTitle(&NSString::from_str(l.dl_start));
                         match result {
                             Ok(jobs) => {
                                 self.jobs = jobs;
@@ -439,11 +716,12 @@ impl Ui {
                     SHUTDOWN_READY.with(|q| q.set(true));
                     let pending = self.termination_pending;
                     if self.panic {
+                        let l = tr(self.lang());
                         let alert = NSAlert::new(self.mtm);
                         alert.setMessageText(&NSString::from_str(if result.is_ok() {
-                            "Panic eseguito: internet default ripristinato"
+                            l.panic_ok_title
                         } else {
-                            "Ripristino internet da verificare"
+                            l.panic_err_title
                         }));
                         alert.setInformativeText(&NSString::from_str(
                             result
@@ -451,7 +729,7 @@ impl Ui {
                                 .map(|s| s.as_str())
                                 .unwrap_or_else(|s| s.as_str()),
                         ));
-                        alert.addButtonWithTitle(ns_string!("Chiudi SmartLB"));
+                        alert.addButtonWithTitle(&NSString::from_str(l.panic_close_btn));
                         if let Some(window) = self
                             .downloads
                             .as_ref()
@@ -508,6 +786,7 @@ impl Ui {
             self.render(delegate);
         }
     }
+
     fn render(&mut self, delegate: &Delegate) {
         self.render_status_item();
         self.panel_dirty = true;
@@ -515,6 +794,7 @@ impl Ui {
             self.render_panel(delegate);
         }
     }
+
     fn render_status_item(&mut self) {
         let Some(item) = self.status_item.as_ref() else {
             return;
@@ -522,6 +802,7 @@ impl Ui {
         let Some(button) = item.button(self.mtm) else {
             return;
         };
+        let lang = self.lang();
         let healthy = self
             .snapshot
             .status
@@ -540,131 +821,201 @@ impl Ui {
             healthy
         };
         let tint_tag = tint_key(&self.snapshot);
-        let key = (self.snapshot.mode.clone(), healthy, total, tint_tag);
+        let update_tag = self.menubar_update.as_ref().map(|(t, _)| t.clone());
+        let key = (
+            self.snapshot.mode.clone(),
+            healthy,
+            total,
+            tint_tag,
+            update_tag.clone(),
+        );
         if self.rendered_status_key.as_ref() == Some(&key) {
             return;
         }
         self.rendered_status_key = Some(key);
-        let label = match self.snapshot.mode.as_str() {
-            "direct" => "1".into(),
-            "fallback" => "!".into(),
-            "captive" => "log".into(),
-            "offline" => "off".into(),
+        let mut label = match self.snapshot.mode.as_str() {
+            "direct" => "1".to_string(),
+            "fallback" => "!".to_string(),
+            "captive" => "log".to_string(),
+            "offline" => "off".to_string(),
             _ => healthy.to_string(),
         };
+        if update_tag.is_some() {
+            label.push_str(" •");
+        }
         button.setTitle(&NSString::from_str(&label));
         button.setFont(Some(&NSFont::systemFontOfSize_weight(11., unsafe {
             NSFontWeightSemibold
         })));
+        let live_color = Theme::for_mtm(self.mtm).mode_color(&self.snapshot);
         let icon = self
             .status_icons
             .entry((active_bars, total, tint_tag))
-            .or_insert_with(|| signal_image(self.mtm, active_bars, total, &tint(&self.snapshot)));
+            .or_insert_with(|| signal_image(self.mtm, active_bars, total, &live_color));
         button.setImage(Some(icon));
         button.setImagePosition(NSCellImagePosition::ImageLeading);
+        let mut tooltip = format!(
+            "SmartLB · {} · {}",
+            mode_label_in(&self.snapshot.mode, lang),
+            self.snapshot.line_in(lang)
+        );
+        if let Some(tag) = update_tag {
+            tooltip.push_str(&format!("\nUpdate {tag} available"));
+        }
+        button.setToolTip(Some(&NSString::from_str(&tooltip)));
         item.setLength(NSVariableStatusItemLength);
     }
+
     fn render_panel(&mut self, delegate: &Delegate) {
         self.panel_dirty = false;
-        let prior_scroll = self
-            .controller
-            .view()
-            .downcast::<NSScrollView>()
-            .ok()
+        let lang = self.lang();
+        let l = tr(lang);
+        let prior_scroll = find_inner_scroll(&self.controller.view())
             .map(|scroll| scroll.contentView().bounds().origin);
-        let (enabled, status) = PORTAL.with(|p| {
+        let (enabled, portal_raw) = PORTAL.with(|p| {
             p.borrow()
                 .as_ref()
                 .map(|p| (p.enabled, p.status.clone()))
                 .unwrap_or((true, String::new()))
         });
-        self.last_portal_render = (enabled, status.clone());
-        let view = panel_view(
-            self.mtm,
-            &self.snapshot,
-            self.switching,
-            enabled,
-            &status,
-            Some(delegate),
-        );
-        let height = view.frame().size.height;
-        let max_height = self
+        let portal_status = if portal_raw.is_empty() {
+            l.portal_default_status.to_string()
+        } else {
+            portal_raw
+        };
+        self.last_portal_render = (enabled, portal_status.clone());
+        let opts = PanelRenderOptions {
+            tab: self.active_tab,
+            lang_pref: self.lang_pref,
+            lang,
+            update_banner: self.update_banner.as_ref(),
+            auto_check_updates: self.auto_check_updates,
+            manual_update_note: self.manual_update_note.as_deref(),
+            preview_chrome: false,
+        };
+        let screen_max = self
             .status_item
             .as_ref()
             .and_then(|item| item.button(self.mtm))
             .and_then(|button| button.window())
             .and_then(|window| window.screen())
             .or_else(|| NSScreen::mainScreen(self.mtm))
-            .map(|screen| (screen.visibleFrame().size.height - 64.).clamp(240., 840.))
-            .unwrap_or(840.);
-        let scroll = NSScrollView::initWithFrame(
-            NSScrollView::alloc(self.mtm),
-            rect(0., 0., 372., height.min(max_height)),
+            .map(|screen| (screen.visibleFrame().size.height - 64.).clamp(320., 680.))
+            .unwrap_or(640.);
+        let root = build_panel_container(
+            self.mtm,
+            &self.snapshot,
+            self.switching,
+            enabled,
+            &portal_status,
+            Some(delegate),
+            &opts,
+            Some(screen_max),
+            prior_scroll,
         );
-        scroll.setHasVerticalScroller(height > max_height);
-        scroll.setDrawsBackground(false);
-        scroll.setDocumentView(Some(&view));
-        if let Some(origin) = prior_scroll {
-            let max_y = (height - height.min(max_height)).max(0.);
-            let restored = NSPoint::new(origin.x, origin.y.clamp(0., max_y));
-            scroll.contentView().scrollToPoint(restored);
-            scroll.reflectScrolledClipView(&scroll.contentView());
-        }
-        self.controller.setView(&scroll);
-        self.controller
-            .setPreferredContentSize(NSSize::new(372., height.min(max_height)));
+        let size = root.frame().size;
+        self.controller.setView(&root);
+        self.controller.setPreferredContentSize(size);
     }
+
     fn render_menu(&self, delegate: &Delegate) {
         self.menu.removeAllItems();
+        let lang = self.lang();
+        let l = tr(lang);
+
+        if let Some((tag, _)) = self.menubar_update.as_ref() {
+            if self.update_banner.as_ref().is_some_and(|b| b.installing) {
+                menu_item(&self.menu, l.menu_installing_update, 0, delegate, false, "");
+            } else {
+                menu_item(
+                    &self.menu,
+                    &format!("{} ({tag}): {}", l.menu_update_available, l.install_now),
+                    ACTION_UPDATE_INSTALL,
+                    delegate,
+                    true,
+                    "",
+                );
+                menu_item(
+                    &self.menu,
+                    l.menu_view_notes,
+                    ACTION_UPDATE_NOTES,
+                    delegate,
+                    true,
+                    "",
+                );
+            }
+            self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        }
+
+        menu_item(&self.menu, l.menu_panic, ACTION_PANIC, delegate, true, "p");
+        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         menu_item(
             &self.menu,
-            "🚨 PANIC: ripristina internet",
-            20,
+            self.snapshot.line_in(lang),
+            0,
             delegate,
-            true,
-            "p",
+            false,
+            "",
         );
-        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        menu_item(&self.menu, self.snapshot.line(), 0, delegate, false, "");
         if let Some(status) = self.snapshot.status.as_ref() {
             for link in status.active() {
                 let line = format!(
-                    "{} · {} {:.0}ms · loss {:.0}%{}",
+                    "{} · {} {:.0}ms · {} {:.0}%{}",
                     link.port(),
-                    status.latency_label(),
+                    status.latency_label_in(lang),
                     link.rtt_ms,
+                    l.failed_probes_pct,
                     link.loss * 100.,
-                    link.capacity()
+                    link.capacity_in(lang)
                         .map(|s| format!(" · {s}"))
                         .unwrap_or_default()
                 );
                 menu_item(&self.menu, &line, 0, delegate, false, "");
-                if let Some(evidence) = link.evidence() {
+                if let Some(evidence) = link.evidence_in(lang) {
                     menu_item(&self.menu, &evidence, 0, delegate, false, "");
                 }
             }
             if status.dns_fallback {
-                menu_item(
-                    &self.menu,
-                    "DNS: resolver di sistema aggirato da SmartLB",
-                    0,
-                    delegate,
-                    false,
-                    "",
-                );
+                menu_item(&self.menu, l.menu_dns_bypass, 0, delegate, false, "");
             }
         }
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         for (title, tag, key) in [
-            ("Riprova reti", 32, "r"),
-            ("Login Wi-Fi", 30, "l"),
-            ("Download paralleli", 10, "w"),
-            ("Apri dashboard", 40, "d"),
-            ("Esci (torna a internet default)", 50, "q"),
+            (l.menu_recheck, ACTION_RECHECK, "r"),
+            (l.menu_wifi_login, ACTION_WIFI_LOGIN, "l"),
+            (l.menu_downloads, ACTION_OPEN_DOWNLOADS, "w"),
+            (l.menu_dashboard, ACTION_OPEN_DASHBOARD, "d"),
         ] {
             menu_item(&self.menu, title, tag, delegate, true, key);
         }
+        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        menu_item(
+            &self.menu,
+            l.menu_check_updates,
+            ACTION_UPDATE_CHECK_NOW,
+            delegate,
+            true,
+            "",
+        );
+        menu_check_item(
+            &self.menu,
+            l.menu_daily_updates,
+            ACTION_UPDATE_AUTO_DAILY,
+            delegate,
+            self.auto_check_updates,
+        );
+        menu_item(
+            &self.menu,
+            l.menu_kofi,
+            ACTION_OPEN_KOFI,
+            delegate,
+            true,
+            "",
+        );
+        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        menu_item(&self.menu, l.menu_quit, ACTION_QUIT, delegate, true, "q");
     }
+
     fn toggle_panel(&mut self, delegate: &Delegate) {
         let Some(button) = self.status_item.as_ref().and_then(|i| i.button(self.mtm)) else {
             return;
@@ -686,7 +1037,7 @@ impl Ui {
             unsafe { self.popover.performClose(None) };
         } else {
             self.evaluate();
-            if self.panel_dirty || self.controller.view().downcast::<NSScrollView>().is_err() {
+            if self.panel_dirty || self.controller.view().subviews().is_empty() {
                 self.render_panel(delegate);
             }
             self.popover.showRelativeToRect_ofView_preferredEdge(
@@ -698,50 +1049,125 @@ impl Ui {
             NSApplication::sharedApplication(self.mtm).activateIgnoringOtherApps(true);
         }
     }
+
     fn action(&mut self, tag: isize, delegate: &Delegate) {
+        let l = tr(self.lang());
         match tag {
-            1 | 2 => {
+            ACTION_PROXY_TOGGLE | ACTION_PROXY_RETRY => {
                 if !self.switching && !self.quitting {
                     self.switching = true;
                     self.snapshot.message = None;
                     self.send(Request::Toggle {
                         enable: !self.snapshot.proxy,
-                        retry_now: tag == 2,
+                        retry_now: tag == ACTION_PROXY_RETRY,
                     });
                     self.render(delegate);
                 }
             }
-            10 => {
+            ACTION_OPEN_DOWNLOADS => {
                 unsafe { self.popover.performClose(None) };
                 self.open_downloads(delegate);
             }
-            20 => self.begin_quit(true),
-            30 => {
+            ACTION_PANIC => self.begin_quit(true),
+            ACTION_WIFI_LOGIN => {
                 unsafe { self.popover.performClose(None) };
                 let s = &self.snapshot;
                 portal::with_portal(|p| p.manual(&s.wifi_key, &s.wifi_device));
             }
-            31 => {
+            ACTION_PORTAL_AUTO => {
                 portal::with_portal(|p| p.set_enabled(!p.enabled));
                 self.render(delegate);
             }
-            32 => {
+            ACTION_RECHECK => {
                 if !self.switching && !self.quitting {
                     self.switching = true;
-                    self.snapshot.message = Some("Richiedo una nuova verifica delle reti…".into());
+                    self.snapshot.message = Some(l.rechecking_msg.into());
                     self.send(Request::RecheckNetworks);
                     self.render(delegate);
                 }
             }
-            40 => {
-                let url =
-                    NSURL::URLWithString(ns_string!("http://127.0.0.1:8473/dashboard")).unwrap();
-                NSWorkspace::sharedWorkspace().openURL(&url);
+            ACTION_OPEN_DASHBOARD => open_url_external("http://127.0.0.1:8473/dashboard"),
+            ACTION_QUIT => self.begin_quit(false),
+            ACTION_UPDATE_INSTALL => {
+                self.send(Request::InstallUpdate);
             }
-            50 => self.begin_quit(false),
-            100 => self.choose_output(),
-            101 => self.start_download(),
-            102 => {
+            ACTION_UPDATE_NOTES => {
+                let url = self
+                    .update_banner
+                    .as_ref()
+                    .map(|b| b.html_url.as_str())
+                    .or_else(|| self.menubar_update.as_ref().map(|(_, u)| u.as_str()))
+                    .unwrap_or(crate::control::update::RELEASES_PAGE_URL);
+                open_url_external(url);
+            }
+            ACTION_UPDATE_DISMISS => {
+                if let Some(tag) = self.update_banner.take().map(|b| b.tag) {
+                    self.send(Request::DismissUpdate(tag));
+                    self.render(delegate);
+                }
+            }
+            ACTION_UPDATE_AUTO_DAILY => {
+                let next = !self.auto_check_updates;
+                self.auto_check_updates = next;
+                self.send(Request::SetAutoCheckUpdates(next));
+                self.render(delegate);
+            }
+            ACTION_UPDATE_CHECK_NOW => {
+                self.manual_update_note = Some("Checking GitHub Releases…".into());
+                self.send(Request::CheckUpdates { manual: true });
+                self.render(delegate);
+            }
+            ACTION_WAKE_CHECK => {
+                self.send(Request::CheckUpdates { manual: false });
+            }
+            ACTION_OPEN_KOFI => {
+                open_url_external(crate::control::update::KOFI_URL);
+            }
+            ACTION_TAB_OVERVIEW | ACTION_TAB_LINKS | ACTION_TAB_SETTINGS => {
+                let next = match tag {
+                    ACTION_TAB_LINKS => PanelTab::Links,
+                    ACTION_TAB_SETTINGS => PanelTab::Settings,
+                    _ => PanelTab::Overview,
+                };
+                if self.active_tab != next {
+                    self.active_tab = next;
+                    self.render_panel(delegate);
+                }
+            }
+            ACTION_PREF_AUTO | ACTION_PREF_ON | ACTION_PREF_OFF => {
+                if !self.switching && !self.quitting {
+                    let pref = match tag {
+                        ACTION_PREF_ON => Preference::On,
+                        ACTION_PREF_OFF => Preference::Off,
+                        _ => Preference::Automatic,
+                    };
+                    self.switching = true;
+                    self.snapshot.preference = pref;
+                    self.send(Request::SetPreference(pref));
+                    self.render(delegate);
+                }
+            }
+            ACTION_LANG_AUTO | ACTION_LANG_EN | ACTION_LANG_IT => {
+                let pref = match tag {
+                    ACTION_LANG_EN => UiLanguage::En,
+                    ACTION_LANG_IT => UiLanguage::It,
+                    _ => UiLanguage::Auto,
+                };
+                if self.lang_pref != pref {
+                    self.lang_pref = pref;
+                    unsafe {
+                        NSUserDefaults::standardUserDefaults().setObject_forKey(
+                            Some(&NSString::from_str(pref.as_str())),
+                            ns_string!("uiLanguage"),
+                        );
+                    }
+                    self.rendered_status_key = None;
+                    self.render(delegate);
+                }
+            }
+            ACTION_DL_CHOOSE => self.choose_output(),
+            ACTION_DL_START => self.start_download(),
+            ACTION_DL_HASH_TOGGLE => {
                 if let Some(downloads) = self.downloads.as_mut() {
                     toggle_download_hash(downloads);
                 }
@@ -765,9 +1191,10 @@ impl Ui {
             _ => {}
         }
     }
+
     fn open_downloads(&mut self, delegate: &Delegate) {
         if self.downloads.is_none() {
-            self.downloads = Some(build_download_window(self.mtm, Some(delegate)));
+            self.downloads = Some(build_download_window(self.mtm, Some(delegate), self.lang()));
         }
         self.render_jobs(delegate);
         let downloads = self.downloads.as_ref().unwrap();
@@ -780,16 +1207,16 @@ impl Ui {
             self.send(Request::Downloads);
         }
     }
+
     fn choose_output(&self) {
         let Some(downloads) = self.downloads.as_ref() else {
             return;
         };
+        let l = tr(self.lang());
         let panel = NSSavePanel::savePanel(self.mtm);
-        panel.setTitle(Some(ns_string!("Salva il download")));
+        panel.setTitle(Some(&NSString::from_str(l.dl_save_title)));
         panel.setCanCreateDirectories(true);
-        panel.setMessage(Some(ns_string!(
-            "Scegli un nome nuovo: i file esistenti vengono conservati."
-        )));
+        panel.setMessage(Some(&NSString::from_str(l.dl_save_msg)));
         if let Some(home) = std::env::var_os("HOME") {
             let path = Path::new(&home).join("Downloads");
             panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(
@@ -820,7 +1247,9 @@ impl Ui {
         });
         panel.beginWithCompletionHandler(&callback);
     }
+
     fn start_download(&mut self) {
+        let l = tr(self.lang());
         let Some(d) = self.downloads.as_mut() else {
             return;
         };
@@ -829,8 +1258,8 @@ impl Ui {
         }
         d.starting = true;
         d.start_button.setEnabled(false);
-        d.start_button.setTitle(ns_string!("Avvio…"));
-        d.message.setStringValue(ns_string!("Avvio…"));
+        d.start_button.setTitle(&NSString::from_str(l.dl_starting));
+        d.message.setStringValue(&NSString::from_str(l.dl_starting));
         let request = Request::Start {
             url: d.url.stringValue().to_string(),
             output: d.output.stringValue().to_string(),
@@ -838,8 +1267,10 @@ impl Ui {
         };
         self.send(request);
     }
+
     fn render_jobs(&mut self, delegate: &Delegate) {
         self.rendered_job_ids = self.jobs.iter().map(|job| job.id.clone()).collect();
+        let lang = self.lang();
         if let Some(downloads) = self.downloads.as_ref() {
             network_chips(&downloads.network, self.snapshot.status.as_ref());
             let width = downloads.jobs_scroll.contentSize().width.max(1.);
@@ -849,11 +1280,13 @@ impl Ui {
                 self.snapshot.status.as_ref(),
                 width,
                 Some(delegate),
+                lang,
             );
             downloads.jobs_scroll.setDocumentView(Some(&view));
             layout_download_content(downloads);
         }
     }
+
     fn begin_quit(&mut self, panic: bool) {
         if self.quitting {
             return;
@@ -867,6 +1300,7 @@ impl Ui {
         let _ = std::fs::remove_file(self.paths.state.join("app-heartbeat"));
         self.send(if panic { Request::Panic } else { Request::Quit });
     }
+
     fn cleanup(&mut self) {
         self.heartbeat_enabled.set(false);
         for timer in self.timers.drain(..) {
@@ -877,6 +1311,22 @@ impl Ui {
         let _ = std::fs::remove_file(self.paths.state.join("app-heartbeat"));
     }
 }
+
+fn open_url_external(raw: &str) {
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(raw)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
+fn find_inner_scroll(view: &NSView) -> Option<Retained<NSScrollView>> {
+    for child in view.subviews().to_vec() {
+        if let Ok(scroll) = child.downcast::<NSScrollView>() {
+            return Some(scroll);
+        }
+    }
+    None
+}
+
 fn schedule_terminate(pending: bool) {
     // Let the current delegate/action release UI's RefCell before AppKit asks
     // applicationShouldTerminate or applicationWillTerminate synchronously.
@@ -889,6 +1339,7 @@ fn schedule_terminate(pending: bool) {
         }
     });
 }
+
 fn menu_item(
     menu: &NSMenu,
     title: &str,
@@ -912,6 +1363,18 @@ fn menu_item(
     }
     menu.addItem(&item);
 }
+
+fn menu_check_item(menu: &NSMenu, title: &str, tag: isize, delegate: &Delegate, checked: bool) {
+    menu_item(menu, title, tag, delegate, true, "");
+    if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
+        item.setState(if checked {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+    }
+}
+
 fn tint_key(snapshot: &Snapshot) -> &'static str {
     match snapshot.mode.as_str() {
         "balanced" | "proxy-on" => "proxy",
@@ -920,16 +1383,7 @@ fn tint_key(snapshot: &Snapshot) -> &'static str {
         _ => "warn",
     }
 }
-fn tint(snapshot: &Snapshot) -> Retained<NSColor> {
-    match snapshot.mode.as_str() {
-        "balanced" | "proxy-on" => NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.72, 0.94, 1.),
-        "direct" | "fallback" | "manual-off" => {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.80, 0.66, 1.)
-        }
-        "offline" => danger_color(),
-        _ => warn_color(),
-    }
-}
+
 fn signal_image(
     _mtm: MainThreadMarker,
     active: usize,
@@ -958,6 +1412,7 @@ fn signal_image(
     });
     NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(19., 16.), false, &block)
 }
+
 pub fn label(
     mtm: MainThreadMarker,
     text: &str,
@@ -1011,6 +1466,7 @@ fn button(
     view.addSubview(&button);
     button
 }
+
 fn text_input(
     mtm: MainThreadMarker,
     view: &NSView,
@@ -1026,18 +1482,7 @@ fn text_input(
     view.addSubview(&field);
     field
 }
-fn link_color() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.72, 0.94, 1.)
-}
-fn ok_color() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.80, 0.66, 1.)
-}
-fn warn_color() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.72, 0.31, 1.)
-}
-fn danger_color() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.90, 0.28, 0.30, 1.)
-}
+
 fn rounded_font(size: f64, bold: bool) -> Retained<NSFont> {
     let font = NSFont::systemFontOfSize_weight(size, unsafe {
         if bold {
@@ -1051,32 +1496,62 @@ fn rounded_font(size: f64, bold: bool) -> Retained<NSFont> {
         .and_then(|descriptor| NSFont::fontWithDescriptor_size(&descriptor, size))
         .unwrap_or(font)
 }
+
+fn mono_num_font(size: f64, bold: bool) -> Retained<NSFont> {
+    NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe {
+        if bold {
+            NSFontWeightSemibold
+        } else {
+            NSFontWeightRegular
+        }
+    })
+}
+
 fn surface(
     view: &NSView,
     frame: NSRect,
     color: Retained<NSColor>,
     radius: f64,
-    wash: bool,
+    stroke: Option<Retained<NSColor>>,
+    stroke_width: f64,
 ) -> Retained<SurfaceView> {
     let allocated = SurfaceView::alloc(view.mtm()).set_ivars(SurfaceVisual {
         color,
+        end_color: None,
+        stroke,
+        stroke_width,
         radius,
-        wash,
+        wash: false,
     });
     let surface: Retained<SurfaceView> =
         unsafe { msg_send![super(allocated), initWithFrame: frame] };
     view.addSubview(&surface);
     surface
 }
-fn material_background(view: &NSView, color: &NSColor) {
-    let background = surface(
+
+fn card(view: &NSView, frame: NSRect, theme: &Theme, radius: f64) -> Retained<SurfaceView> {
+    surface(
+        view,
+        frame,
+        theme.card_fill.clone(),
+        radius,
+        Some(theme.card_stroke.clone()),
+        0.75,
+    )
+}
+
+fn material_background(view: &NSView, theme: &Theme, accent: &NSColor) {
+    let base_alpha = if theme.dark { 0.84 } else { 0.90 };
+    let wash_start = if theme.dark { 0.09 } else { 0.05 };
+    surface(
         view,
         view.bounds(),
-        NSColor::windowBackgroundColor(),
+        NSColor::windowBackgroundColor().colorWithAlphaComponent(base_alpha),
         0.,
-        false,
-    );
-    background.setAutoresizingMask(
+        None,
+        0.,
+    )
+    .setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
     let material =
@@ -1088,40 +1563,37 @@ fn material_background(view: &NSView, color: &NSColor) {
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
     view.addSubview(&material);
-    // Keep the incumbent's pale ultra-thin surface in light mode instead of
-    // inheriting a gray backdrop from an inactive/hidden host window. The
-    // adaptive overlay still lets the native material show through.
     surface(
         view,
         view.bounds(),
-        NSColor::windowBackgroundColor().colorWithAlphaComponent(0.88),
+        NSColor::windowBackgroundColor().colorWithAlphaComponent(if theme.dark {
+            0.72
+        } else {
+            0.84
+        }),
         0.,
-        false,
+        None,
+        0.,
     )
     .setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    let wash = surface(
-        view,
-        view.bounds(),
-        color.colorWithAlphaComponent(1.),
-        0.,
-        true,
-    );
+    let allocated = SurfaceView::alloc(view.mtm()).set_ivars(SurfaceVisual {
+        color: accent.colorWithAlphaComponent(wash_start),
+        end_color: Some(theme.brand.colorWithAlphaComponent(0.015)),
+        stroke: None,
+        stroke_width: 0.,
+        radius: 0.,
+        wash: true,
+    });
+    let wash: Retained<SurfaceView> =
+        unsafe { msg_send![super(allocated), initWithFrame: view.bounds()] };
     wash.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
+    view.addSubview(&wash);
 }
-fn box_(view: &NSView, frame: NSRect) {
-    // Draw directly in AppKit: NSBox's content area can hide its configured fill.
-    surface(
-        view,
-        frame,
-        NSColor::labelColor().colorWithAlphaComponent(0.045),
-        11.,
-        false,
-    );
-}
+
 fn symbol(view: &NSView, name: &str, frame: NSRect, color: &NSColor) {
     if let Some(image) =
         NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
@@ -1134,6 +1606,7 @@ fn symbol(view: &NSView, name: &str, frame: NSRect, color: &NSColor) {
         view.addSubview(&icon);
     }
 }
+
 fn single_label(
     view: &NSView,
     text: &str,
@@ -1168,6 +1641,7 @@ fn single_label(
     view.addSubview(&field);
     field.into_super()
 }
+
 fn text_width(view: &NSView, text: &str, size: f64, bold: bool, rounded: bool) -> f64 {
     let probe = NSTextField::labelWithString(&NSString::from_str(text), view.mtm());
     let font = if rounded {
@@ -1184,9 +1658,9 @@ fn text_width(view: &NSView, text: &str, size: f64, bold: bool, rounded: bool) -
     probe.setFont(Some(&font));
     probe.setMaximumNumberOfLines(1);
     probe.sizeToFit();
-    // Include the native field's text inset, which a character count misses.
     probe.frame().size.width.ceil() + 4.
 }
+
 fn compact_height(view: &NSView, text: &str, width: f64, size: f64, bold: bool) -> f64 {
     let bounds = rect(0., 0., width.max(1.), 10_000.);
     let probe = label(view.mtm(), text, bounds, size, bold, false);
@@ -1196,6 +1670,7 @@ fn compact_height(view: &NSView, text: &str, width: f64, size: f64, bold: bool) 
         .unwrap_or(size + 3.)
         .max(size + 3.)
 }
+
 #[allow(clippy::too_many_arguments)]
 fn compact_label(
     view: &NSView,
@@ -1210,6 +1685,7 @@ fn compact_label(
     let height = compact_height(view, text, width, size, bold);
     compact_label_with_height(view, text, x, y, width, height, size, bold, secondary);
 }
+
 #[allow(clippy::too_many_arguments)]
 fn compact_label_with_height(
     view: &NSView,
@@ -1233,21 +1709,23 @@ fn compact_label_with_height(
     view.addSubview(&field);
     *y += height + 3.;
 }
-fn pill(view: &NSView, text: &str, frame: NSRect, color: &NSColor, size: f64) {
+
+fn pill(view: &NSView, text: &str, frame: NSRect, color: &NSColor, size: f64, border: bool) {
     surface(
         view,
         frame,
-        color.colorWithAlphaComponent(0.18),
+        color.colorWithAlphaComponent(0.16),
         frame.size.height / 2.,
-        false,
+        border.then(|| color.colorWithAlphaComponent(0.32)),
+        if border { 0.75 } else { 0. },
     );
     let field = single_label(
         view,
         text,
         rect(
-            frame.origin.x + 6.,
+            frame.origin.x + 2.,
             frame.origin.y + 1.,
-            frame.size.width - 12.,
+            frame.size.width - 4.,
             frame.size.height - 1.,
         ),
         size,
@@ -1255,10 +1733,12 @@ fn pill(view: &NSView, text: &str, frame: NSRect, color: &NSColor, size: f64) {
         false,
     );
     field.setFont(Some(&rounded_font(size, true)));
+    field.setAlignment(NSTextAlignment::Center);
     field.setTextColor(Some(color));
 }
+
 #[allow(clippy::too_many_arguments)]
-fn tinted_button(
+fn soft_button(
     view: &NSView,
     title: &str,
     icon: &str,
@@ -1269,15 +1749,19 @@ fn tinted_button(
     prominent: bool,
     enabled: bool,
     leading: bool,
+    stroke: Option<Retained<NSColor>>,
 ) -> Retained<NSButton> {
     let allocated = TintedButton::alloc(view.mtm()).set_ivars(ButtonVisual {
-        color: color.clone(),
+        fill: color.clone(),
+        stroke,
+        radius: 8.5,
         prominent,
+        neutral_fill: false,
     });
     let control: Retained<TintedButton> =
         unsafe { msg_send![super(allocated), initWithFrame: frame] };
     control.setTag(tag);
-    control.setTitle(&NSString::from_str(title));
+    control.setTitle(ns_string!(""));
     control.setBordered(false);
     control.setButtonType(NSButtonType::MomentaryPushIn);
     control.setFont(Some(&NSFont::systemFontOfSize_weight(11., unsafe {
@@ -1286,31 +1770,23 @@ fn tinted_button(
     control.setContentTintColor(Some(&color));
     control.setEnabled(enabled);
     control.setAccessibilityLabel(Some(&NSString::from_str(title)));
-    control.setAutoresizingMask(if leading {
-        NSAutoresizingMaskOptions::ViewWidthSizable
-    } else {
-        NSAutoresizingMaskOptions::ViewMinXMargin
-    });
     unsafe {
         control.setTarget(target.map(|d| &***d));
         control.setAction(Some(sel!(action:)));
     }
     if leading {
-        // Keep the complete native control as the hit target while matching the
-        // incumbent's leading label and its independent trailing arrow.
-        control.setTitle(ns_string!(""));
         symbol(&control, icon, rect(11., 7., 14., 14.), &color);
         let text = single_label(
             &control,
             title,
-            rect(34., 5., frame.size.width - 47., 20.),
+            rect(34., 5., frame.size.width - 52., 19.),
             12.,
             true,
             false,
         );
         text.setSelectable(false);
         text.setTextColor(Some(&color));
-        if tag == 30 {
+        if tag == ACTION_WIFI_LOGIN {
             symbol(
                 &control,
                 "arrow.up.right",
@@ -1319,29 +1795,30 @@ fn tinted_button(
             );
         }
     } else {
-        control.setTitle(ns_string!(""));
         let label_width = if title.is_empty() {
             0.
         } else {
-            text_width(&control, title, 11., false, false)
+            text_width(&control, title, 11., true, false)
         };
         let gap = if title.is_empty() || icon.is_empty() {
             0.
         } else {
-            6.
+            5.
         };
         let icon_width = if icon.is_empty() { 0. } else { 13. };
         let left = ((frame.size.width - label_width - gap - icon_width) / 2.).max(5.);
+        let icon_y = (frame.size.height - 13.) / 2.;
         if !icon.is_empty() {
-            symbol(&control, icon, rect(left, 7., icon_width, 14.), &color);
+            symbol(&control, icon, rect(left, icon_y, icon_width, 13.), &color);
         }
         if !title.is_empty() {
+            let text_y = (frame.size.height - 16.) / 2.;
             let text = single_label(
                 &control,
                 title,
-                rect(left + icon_width + gap, 6., label_width, 18.),
+                rect(left + icon_width + gap, text_y, label_width, 16.),
                 11.,
-                false,
+                true,
                 false,
             );
             text.setTextColor(Some(&color));
@@ -1350,36 +1827,123 @@ fn tinted_button(
     view.addSubview(&control);
     control.into_super()
 }
-fn tile(view: &NSView, x: f64, y: f64, icon: &str, title: &str, value: &str, color: &NSColor) {
-    let width = (340. - 20.) / 3.;
-    box_(view, rect(x, y, width, 41.));
-    symbol(view, icon, rect(x + 11., y + 13., 13., 14.), color);
-    let label = single_label(
-        view,
-        title,
-        rect(x + 34., y + 7., width - 39., 12.),
-        8.5,
-        true,
-        true,
+
+#[allow(clippy::too_many_arguments)]
+fn neutral_icon_button(
+    view: &NSView,
+    icon: &str,
+    frame: NSRect,
+    tag: isize,
+    target: Option<&Delegate>,
+    theme: &Theme,
+    tooltip: &str,
+    tint: Option<Retained<NSColor>>,
+) -> Retained<NSButton> {
+    let icon_color = tint.unwrap_or_else(NSColor::secondaryLabelColor);
+    let allocated = TintedButton::alloc(view.mtm()).set_ivars(ButtonVisual {
+        fill: theme.control_fill.clone(),
+        stroke: Some(theme.control_stroke.clone()),
+        radius: 8.5,
+        prominent: false,
+        neutral_fill: true,
+    });
+    let control: Retained<TintedButton> =
+        unsafe { msg_send![super(allocated), initWithFrame: frame] };
+    control.setTag(tag);
+    control.setTitle(ns_string!(""));
+    control.setBordered(false);
+    control.setButtonType(NSButtonType::MomentaryPushIn);
+    control.setAccessibilityLabel(Some(&NSString::from_str(tooltip)));
+    control.setToolTip(Some(&NSString::from_str(tooltip)));
+    unsafe {
+        control.setTarget(target.map(|d| &***d));
+        control.setAction(Some(sel!(action:)));
+    }
+    symbol(
+        &control,
+        icon,
+        rect(
+            (frame.size.width - 14.) / 2.,
+            (frame.size.height - 14.) / 2.,
+            14.,
+            14.,
+        ),
+        &icon_color,
     );
-    label.setTextColor(Some(&NSColor::tertiaryLabelColor()));
-    let value = single_label(
-        view,
-        value,
-        rect(x + 34., y + 18., width - 39., 17.),
-        12.,
-        true,
+    view.addSubview(&control);
+    control.into_super()
+}
+
+fn chip_button(
+    view: &NSView,
+    title: &str,
+    frame: NSRect,
+    tag: isize,
+    target: Option<&Delegate>,
+    selected: bool,
+    theme: &Theme,
+) -> Retained<NSButton> {
+    let fill = if selected {
+        theme.brand.clone()
+    } else {
+        theme.control_fill.clone()
+    };
+    let stroke = if selected {
+        theme.brand.colorWithAlphaComponent(0.55)
+    } else {
+        theme.control_stroke.clone()
+    };
+    let allocated = TintedButton::alloc(view.mtm()).set_ivars(ButtonVisual {
+        fill,
+        stroke: Some(stroke),
+        radius: frame.size.height / 2.,
+        prominent: false,
+        neutral_fill: !selected,
+    });
+    let control: Retained<TintedButton> =
+        unsafe { msg_send![super(allocated), initWithFrame: frame] };
+    control.setTag(tag);
+    control.setTitle(ns_string!(""));
+    control.setBordered(false);
+    control.setButtonType(NSButtonType::MomentaryPushIn);
+    control.setAccessibilityLabel(Some(&NSString::from_str(title)));
+    unsafe {
+        control.setTarget(target.map(|d| &***d));
+        control.setAction(Some(sel!(action:)));
+    }
+    let text = single_label(
+        &control,
+        title,
+        rect(
+            4.,
+            (frame.size.height - 15.) / 2.,
+            frame.size.width - 8.,
+            15.,
+        ),
+        10.5,
+        selected,
         false,
     );
-    value.setFont(Some(&rounded_font(12., true)));
+    text.setAlignment(NSTextAlignment::Center);
+    text.setTextColor(Some(
+        &*(if selected {
+            theme.brand.clone()
+        } else {
+            NSColor::labelColor().colorWithAlphaComponent(0.84)
+        }),
+    ));
+    view.addSubview(&control);
+    control.into_super()
 }
-fn quality_bar(view: &NSView, frame: NSRect, value: f64) {
+
+fn quality_bar(view: &NSView, frame: NSRect, value: f64, color: &NSColor) {
     surface(
         view,
         frame,
-        NSColor::labelColor().colorWithAlphaComponent(0.16),
-        2.,
-        false,
+        NSColor::labelColor().colorWithAlphaComponent(0.13),
+        frame.size.height / 2.,
+        None,
+        0.,
     );
     surface(
         view,
@@ -1389,10 +1953,71 @@ fn quality_bar(view: &NSView, frame: NSRect, value: f64) {
             (frame.size.width * value.clamp(0., 1.)).max(4.),
             frame.size.height,
         ),
-        link_color(),
-        2.,
+        color.colorWithAlphaComponent(color.alphaComponent()),
+        frame.size.height / 2.,
+        None,
+        0.,
+    );
+}
+
+fn keycap(view: &NSView, text: &str, x: f64, y: f64, theme: &Theme) -> f64 {
+    let w = text_width(view, text, 9.5, true, true) + 10.;
+    surface(
+        view,
+        rect(x, y, w, 17.),
+        theme.control_fill.clone(),
+        5.,
+        Some(theme.control_stroke.clone()),
+        0.75,
+    );
+    let lbl = single_label(
+        view,
+        text,
+        rect(x + 4., y + 1.5, w - 8., 14.),
+        9.5,
+        true,
         false,
     );
+    lbl.setFont(Some(&mono_num_font(9.5, true)));
+    lbl.setAlignment(NSTextAlignment::Center);
+    lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    w
+}
+
+fn format_mbps(mbps: f64) -> String {
+    if mbps >= 100. {
+        format!("{mbps:.0} Mbps")
+    } else if mbps >= 1. {
+        format!("{mbps:.1} Mbps")
+    } else if mbps > 0.01 {
+        format!("{mbps:.2} Mbps")
+    } else {
+        "0.0 Mbps".into()
+    }
+}
+
+pub struct PanelRenderOptions<'a> {
+    pub tab: PanelTab,
+    pub lang_pref: UiLanguage,
+    pub lang: Lang,
+    pub update_banner: Option<&'a UpdateBanner>,
+    pub auto_check_updates: bool,
+    pub manual_update_note: Option<&'a str>,
+    pub preview_chrome: bool,
+}
+
+impl Default for PanelRenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            tab: PanelTab::Overview,
+            lang_pref: UiLanguage::Auto,
+            lang: Lang::En,
+            update_banner: None,
+            auto_check_updates: true,
+            manual_update_note: None,
+            preview_chrome: false,
+        }
+    }
 }
 
 pub fn panel_view(
@@ -1403,26 +2028,108 @@ pub fn panel_view(
     portal_status: &str,
     target: Option<&Delegate>,
 ) -> Retained<FlippedView> {
+    let lang = resolve_lang(UiLanguage::Auto);
+    let l = tr(lang);
+    let mut tab = PanelTab::Overview;
+    let mut sample_update = None;
+    let mut preview_chrome = false;
     if target.is_none() {
-        set_preview_appearance(mtm);
+        preview_chrome = true;
+        if let Ok(t) = std::env::var("SMARTLB_RENDER_TAB") {
+            tab = match t.as_str() {
+                "links" => PanelTab::Links,
+                "settings" => PanelTab::Settings,
+                _ => PanelTab::Overview,
+            };
+        }
+        if std::env::var_os("SMARTLB_RENDER_UPDATE").is_some() {
+            sample_update = Some(UpdateBanner {
+                tag: "v4.2.0".into(),
+                html_url: crate::control::update::RELEASES_PAGE_URL.into(),
+                installing: false,
+            });
+        }
     }
-    let view = FlippedView::new(mtm, rect(0., 0., 372., 950.));
-    let mode_color = tint(snapshot);
-    material_background(&view, &mode_color);
+    let resolved_portal = if portal_status.is_empty()
+        || (target.is_none() && lang == Lang::En && portal_status.contains("portali compatibili"))
+    {
+        l.portal_default_status
+    } else {
+        portal_status
+    };
+    let opts = PanelRenderOptions {
+        tab,
+        lang_pref: UiLanguage::Auto,
+        lang,
+        update_banner: sample_update.as_ref(),
+        auto_check_updates: true,
+        manual_update_note: None,
+        preview_chrome,
+    };
+    build_panel_container(
+        mtm,
+        snapshot,
+        switching,
+        auto,
+        resolved_portal,
+        target,
+        &opts,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_panel_container(
+    mtm: MainThreadMarker,
+    snapshot: &Snapshot,
+    switching: bool,
+    auto: bool,
+    portal_status: &str,
+    target: Option<&Delegate>,
+    opts: &PanelRenderOptions<'_>,
+    max_total_height: Option<f64>,
+    prior_scroll: Option<NSPoint>,
+) -> Retained<FlippedView> {
+    if target.is_none() {
+        let dark = std::env::var("SMARTLB_RENDER_APPEARANCE").is_ok_and(|v| v == "dark");
+        let name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+            NSApplication::sharedApplication(mtm).setAppearance(Some(&appearance));
+        }
+    }
+    let theme = Theme::for_mtm(mtm);
+    let l = tr(opts.lang);
+    let mode_color = theme.mode_color(snapshot);
     let links = snapshot
         .status
         .as_ref()
         .map(Status::active)
         .unwrap_or_default();
     let healthy = links.iter().filter(|link| link.healthy()).count();
+
+    let outer = FlippedView::new(mtm, rect(0., 0., PANEL_WIDTH, 600.));
+    material_background(&outer, &theme, &mode_color);
+
+    // 1. Fixed Header (y = 0..58)
     surface(
-        &view,
-        rect(16., 16., 28., 28.),
+        &outer,
+        rect(PANEL_PAD, 14., 32., 32.),
         mode_color.colorWithAlphaComponent(0.16),
-        14.,
-        false,
+        16.,
+        Some(mode_color.colorWithAlphaComponent(0.32)),
+        0.75,
     );
-    let bars = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(22., 22., 18., 16.));
+    let bars = NSImageView::initWithFrame(
+        NSImageView::alloc(mtm),
+        rect(PANEL_PAD + 6.5, 22., 19., 16.),
+    );
     bars.setImage(Some(&signal_image(
         mtm,
         if snapshot.mode == "offline" {
@@ -1433,40 +2140,389 @@ pub fn panel_view(
         links.len(),
         &mode_color,
     )));
-    view.addSubview(&bars);
-    single_label(&view, "SmartLB", rect(54., 15., 72., 19.), 14., true, false);
-    let mode = mode_label(&snapshot.mode);
-    let pill_width = (text_width(&view, mode, 9.5, true, true) + 12.).min(205.);
+    outer.addSubview(&bars);
+
+    let title = single_label(
+        &outer,
+        "SmartLB",
+        rect(58., 12., 76., 20.),
+        15.,
+        true,
+        false,
+    );
+    title.setFont(Some(&rounded_font(15., true)));
+
+    let ver_str = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.version.as_deref())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let ver_pill_text = format!("v{ver_str}");
+    let ver_w = (text_width(&outer, &ver_pill_text, 9.5, true, true) + 18.).min(84.);
     pill(
-        &view,
-        mode,
-        rect(132., 16., pill_width, 16.),
+        &outer,
+        &ver_pill_text,
+        rect(136., 14., ver_w, 17.),
         &mode_color,
         9.5,
+        true,
     );
-    let state = single_label(
-        &view,
-        snapshot.line(),
-        rect(54., 32., 302., 16.),
-        10.5,
+
+    let sub_x = 58.;
+    surface(
+        &outer,
+        rect(sub_x, 38., 6., 6.),
+        mode_color.clone(),
+        3.,
+        None,
+        0.,
+    );
+    let line = snapshot.line_in(opts.lang);
+    let state_lbl = single_label(
+        &outer,
+        line,
+        rect(sub_x + 11., 33., CONTENT_WIDTH - 48. - 38., 16.),
+        11.,
         false,
         true,
     );
-    state.setToolTip(Some(&NSString::from_str(snapshot.line())));
-    let mut y = 57.;
-    tile(
-        &view,
-        16.,
-        y,
-        "network",
-        "RETI",
-        &links.len().to_string(),
-        &link_color(),
+    state_lbl.setToolTip(Some(&NSString::from_str(line)));
+
+    neutral_icon_button(
+        &outer,
+        "arrow.clockwise",
+        rect(PANEL_WIDTH - PANEL_PAD - 28., 15., 28., 28.),
+        ACTION_RECHECK,
+        target,
+        &theme,
+        l.recheck_tooltip,
+        None,
     );
-    tile(
+
+    let mut top_y = HEADER_HEIGHT;
+
+    // 2. Conditional Update Banner
+    if let Some(banner) = opts.update_banner {
+        let banner_h = 38.;
+        surface(
+            &outer,
+            rect(PANEL_PAD, top_y, CONTENT_WIDTH, banner_h),
+            theme
+                .ok
+                .colorWithAlphaComponent(if theme.dark { 0.14 } else { 0.11 }),
+            10.,
+            Some(theme.ok.colorWithAlphaComponent(0.36)),
+            0.75,
+        );
+        symbol(
+            &outer,
+            "arrow.down.app.fill",
+            rect(PANEL_PAD + 11., top_y + 11., 16., 16.),
+            &theme.ok,
+        );
+        let msg = if banner.installing {
+            l.update_installing.to_string()
+        } else {
+            format!("{} {}", l.update_ready_prefix, banner.tag)
+        };
+        let msg_lbl = single_label(
+            &outer,
+            &msg,
+            rect(PANEL_PAD + 34., top_y + 11., 160., 16.),
+            11.,
+            true,
+            false,
+        );
+        msg_lbl.setTextColor(Some(&theme.ok));
+        if !banner.installing {
+            soft_button(
+                &outer,
+                l.install_now,
+                "",
+                rect(PANEL_WIDTH - PANEL_PAD - 156., top_y + 6., 66., 26.),
+                ACTION_UPDATE_INSTALL,
+                target,
+                theme.ok.clone(),
+                true,
+                true,
+                false,
+                Some(theme.ok.colorWithAlphaComponent(0.32)),
+            );
+            soft_button(
+                &outer,
+                l.release_notes,
+                "",
+                rect(PANEL_WIDTH - PANEL_PAD - 84., top_y + 6., 52., 26.),
+                ACTION_UPDATE_NOTES,
+                target,
+                theme.ok.clone(),
+                false,
+                true,
+                false,
+                None,
+            );
+            neutral_icon_button(
+                &outer,
+                "xmark",
+                rect(PANEL_WIDTH - PANEL_PAD - 26., top_y + 7., 22., 24.),
+                ACTION_UPDATE_DISMISS,
+                target,
+                &theme,
+                l.dismiss_update,
+                None,
+            );
+        }
+        top_y += banner_h + 8.;
+    }
+
+    // 3. Flow-style Segmented Tabs (Overview | Links | Settings)
+    surface(
+        &outer,
+        rect(PANEL_PAD, top_y, CONTENT_WIDTH, TABS_HEIGHT),
+        theme.track_fill.clone(),
+        8.5,
+        Some(theme.card_stroke.clone()),
+        0.75,
+    );
+    let tab_w = (CONTENT_WIDTH - 6.) / 3.;
+    for (idx, (tab_kind, tab_tag, tab_title)) in [
+        (PanelTab::Overview, ACTION_TAB_OVERVIEW, l.tab_overview),
+        (PanelTab::Links, ACTION_TAB_LINKS, l.tab_links),
+        (PanelTab::Settings, ACTION_TAB_SETTINGS, l.tab_settings),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selected = opts.tab == tab_kind;
+        let bx = PANEL_PAD + 3. + idx as f64 * tab_w;
+        let bframe = rect(bx, top_y + 3., tab_w, TABS_HEIGHT - 6.);
+        let alloc = TintedButton::alloc(mtm).set_ivars(ButtonVisual {
+            fill: if selected {
+                theme.control_fill.clone()
+            } else {
+                NSColor::clearColor()
+            },
+            stroke: selected.then(|| theme.control_stroke.clone()),
+            radius: 6.,
+            prominent: false,
+            neutral_fill: true,
+        });
+        let btn: Retained<TintedButton> = unsafe { msg_send![super(alloc), initWithFrame: bframe] };
+        btn.setTag(tab_tag);
+        btn.setTitle(ns_string!(""));
+        btn.setBordered(false);
+        btn.setButtonType(NSButtonType::MomentaryPushIn);
+        btn.setAccessibilityLabel(Some(&NSString::from_str(tab_title)));
+        unsafe {
+            btn.setTarget(target.map(|d| &***d));
+            btn.setAction(Some(sel!(action:)));
+        }
+        let lbl = single_label(
+            &btn,
+            tab_title,
+            rect(4., 4., tab_w - 8., 16.),
+            11.,
+            selected,
+            !selected,
+        );
+        lbl.setAlignment(NSTextAlignment::Center);
+        outer.addSubview(&btn);
+    }
+    top_y += TABS_HEIGHT + 10.;
+
+    // 4. Scrollable Tab Document Content
+    let doc = match opts.tab {
+        PanelTab::Overview => build_overview_tab(mtm, snapshot, switching, opts, &theme),
+        PanelTab::Links => build_links_tab(mtm, snapshot, opts, &theme, target),
+        PanelTab::Settings => {
+            build_settings_tab(mtm, snapshot, auto, portal_status, opts, &theme, target)
+        }
+    };
+    let doc_h = doc.frame().size.height;
+    let max_body_h = max_total_height
+        .map(|h| (h - top_y - FOOTER_HEIGHT).max(160.))
+        .unwrap_or(doc_h)
+        .min(540.);
+    let body_h = doc_h.min(max_body_h);
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        rect(0., top_y, PANEL_WIDTH, body_h),
+    );
+    scroll.setHasVerticalScroller(doc_h > body_h);
+    scroll.setDrawsBackground(false);
+    scroll.setDocumentView(Some(&doc));
+    if let Some(origin) = prior_scroll {
+        let max_y = (doc_h - body_h).max(0.);
+        let restored = NSPoint::new(origin.x, origin.y.clamp(0., max_y));
+        scroll.contentView().scrollToPoint(restored);
+        scroll.reflectScrolledClipView(&scroll.contentView());
+    }
+    outer.addSubview(&scroll);
+
+    // 5. Pinned Footer Bar
+    let footer_y = top_y + body_h;
+    surface(
+        &outer,
+        rect(0., footer_y, PANEL_WIDTH, 1.),
+        theme.hairline.clone(),
+        0.,
+        None,
+        0.,
+    );
+    let by = footer_y + 10.;
+    soft_button(
+        &outer,
+        l.dashboard,
+        "chart.xyaxis.line",
+        rect(PANEL_PAD, by, 92., 28.),
+        ACTION_OPEN_DASHBOARD,
+        target,
+        theme.brand.clone(),
+        true,
+        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.28)),
+    );
+    soft_button(
+        &outer,
+        l.downloads,
+        "arrow.down.circle",
+        rect(PANEL_PAD + 98., by, 92., 28.),
+        ACTION_OPEN_DOWNLOADS,
+        target,
+        theme.brand.clone(),
+        false,
+        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.18)),
+    );
+    soft_button(
+        &outer,
+        l.panic,
+        "exclamationmark.shield.fill",
+        rect(PANEL_PAD + 196., by, 72., 28.),
+        ACTION_PANIC,
+        target,
+        theme.danger.clone(),
+        false,
+        true,
+        false,
+        Some(theme.danger.colorWithAlphaComponent(0.22)),
+    );
+
+    neutral_icon_button(
+        &outer,
+        "cup.and.saucer",
+        rect(PANEL_WIDTH - PANEL_PAD - 64., by, 29., 28.),
+        ACTION_OPEN_KOFI,
+        target,
+        &theme,
+        l.kofi_tooltip,
+        None,
+    );
+    neutral_icon_button(
+        &outer,
+        "power",
+        rect(PANEL_WIDTH - PANEL_PAD - 30., by, 30., 28.),
+        ACTION_QUIT,
+        target,
+        &theme,
+        l.quit_tooltip,
+        None,
+    );
+
+    let total_h = footer_y + FOOTER_HEIGHT;
+    outer.setFrameSize(NSSize::new(PANEL_WIDTH, total_h));
+
+    if opts.preview_chrome {
+        let pad = 16.;
+        let frame_view = FlippedView::new(
+            mtm,
+            rect(0., 0., PANEL_WIDTH + pad * 2., total_h + pad * 2.),
+        );
+        surface(
+            &frame_view,
+            frame_view.bounds(),
+            if theme.dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.055, 0.062, 0.082, 1.)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.91, 0.93, 0.96, 1.)
+            },
+            0.,
+            None,
+            0.,
+        );
+        let border = if theme.dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(1., 1., 1., 0.14)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 0.12)
+        };
+        let card_bg = if theme.dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.10, 0.13, 1.)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.99, 1., 1.)
+        };
+        surface(
+            &frame_view,
+            rect(pad - 1., pad - 1., PANEL_WIDTH + 2., total_h + 2.),
+            card_bg,
+            16.,
+            Some(border),
+            1.,
+        );
+        outer.setFrame(rect(pad, pad, PANEL_WIDTH, total_h));
+        outer.setWantsLayer(true);
+        if let Some(layer) = outer.layer() {
+            unsafe {
+                let _: () = msg_send![&*layer, setCornerRadius: 15.0_f64];
+            }
+            layer.setMasksToBounds(true);
+        }
+        frame_view.addSubview(&outer);
+        frame_view
+    } else {
+        outer
+    }
+}
+
+fn build_overview_tab(
+    mtm: MainThreadMarker,
+    snapshot: &Snapshot,
+    switching: bool,
+    opts: &PanelRenderOptions<'_>,
+    theme: &Theme,
+) -> Retained<FlippedView> {
+    let l = tr(opts.lang);
+    let view = FlippedView::new(mtm, rect(0., 0., PANEL_WIDTH, 700.));
+    let links = snapshot
+        .status
+        .as_ref()
+        .map(Status::active)
+        .unwrap_or_default();
+    let healthy = links.iter().filter(|link| link.healthy()).count();
+    let mode_color = theme.mode_color(snapshot);
+    let mut y = 2.;
+
+    // 1. Interactive Hero Stage Card (full hit target tag = ACTION_PROXY_TOGGLE)
+    let hero_h = 84.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, hero_h), theme, 13.);
+    let circle_color = if switching {
+        theme.warn.clone()
+    } else if snapshot.proxy {
+        theme.ok.clone()
+    } else {
+        mode_color.clone()
+    };
+    surface(
         &view,
-        132.6667,
-        y,
+        rect(PANEL_PAD + 14., y + 20., 44., 44.),
+        circle_color.colorWithAlphaComponent(0.16),
+        22.,
+        Some(circle_color.colorWithAlphaComponent(0.42)),
+        1.,
+    );
+    symbol(
+        &view,
         if switching {
             "hourglass"
         } else if snapshot.proxy {
@@ -1474,224 +2530,547 @@ pub fn panel_view(
         } else {
             "shield.slash"
         },
-        "PROXY",
-        if switching {
-            "attendi"
-        } else if snapshot.proxy {
-            "attivo"
-        } else {
-            "fermo"
-        },
-        &*(if snapshot.proxy {
-            ok_color()
-        } else {
-            NSColor::secondaryLabelColor()
-        }),
+        rect(PANEL_PAD + 26., y + 32., 20., 20.),
+        &circle_color,
     );
-    // An actual native button covers the whole proxy tile. Decorative views
-    // pass events through and all intents still enter the existing FIFO.
+
+    let noun = if links.len() == 1 {
+        l.link_singular
+    } else {
+        l.link_plural
+    };
+    let headline = format!(
+        "{} · {} {noun}",
+        mode_label_in(&snapshot.mode, opts.lang),
+        links.len()
+    );
+    let hl_field = single_label(
+        &view,
+        &headline,
+        rect(PANEL_PAD + 70., y + 16., 182., 19.),
+        13.5,
+        true,
+        false,
+    );
+    hl_field.setFont(Some(&rounded_font(13.5, true)));
+
+    let mut kx = PANEL_PAD + 70.;
+    let k_y = y + 40.;
+    let badge1 = if snapshot.proxy {
+        l.socks_badge
+    } else {
+        l.direct_route
+    };
+    kx += keycap(&view, badge1, kx, k_y, theme) + 6.;
+    let guard_ok = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.route_protection.as_ref())
+        .is_some_and(|rp| rp.enabled);
+    if guard_ok {
+        keycap(&view, l.route_guard_on, kx, k_y, theme);
+    } else {
+        let pref_txt = match snapshot.preference {
+            Preference::Automatic => l.mode_automatic,
+            Preference::On => l.mode_always_on,
+            Preference::Off => l.mode_off,
+        };
+        keycap(&view, pref_txt, kx, k_y, theme);
+    }
+
+    let state_pill_txt = if switching {
+        l.proxy_switching
+    } else if snapshot.proxy {
+        l.proxy_on
+    } else {
+        l.proxy_off
+    };
+    let state_pill_w = (text_width(&view, state_pill_txt, 9.5, true, true) + 14.).min(86.);
+    pill(
+        &view,
+        state_pill_txt,
+        rect(
+            PANEL_WIDTH - PANEL_PAD - 14. - state_pill_w,
+            y + 15.,
+            state_pill_w,
+            18.,
+        ),
+        &circle_color,
+        9.5,
+        true,
+    );
+
+    let live_down = snapshot
+        .status
+        .as_ref()
+        .map(Status::live_down_mbps)
+        .unwrap_or(0.);
+    let live_up = snapshot
+        .status
+        .as_ref()
+        .map(Status::live_up_mbps)
+        .unwrap_or(0.);
+    let rate_text = if live_down >= 0.05 || live_up >= 0.05 {
+        format!("↓ {:.1} · ↑ {:.1}", live_down, live_up)
+    } else if snapshot.daemon {
+        l.socks_badge.to_string()
+    } else {
+        "Daemon off".into()
+    };
+    let rate_lbl = single_label(
+        &view,
+        &rate_text,
+        rect(PANEL_WIDTH - PANEL_PAD - 122., y + 41., 108., 15.),
+        10.5,
+        true,
+        true,
+    );
+    rate_lbl.setFont(Some(&mono_num_font(10.5, true)));
+    rate_lbl.setAlignment(NSTextAlignment::Right);
+
+    // Full-card interactive button overlay (preserves tag == 1 contract & accessible click target).
     let toggle = button(
         &view,
         "",
-        rect(132.6667, y, 106.6667, 41.),
-        1,
-        target,
+        rect(PANEL_PAD, y, CONTENT_WIDTH, hero_h),
+        ACTION_PROXY_TOGGLE,
+        None,
         !switching,
     );
     toggle.setBordered(false);
     toggle.setTransparent(true);
+    toggle.setAutoresizingMask(NSAutoresizingMaskOptions::ViewNotSizable);
     toggle.setAccessibilityLabel(Some(ns_string!("Proxy")));
     unsafe {
-        toggle.setAccessibilityValue(Some(&NSString::from_str(if switching {
-            "Operazione in corso"
-        } else if snapshot.proxy {
-            "Acceso"
-        } else {
-            "Spento"
-        })));
+        toggle.setTarget(None);
+        toggle.setAction(Some(sel!(action:)));
     }
     toggle.setToolTip(Some(&NSString::from_str(if snapshot.proxy {
-        "Clicca per spegnere il proxy"
+        l.click_to_pause
     } else {
-        "Clicca per accendere il proxy"
+        l.click_to_enable
     })));
-    tile(
-        &view,
-        249.3333,
-        y,
-        if snapshot.daemon {
-            "bolt.horizontal.circle"
-        } else {
-            "exclamationmark.triangle"
-        },
-        "DAEMON",
-        if snapshot.daemon { "su" } else { "giù" },
-        &*(if snapshot.daemon {
-            ok_color()
-        } else {
-            danger_color()
-        }),
-    );
-    y += 54.;
-    if let Some(message) = snapshot.message.as_ref() {
-        compact_label(&view, message, 16., &mut y, 340., 10., false, true);
-        y += 7.;
+    y += hero_h + 10.;
+
+    // 2. Conditional Alert Card (message, cooldown recovery, or captive portal)
+    if let Some(msg) = snapshot.message.as_ref() {
+        let mh = compact_height(&view, msg, CONTENT_WIDTH - 24., 10.5, false);
+        card(
+            &view,
+            rect(PANEL_PAD, y, CONTENT_WIDTH, mh + 14.),
+            theme,
+            10.,
+        );
+        let mut my = y + 7.;
+        compact_label_with_height(
+            &view,
+            msg,
+            PANEL_PAD + 12.,
+            &mut my,
+            CONTENT_WIDTH - 24.,
+            mh,
+            10.5,
+            false,
+            true,
+        );
+        y += mh + 24.;
     }
     if !snapshot.proxy
         && snapshot.retry_after > 0.
         && !matches!(snapshot.mode.as_str(), "manual-off" | "captive")
     {
-        compact_label(
+        let r_txt = retry_text_in(snapshot.retry_after, opts.lang);
+        let rh = compact_height(&view, &r_txt, CONTENT_WIDTH - 130., 10.5, false);
+        let box_h = rh.max(26.) + 18.;
+        surface(
             &view,
-            &retry_text(snapshot.retry_after),
-            16.,
-            &mut y,
-            340.,
+            rect(PANEL_PAD, y, CONTENT_WIDTH, box_h),
+            theme.warn.colorWithAlphaComponent(0.12),
+            11.,
+            Some(theme.warn.colorWithAlphaComponent(0.32)),
+            0.75,
+        );
+        let mut ry = y + 9.;
+        compact_label_with_height(
+            &view,
+            &r_txt,
+            PANEL_PAD + 12.,
+            &mut ry,
+            CONTENT_WIDTH - 134.,
+            rh,
+            10.5,
+            false,
+            false,
+        );
+        soft_button(
+            &view,
+            l.retry_now,
+            "arrow.clockwise",
+            rect(
+                PANEL_WIDTH - PANEL_PAD - 108.,
+                y + (box_h - 26.) / 2.,
+                96.,
+                26.,
+            ),
+            ACTION_PROXY_RETRY,
+            None,
+            theme.brand.clone(),
+            true,
+            !switching,
+            false,
+            Some(theme.brand.colorWithAlphaComponent(0.3)),
+        );
+        y += box_h + 10.;
+    } else if snapshot.mode == "captive" {
+        soft_button(
+            &view,
+            l.wifi_login,
+            "wifi",
+            rect(PANEL_PAD, y, CONTENT_WIDTH, 30.),
+            ACTION_WIFI_LOGIN,
+            None,
+            theme.warn.clone(),
+            true,
+            true,
+            true,
+            Some(theme.warn.colorWithAlphaComponent(0.32)),
+        );
+        y += 40.;
+    }
+
+    // 3. Flow-style Horizontal StatsStrip with Hairline Dividers
+    let (up, down, session_main, session_sub) = snapshot
+        .status
+        .as_ref()
+        .filter(|s| s.telemetry.is_some())
+        .map(|s| {
+            let up = bytes(s.ifaces.iter().map(|i| i.up_bytes.unwrap_or(0)).sum());
+            let down = bytes(s.ifaces.iter().map(|i| i.down_bytes.unwrap_or(0)).sum());
+            let t = s.telemetry.as_ref().unwrap();
+            let dur = chrono::DateTime::parse_from_rfc3339(&t.started_at)
+                .ok()
+                .map(|start| {
+                    let secs = (chrono::Utc::now() - start.with_timezone(&chrono::Utc))
+                        .num_seconds()
+                        .max(0);
+                    if secs >= 3600 {
+                        format!("{}h{}m", secs / 3600, secs % 3600 / 60)
+                    } else {
+                        format!("{}m", secs / 60)
+                    }
+                })
+                .unwrap_or_else(|| "-".into());
+            let rate = if t.attempts > 0 {
+                format!("{}/{} ok", t.successes, t.attempts)
+            } else {
+                l.session.to_lowercase()
+            };
+            (up, down, dur, rate)
+        })
+        .unwrap_or_else(|| {
+            (
+                "0B".into(),
+                "0B".into(),
+                "-".into(),
+                l.session.to_lowercase(),
+            )
+        });
+
+    let strip_h = 54.;
+    card(
+        &view,
+        rect(PANEL_PAD, y, CONTENT_WIDTH, strip_h),
+        theme,
+        12.,
+    );
+    let col_w = CONTENT_WIDTH / 3.;
+    for (idx, (icon, val, cap, col)) in [
+        (
+            "arrow.up.circle.fill",
+            up,
+            l.upload.to_string(),
+            theme.brand.clone(),
+        ),
+        (
+            "arrow.down.circle.fill",
+            down,
+            l.download.to_string(),
+            theme.ok.clone(),
+        ),
+        (
+            "clock.fill",
+            session_main,
+            session_sub,
+            NSColor::secondaryLabelColor(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cx = PANEL_PAD + idx as f64 * col_w;
+        if idx > 0 {
+            surface(
+                &view,
+                rect(cx, y + 13., 1., strip_h - 26.),
+                theme.hairline.clone(),
+                0.,
+                None,
+                0.,
+            );
+        }
+        symbol(&view, icon, rect(cx + 12., y + 14., 13., 13.), &col);
+        let v_lbl = single_label(
+            &view,
+            &val,
+            rect(cx + 30., y + 11., col_w - 36., 17.),
+            13.,
+            true,
+            false,
+        );
+        v_lbl.setFont(Some(&mono_num_font(13., true)));
+        let c_lbl = single_label(
+            &view,
+            &cap,
+            rect(cx + 12., y + 31., col_w - 20., 13.),
+            9.5,
+            false,
+            true,
+        );
+        c_lbl.setTextColor(Some(&NSColor::tertiaryLabelColor()));
+    }
+    y += strip_h + 10.;
+
+    // 4. Visual Multi-Link Traffic Split Card
+    let split_top = y;
+    let rows_count = links.len().max(1);
+    let card_h = 44. + rows_count as f64 * 25. + 8.;
+    card(
+        &view,
+        rect(PANEL_PAD, split_top, CONTENT_WIDTH, card_h),
+        theme,
+        12.,
+    );
+
+    let hdr = single_label(
+        &view,
+        l.live_traffic_split,
+        rect(PANEL_PAD + 14., split_top + 11., 180., 14.),
+        9.5,
+        true,
+        true,
+    );
+    hdr.setTextColor(Some(&NSColor::tertiaryLabelColor()));
+
+    let right_hdr = single_label(
+        &view,
+        &format!("{healthy}/{} {}", links.len(), l.verified_links_of),
+        rect(PANEL_WIDTH - PANEL_PAD - 124., split_top + 11., 110., 14.),
+        10.,
+        true,
+        true,
+    );
+    right_hdr.setAlignment(NSTextAlignment::Right);
+    right_hdr.setFont(Some(&mono_num_font(10., true)));
+
+    let bar_x = PANEL_PAD + 14.;
+    let bar_w = CONTENT_WIDTH - 28.;
+    let bar_y = split_top + 30.;
+    surface(
+        &view,
+        rect(bar_x, bar_y, bar_w, 7.),
+        theme.track_fill.clone(),
+        3.5,
+        None,
+        0.,
+    );
+
+    if links.is_empty() {
+        let empty = single_label(
+            &view,
+            l.no_links_detected,
+            rect(bar_x, bar_y + 14., bar_w, 16.),
             11.,
             false,
             true,
         );
-        tinted_button(
-            &view,
-            "Riprova ora",
-            "arrow.clockwise",
-            rect(16., y + 2., 112., 28.),
-            2,
-            target,
-            link_color(),
-            false,
-            !switching,
-            false,
-        );
-        y += 41.;
-    }
-    let (up, down, duration) = snapshot
-        .status
-        .as_ref()
-        .filter(|status| status.telemetry.is_some())
-        .map(|status| {
-            let up = bytes(status.ifaces.iter().map(|i| i.up_bytes.unwrap_or(0)).sum());
-            let down = bytes(
-                status
-                    .ifaces
+        empty.setToolTip(Some(&NSString::from_str(l.no_links_hint)));
+    } else {
+        let shares: Vec<f64> = {
+            let sum: f64 = links
+                .iter()
+                .map(|lk| lk.bytes_share_pct.or(lk.share_pct).unwrap_or(0.).max(0.))
+                .sum();
+            if sum > 0. {
+                links
                     .iter()
-                    .map(|i| i.down_bytes.unwrap_or(0))
-                    .sum(),
+                    .map(|lk| lk.bytes_share_pct.or(lk.share_pct).unwrap_or(0.).max(0.) / sum)
+                    .collect()
+            } else {
+                let eq = 1. / links.len() as f64;
+                vec![eq; links.len()]
+            }
+        };
+        let mut sx = bar_x;
+        let gap = if links.len() > 1 { 2. } else { 0. };
+        let avail_w = bar_w - gap * (links.len().saturating_sub(1)) as f64;
+        for (idx, frac) in shares.iter().enumerate() {
+            let seg_w = (avail_w * frac).max(4.);
+            let swatch = if links[idx].quarantined {
+                theme.danger.clone()
+            } else {
+                theme.link_swatch(idx)
+            };
+            surface(&view, rect(sx, bar_y, seg_w, 7.), swatch, 3.5, None, 0.);
+            sx += seg_w + gap;
+        }
+
+        let mut ry = bar_y + 15.;
+        for (idx, link) in links.iter().enumerate() {
+            let swatch = if link.quarantined {
+                theme.danger.clone()
+            } else if !link.healthy() {
+                theme.warn.clone()
+            } else {
+                theme.link_swatch(idx)
+            };
+            surface(&view, rect(bar_x, ry + 5., 7., 7.), swatch, 3.5, None, 0.);
+            single_label(
+                &view,
+                link.port(),
+                rect(bar_x + 14., ry, 145., 17.),
+                11.5,
+                true,
+                false,
             );
-            let duration = status
-                .telemetry
-                .as_ref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t.started_at).ok())
-                .map(|start| {
-                    let seconds = (chrono::Utc::now() - start.with_timezone(&chrono::Utc))
-                        .num_seconds()
-                        .max(0);
-                    if seconds >= 3600 {
-                        format!("{}h{}m", seconds / 3600, seconds % 3600 / 60)
-                    } else {
-                        format!("{}m", seconds / 60)
-                    }
-                })
-                .unwrap_or_else(|| "n/d".into());
-            (up, down, duration)
-        })
-        .unwrap_or_else(|| ("n/d".into(), "n/d".into(), "n/d".into()));
-    tile(
-        &view,
-        16.,
-        y,
-        "arrow.up.circle",
-        "UPLOAD",
-        &up,
-        &link_color(),
-    );
-    tile(
-        &view,
-        132.6667,
-        y,
-        "arrow.down.circle",
-        "DOWNLOAD",
-        &down,
-        &link_color(),
-    );
-    tile(
-        &view,
-        249.3333,
-        y,
-        "clock",
-        "SESSIONE",
-        &duration,
-        &NSColor::secondaryLabelColor(),
-    );
-    y += 46.;
-    if let Some(t) = snapshot
+            let share_txt = format!("{:.0}%", shares[idx] * 100.);
+            let metric_txt = if link.quarantined {
+                l.status_excluded.to_string()
+            } else if link.rtt_ms > 0. {
+                let cap_hint = link
+                    .down_mbps
+                    .filter(|v| *v >= 0.05)
+                    .map(|v| format!(" · {}", format_mbps(v)))
+                    .or_else(|| {
+                        link.down_bw_mbps
+                            .filter(|v| link.down_bandwidth_known != Some(false) && *v > 0.)
+                            .map(|v| format!(" · ↓{v:.0}"))
+                    })
+                    .unwrap_or_default();
+                format!("{:.0}ms{cap_hint} · {share_txt}", link.rtt_ms)
+            } else {
+                format!("{} · {share_txt}", l.measuring)
+            };
+            let m_lbl = single_label(
+                &view,
+                &metric_txt,
+                rect(bar_x + 150., ry + 1., bar_w - 150., 16.),
+                10.5,
+                false,
+                true,
+            );
+            m_lbl.setFont(Some(&mono_num_font(10.5, false)));
+            m_lbl.setAlignment(NSTextAlignment::Right);
+            ry += 24.;
+        }
+    }
+    y = split_top + card_h + 10.;
+    view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
+    view
+}
+
+fn build_links_tab(
+    mtm: MainThreadMarker,
+    snapshot: &Snapshot,
+    opts: &PanelRenderOptions<'_>,
+    theme: &Theme,
+    target: Option<&Delegate>,
+) -> Retained<FlippedView> {
+    let l = tr(opts.lang);
+    let view = FlippedView::new(mtm, rect(0., 0., PANEL_WIDTH, 900.));
+    let links = snapshot
         .status
         .as_ref()
-        .and_then(|status| status.telemetry.as_ref())
-    {
-        let mut line = format!("tentativi {} · falliti {}", t.attempts, t.failures);
-        for (name, value) in [
-            ("recuperati", t.recovered),
-            ("hedge", t.hedge_wins),
-            ("annullati", t.cancelled),
-        ] {
-            if value > 0 {
-                line.push_str(&format!(" · {name} {value}"));
-            }
-        }
-        if let Some(ms) = t.last_recovery_ms {
-            line.push_str(&format!(" · ultimo recupero {ms:.0}ms"));
-        }
-        compact_label(&view, &line, 16., &mut y, 340., 9.5, false, true);
-    }
-    y += 10.;
-    if !links.is_empty() {
-        let heading = single_label(
+        .map(Status::active)
+        .unwrap_or_default();
+    let mut y = 2.;
+
+    if links.is_empty() {
+        card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, 66.), theme, 12.);
+        let mut cy = y + 14.;
+        compact_label(
             &view,
-            "COLLEGAMENTI",
-            rect(16., y, 340., 13.),
-            9.,
+            l.no_links_detected,
+            PANEL_PAD + 14.,
+            &mut cy,
+            CONTENT_WIDTH - 28.,
+            12.,
             true,
+            false,
+        );
+        compact_label(
+            &view,
+            l.no_links_hint,
+            PANEL_PAD + 14.,
+            &mut cy,
+            CONTENT_WIDTH - 28.,
+            10.5,
+            false,
             true,
         );
-        heading.setTextColor(Some(&NSColor::tertiaryLabelColor()));
-        y += 20.;
+        y += 76.;
     }
-    for link in links {
+
+    for (idx, link) in links.iter().enumerate() {
         let top = y;
-        let badge = if link.health == "recovering" {
-            "in recupero"
-        } else if matches!(link.health.as_str(), "suspect" | "probing") {
-            "in verifica"
-        } else if link.quarantined {
-            "Internet escluso"
+        let (badge_txt, badge_color) = if link.quarantined {
+            (l.status_excluded, theme.danger.clone())
+        } else if matches!(link.health.as_str(), "recovering" | "suspect" | "probing") {
+            (l.status_verifying, theme.warn.clone())
         } else if link.standby {
             if link.automatic_eligible == Some(true) {
-                "automatica"
+                (l.status_auto, theme.brand.clone())
             } else {
-                "in riserva"
+                (l.status_standby, theme.warn.clone())
             }
         } else {
-            ""
+            (l.status_active, theme.ok.clone())
         };
+
         let mut details = vec![];
         if link.rtt_ms > 0. {
-            details.push(format!("{:.0}ms", link.rtt_ms));
+            if let Some(j) = link.jitter_ms.filter(|v| *v > 0.5) {
+                details.push(format!("{:.0}±{:.0}ms", link.rtt_ms, j));
+            } else {
+                details.push(format!("{:.0}ms", link.rtt_ms));
+            }
         }
         if link.loss > 0. {
-            details.push(format!("{:.0}% sonde fallite", link.loss * 100.));
+            details.push(format!("{:.0}%", link.loss * 100.));
         }
-        if let Some(share) = link.bytes_share_pct {
-            details.push(format!("{share:.0}% byte"));
+        if let Some(share) = link.bytes_share_pct.or(link.share_pct) {
+            details.push(format!("{share:.0}%"));
         }
         let detail = if details.is_empty() {
-            "in misura".into()
+            l.measuring.into()
         } else {
             details.join(" · ")
         };
+
         let mut rows = vec![];
-        if let Some(capacity) = link.capacity() {
-            rows.push(capacity);
+        if let Some(cap) = link.capacity_in(opts.lang) {
+            rows.push(cap);
+        }
+        let live_d = link.down_mbps.unwrap_or(0.);
+        let live_u = link.up_mbps.unwrap_or(0.);
+        let flows = link.active_flows.unwrap_or(0);
+        if live_d >= 0.05 || live_u >= 0.05 || flows > 0 {
+            rows.push(format!(
+                "Live ↓ {} · ↑ {} · {} {}",
+                format_mbps(live_d),
+                format_mbps(live_u),
+                flows,
+                l.flows_label
+            ));
         }
         if snapshot
             .status
@@ -1704,231 +3083,434 @@ pub fn panel_view(
                 bytes(link.down_bytes.unwrap_or(0))
             ));
         }
-        if let Some(evidence) = link.evidence() {
-            rows.push(evidence);
+        if let Some(ev) = link.evidence_in(opts.lang) {
+            rows.push(ev);
         }
-        if let Some(problem) = link.probe_error() {
-            rows.push(problem);
+        if let Some(err) = link.probe_error_in(opts.lang) {
+            rows.push(err);
         }
+
         let row_heights: Vec<(String, f64)> = rows
             .into_iter()
             .map(|text| {
-                let h = compact_height(&view, &text, 320., 9.5, false);
+                let h = compact_height(&view, &text, CONTENT_WIDTH - 28., 10., false);
                 (text, h)
             })
             .collect();
-        let height = 7. + 17. + row_heights.iter().map(|(_, h)| h + 3.).sum::<f64>() + 11.;
-        box_(&view, rect(16., top, 340., height));
-        let dot = if link.quarantined {
-            danger_color()
-        } else if (!link.health.is_empty() && link.health != "active") || link.loss >= 0.2 {
-            if link.loss >= 0.6 {
-                danger_color()
+        let height = 34. + row_heights.iter().map(|(_, h)| h + 3.).sum::<f64>() + 12.;
+        card(
+            &view,
+            rect(PANEL_PAD, top, CONTENT_WIDTH, height),
+            theme,
+            12.,
+        );
+
+        surface(
+            &view,
+            rect(PANEL_PAD + 14., top + 14., 7., 7.),
+            if link.quarantined {
+                theme.danger.clone()
+            } else if !link.healthy() {
+                theme.warn.clone()
             } else {
-                warn_color()
-            }
-        } else {
-            ok_color()
-        };
-        surface(&view, rect(26., top + 13., 5., 5.), dot, 2.5, false);
-        let detail_width = text_width(&view, &detail, 10., false, true).min(180.);
-        let detail_x = 346. - detail_width;
-        let badge_width = if badge.is_empty() {
-            0.
-        } else {
-            text_width(&view, badge, 9., true, true) + 12.
-        };
-        let title_width = (detail_x - 37. - badge_width - 7.).max(28.);
-        let natural_title_width = text_width(&view, link.port(), 11.5, true, false);
-        let title_width = title_width.min(natural_title_width);
+                theme.link_swatch(idx)
+            },
+            3.5,
+            None,
+            0.,
+        );
+
+        let detail_w = text_width(&view, &detail, 10.5, true, true).min(155.);
+        let detail_x = PANEL_WIDTH - PANEL_PAD - 14. - detail_w;
+        let badge_w = text_width(&view, badge_txt, 9., true, true) + 12.;
+        let max_title_w = (detail_x - (PANEL_PAD + 28.) - badge_w - 8.).max(32.);
+        let title_w = text_width(&view, link.port(), 12., true, false).min(max_title_w);
         single_label(
             &view,
             link.port(),
-            rect(37., top + 6., title_width, 17.),
-            11.5,
+            rect(PANEL_PAD + 27., top + 8., title_w, 18.),
+            12.,
             true,
             false,
         );
-        if !badge.is_empty() {
-            pill(
-                &view,
-                badge,
-                rect(37. + title_width + 5., top + 7., badge_width, 15.),
-                &warn_color(),
-                9.,
-            );
-        }
+        pill(
+            &view,
+            badge_txt,
+            rect(PANEL_PAD + 27. + title_w + 6., top + 9., badge_w, 16.),
+            &badge_color,
+            9.,
+            false,
+        );
         let detail_field = single_label(
             &view,
             &detail,
-            rect(detail_x, top + 8., detail_width, 15.),
-            10.,
-            false,
+            rect(detail_x, top + 9., detail_w, 16.),
+            10.5,
+            true,
             true,
         );
-        detail_field.setFont(Some(&rounded_font(10., false)));
+        detail_field.setFont(Some(&mono_num_font(10.5, true)));
         detail_field.setAlignment(NSTextAlignment::Right);
-        detail_field.setToolTip(Some(&NSString::from_str(&detail)));
-        let mut row_y = top + 24.;
+
+        let mut row_y = top + 30.;
         for (text, h) in row_heights {
-            compact_label_with_height(&view, &text, 26., &mut row_y, 320., h, 9.5, false, true);
+            compact_label_with_height(
+                &view,
+                &text,
+                PANEL_PAD + 14.,
+                &mut row_y,
+                CONTENT_WIDTH - 28.,
+                h,
+                10.,
+                false,
+                true,
+            );
         }
+        let q = link.quality();
+        let q_color = if link.quarantined || q < 0.4 {
+            &theme.danger
+        } else if q < 0.7 || !link.healthy() {
+            &theme.warn
+        } else {
+            &theme.ok
+        };
         quality_bar(
             &view,
-            rect(26., top + height - 10., 320., 4.),
-            link.quality(),
+            rect(PANEL_PAD + 14., top + height - 10., CONTENT_WIDTH - 28., 4.),
+            q,
+            q_color,
         );
-        y = top + height + 7.;
+        y = top + height + 8.;
     }
-    y += 6.;
-    tinted_button(
+
+    y += 2.;
+    let half_w = (CONTENT_WIDTH - 8.) / 2.;
+    soft_button(
         &view,
-        "Riprova reti",
+        l.recheck,
         "arrow.clockwise",
-        rect(16., y, 340., 28.),
-        32,
+        rect(PANEL_PAD, y, half_w, 28.),
+        ACTION_RECHECK,
         target,
-        link_color(),
+        theme.brand.clone(),
         snapshot.daemon,
         true,
-        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.24)),
     );
-    y += 34.;
-    tinted_button(
+    soft_button(
         &view,
-        "Login Wi-Fi",
+        l.wifi_login,
         "wifi",
-        rect(16., y, 340., 28.),
-        30,
+        rect(PANEL_PAD + half_w + 8., y, half_w, 28.),
+        ACTION_WIFI_LOGIN,
         target,
-        link_color(),
+        theme.brand.clone(),
+        false,
         true,
-        true,
-        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.18)),
     );
-    y += 34.;
+    y += 38.;
+    view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
+    view
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_settings_tab(
+    mtm: MainThreadMarker,
+    snapshot: &Snapshot,
+    auto: bool,
+    portal_status: &str,
+    opts: &PanelRenderOptions<'_>,
+    theme: &Theme,
+    target: Option<&Delegate>,
+) -> Retained<FlippedView> {
+    let l = tr(opts.lang);
+    let view = FlippedView::new(mtm, rect(0., 0., PANEL_WIDTH, 700.));
+    let mut y = 2.;
+
+    // Card 1: Proxy Automation Mode
+    let help_txt = match snapshot.preference {
+        Preference::Automatic => l.mode_help_auto,
+        Preference::On => l.mode_help_on,
+        Preference::Off => l.mode_help_off,
+    };
+    let help_h = compact_height(&view, help_txt, CONTENT_WIDTH - 28., 10., false);
+    let c1_h = 70. + help_h + 10.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c1_h), theme, 12.);
+    symbol(
+        &view,
+        "shield.lefthalf.filled",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
     single_label(
         &view,
-        "Login automatico",
-        rect(16., y + 2., 111., 17.),
-        11.,
+        l.card_proxy_mode,
+        rect(PANEL_PAD + 34., y + 11., 220., 16.),
+        11.5,
         true,
         false,
     );
-    let toggle = NSSwitch::initWithFrame(NSSwitch::alloc(mtm), rect(132., y - 1., 38., 24.));
-    toggle.setControlSize(NSControlSize::Small);
-    toggle.setTag(31);
-    toggle.setState(if auto {
+    let chip_w = (CONTENT_WIDTH - 40.) / 3.;
+    for (idx, (pref, tag, label_txt)) in [
+        (Preference::Automatic, ACTION_PREF_AUTO, l.mode_automatic),
+        (Preference::On, ACTION_PREF_ON, l.mode_always_on),
+        (Preference::Off, ACTION_PREF_OFF, l.mode_off),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chip_button(
+            &view,
+            label_txt,
+            rect(
+                PANEL_PAD + 14. + idx as f64 * (chip_w + 6.),
+                y + 36.,
+                chip_w,
+                25.,
+            ),
+            tag,
+            target,
+            snapshot.preference == pref,
+            theme,
+        );
+    }
+    let mut hy = y + 68.;
+    compact_label_with_height(
+        &view,
+        help_txt,
+        PANEL_PAD + 14.,
+        &mut hy,
+        CONTENT_WIDTH - 28.,
+        help_h,
+        10.,
+        false,
+        true,
+    );
+    y += c1_h + 10.;
+
+    // Card 2: Captive Portal
+    let ps_h = compact_height(&view, portal_status, CONTENT_WIDTH - 28., 10., false);
+    let c2_h = 68. + ps_h + 36.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c2_h), theme, 12.);
+    symbol(
+        &view,
+        "wifi",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.card_portal,
+        rect(PANEL_PAD + 34., y + 11., 220., 16.),
+        11.5,
+        true,
+        false,
+    );
+    single_label(
+        &view,
+        l.portal_auto_toggle,
+        rect(PANEL_PAD + 14., y + 38., CONTENT_WIDTH - 74., 17.),
+        11.,
+        false,
+        false,
+    );
+    let portal_toggle = NSSwitch::initWithFrame(
+        NSSwitch::alloc(mtm),
+        rect(PANEL_WIDTH - PANEL_PAD - 52., y + 35., 38., 24.),
+    );
+    portal_toggle.setControlSize(NSControlSize::Small);
+    portal_toggle.setTag(ACTION_PORTAL_AUTO);
+    portal_toggle.setState(if auto {
         NSControlStateValueOn
     } else {
         NSControlStateValueOff
     });
-    toggle.setAccessibilityLabel(Some(ns_string!("Login automatico")));
+    portal_toggle.setAccessibilityLabel(Some(&NSString::from_str(l.portal_auto_toggle)));
     unsafe {
-        toggle.setTarget(target.map(|d| &***d));
-        toggle.setAction(Some(sel!(action:)));
+        portal_toggle.setTarget(target.map(|d| &***d));
+        portal_toggle.setAction(Some(sel!(action:)));
     }
-    view.addSubview(&toggle);
-    y += 26.;
-    compact_label(&view, portal_status, 16., &mut y, 340., 10., false, true);
-    y += 10.;
-    tinted_button(
+    view.addSubview(&portal_toggle);
+    let mut py = y + 62.;
+    compact_label_with_height(
         &view,
-        "Dashboard",
-        "chart.line.uptrend.xyaxis",
-        rect(16., y, 95., 28.),
-        40,
-        target,
-        link_color(),
+        portal_status,
+        PANEL_PAD + 14.,
+        &mut py,
+        CONTENT_WIDTH - 28.,
+        ps_h,
+        10.,
+        false,
         true,
+    );
+    soft_button(
+        &view,
+        l.portal_open_btn,
+        "arrow.up.right",
+        rect(PANEL_PAD + 14., y + c2_h - 36., CONTENT_WIDTH - 28., 26.),
+        ACTION_WIFI_LOGIN,
+        target,
+        theme.brand.clone(),
+        false,
+        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.20)),
+    );
+    y += c2_h + 10.;
+
+    // Card 3: Language & Updates
+    let update_note_h = opts
+        .manual_update_note
+        .map(|m| compact_height(&view, m, CONTENT_WIDTH - 28., 10., false) + 4.)
+        .unwrap_or(0.);
+    let c3_h = 136. + update_note_h;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c3_h), theme, 12.);
+    symbol(
+        &view,
+        "gearshape.fill",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.card_app_updates,
+        rect(PANEL_PAD + 34., y + 11., 220., 16.),
+        11.5,
         true,
         false,
     );
-    tinted_button(
+    single_label(
         &view,
-        "Download",
-        "arrow.down.circle",
-        rect(117., y, 92., 28.),
-        10,
+        l.lang_label,
+        rect(PANEL_PAD + 14., y + 36., 120., 16.),
+        10.5,
+        false,
+        true,
+    );
+    let lchip_w = 56.;
+    for (idx, (kind, tag, txt)) in [
+        (UiLanguage::Auto, ACTION_LANG_AUTO, l.lang_auto),
+        (UiLanguage::En, ACTION_LANG_EN, "EN"),
+        (UiLanguage::It, ACTION_LANG_IT, "IT"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chip_button(
+            &view,
+            txt,
+            rect(
+                PANEL_WIDTH - PANEL_PAD - 14. - (3 - idx) as f64 * (lchip_w + 5.) + 5.,
+                y + 33.,
+                lchip_w,
+                22.,
+            ),
+            tag,
+            target,
+            opts.lang_pref == kind,
+            theme,
+        );
+    }
+    single_label(
+        &view,
+        l.updates_daily_toggle,
+        rect(PANEL_PAD + 14., y + 66., CONTENT_WIDTH - 74., 17.),
+        11.,
+        false,
+        false,
+    );
+    let upd_toggle = NSSwitch::initWithFrame(
+        NSSwitch::alloc(mtm),
+        rect(PANEL_WIDTH - PANEL_PAD - 52., y + 63., 38., 24.),
+    );
+    upd_toggle.setControlSize(NSControlSize::Small);
+    upd_toggle.setTag(ACTION_UPDATE_AUTO_DAILY);
+    upd_toggle.setState(if opts.auto_check_updates {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    upd_toggle.setAccessibilityLabel(Some(&NSString::from_str(l.updates_daily_toggle)));
+    unsafe {
+        upd_toggle.setTarget(target.map(|d| &***d));
+        upd_toggle.setAction(Some(sel!(action:)));
+    }
+    view.addSubview(&upd_toggle);
+
+    soft_button(
+        &view,
+        l.check_updates_btn,
+        "arrow.triangle.2.circlepath",
+        rect(PANEL_PAD + 14., y + 95., 148., 26.),
+        ACTION_UPDATE_CHECK_NOW,
         target,
-        link_color(),
+        theme.brand.clone(),
         false,
         true,
         false,
+        Some(theme.brand.colorWithAlphaComponent(0.20)),
     );
-    tinted_button(
+    let ver_info = single_label(
         &view,
-        "Panic",
-        "exclamationmark.octagon.fill",
-        rect(215., y, 77., 28.),
-        20,
-        target,
-        danger_color(),
+        &format!("v{} · Rust + AppKit", env!("CARGO_PKG_VERSION")),
+        rect(PANEL_PAD + 168., y + 101., CONTENT_WIDTH - 182., 15.),
+        10.,
         false,
         true,
-        false,
     );
-    let quit = tinted_button(
-        &view,
-        "",
-        "power",
-        rect(320., y, 36., 28.),
-        50,
-        target,
-        NSColor::secondaryLabelColor(),
-        false,
-        true,
-        false,
-    );
-    quit.setAccessibilityLabel(Some(ns_string!("Esci e torna a internet diretto")));
-    quit.setToolTip(Some(ns_string!("Esci e torna a internet diretto")));
-    view.setFrameSize(NSSize::new(372., y + 44.));
+    ver_info.setAlignment(NSTextAlignment::Right);
+    ver_info.setFont(Some(&mono_num_font(10., false)));
+
+    if let Some(note) = opts.manual_update_note {
+        let mut ny = y + 128.;
+        compact_label(
+            &view,
+            note,
+            PANEL_PAD + 14.,
+            &mut ny,
+            CONTENT_WIDTH - 28.,
+            10.,
+            false,
+            true,
+        );
+    }
+
+    y += c3_h + 10.;
+    view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
     view
 }
+
 pub fn jobs_view(
     mtm: MainThreadMarker,
     jobs: &[DownloadJob],
     status: Option<&Status>,
     width: f64,
     target: Option<&Delegate>,
+    lang: Lang,
 ) -> Retained<FlippedView> {
+    let l = tr(lang);
+    let theme = Theme::for_mtm(mtm);
     let view = FlippedView::new(mtm, rect(0., 0., width, 1000.));
     let mut y = 0.;
     if jobs.is_empty() {
         y += 8.;
-        compact_label(
-            &view,
-            "Nessun download in questa sessione",
-            0.,
-            &mut y,
-            width,
-            13.,
-            true,
-            false,
-        );
-        compact_label(
-            &view,
-            "Incolla il link diretto al file e scegli la destinazione.",
-            0.,
-            &mut y,
-            width,
-            11.,
-            false,
-            true,
-        );
+        compact_label(&view, l.dl_empty_title, 0., &mut y, width, 13., true, false);
+        compact_label(&view, l.dl_empty_hint, 0., &mut y, width, 11., false, true);
         y += 8.;
     }
     for (index, job) in jobs.iter().enumerate() {
         let mut rows = vec![];
         for (name, path) in &job.per_interface {
-            let name = status
+            let port_name = status
                 .and_then(|s| s.ifaces.iter().find(|i| &i.name == name))
                 .map(|i| i.port())
                 .unwrap_or(name);
             rows.push((
                 format!(
-                    "{}: {} · {:.1} Mbps",
-                    name,
+                    "{port_name}: {} · {:.1} Mbps",
                     bytes(path.completed_bytes),
                     path.speed_mbps
                 ),
@@ -1936,12 +3518,12 @@ pub fn jobs_view(
                 true,
             ));
         }
-        if let Some(mode) = job.mode_label() {
+        if let Some(mode) = job.mode_label_in(lang) {
             rows.push((mode.into(), 10., true));
         }
         if job.retry_bytes > 0 {
             rows.push((
-                format!("Dati ritrasferiti: {}", bytes(job.retry_bytes)),
+                format!("{}: {}", l.dl_retries, bytes(job.retry_bytes)),
                 10.,
                 true,
             ));
@@ -1952,6 +3534,11 @@ pub fn jobs_view(
         if let Some(hash) = job.sha256.as_ref() {
             rows.push((format!("SHA-256: {hash}"), 9., true));
         }
+        let split_bar_extra = if job.per_interface.len() > 1 && job.completed_bytes > 0 {
+            14.
+        } else {
+            0.
+        };
         let height = 14.
             + 36.
             + 8.
@@ -1959,12 +3546,13 @@ pub fn jobs_view(
             + 8.
             + 15.
             + 8.
+            + split_bar_extra
             + rows
                 .iter()
-                .map(|(text, size, _)| compact_height(&view, text, width - 28., *size, false) + 8.)
+                .map(|(text, size, _)| compact_height(&view, text, width - 28., *size, false) + 6.)
                 .sum::<f64>()
             + 6.;
-        box_(&view, rect(0., y, width, height));
+        card(&view, rect(0., y, width, height), &theme, 12.);
         single_label(
             &view,
             &job.title(),
@@ -1975,8 +3563,8 @@ pub fn jobs_view(
         );
         single_label(
             &view,
-            &format!("{} · {}", job.url_host, job.state_label()),
-            rect(14., y + 34., width - 28., 14.),
+            &format!("{} · {}", job.url_host, job.state_label_in(lang)),
+            rect(14., y + 34., width - 180., 14.),
             10.,
             false,
             true,
@@ -1985,9 +3573,9 @@ pub fn jobs_view(
             let control = button(
                 &view,
                 if job.state == "completed" {
-                    "Mostra nel Finder"
+                    l.dl_show_finder
                 } else {
-                    "Annulla"
+                    l.dl_cancel
                 },
                 rect(width - 158., y + 15., 144., 26.),
                 10000 + index as isize,
@@ -2014,26 +3602,61 @@ pub fn jobs_view(
         } else {
             bytes(job.completed_bytes)
         };
-        let completed = single_label(
+        let completed_lbl = single_label(
             &view,
             &completed,
-            rect(14., y + 76., width - 150., 16.),
+            rect(14., y + 74., width - 150., 16.),
             11.,
             false,
             false,
         );
-        completed.setFont(Some(&rounded_font(11., false)));
+        completed_lbl.setFont(Some(&mono_num_font(11., false)));
         let speed = single_label(
             &view,
             &format!("{:.1} Mbps", job.speed_mbps),
-            rect(width - 130., y + 76., 116., 16.),
+            rect(width - 130., y + 74., 116., 16.),
             11.,
-            false,
+            true,
             false,
         );
-        speed.setFont(Some(&rounded_font(11., false)));
+        speed.setFont(Some(&mono_num_font(11., true)));
+        speed.setTextColor(Some(&theme.brand));
         speed.setAlignment(NSTextAlignment::Right);
-        let mut row_y = y + 100.;
+
+        let mut row_y = y + 96.;
+        if split_bar_extra > 0. {
+            let total_parts: f64 = job
+                .per_interface
+                .values()
+                .map(|p| p.completed_bytes as f64)
+                .sum();
+            let bar_w = width - 28.;
+            surface(
+                &view,
+                rect(14., row_y, bar_w, 5.),
+                theme.track_fill.clone(),
+                2.5,
+                None,
+                0.,
+            );
+            let gap = 2.;
+            let avail = bar_w - gap * (job.per_interface.len().saturating_sub(1)) as f64;
+            let mut bx = 14.;
+            for (i, (_, p)) in job.per_interface.iter().enumerate() {
+                let sw = (avail * (p.completed_bytes as f64 / total_parts.max(1.))).max(4.);
+                surface(
+                    &view,
+                    rect(bx, row_y, sw, 5.),
+                    theme.link_swatch(i),
+                    2.5,
+                    None,
+                    0.,
+                );
+                bx += sw + gap;
+            }
+            row_y += 14.;
+        }
+
         for (text, size, secondary) in rows {
             let field = label(
                 mtm,
@@ -2049,7 +3672,7 @@ pub fn jobs_view(
                 secondary,
             );
             if !secondary {
-                field.setTextColor(Some(&warn_color()));
+                field.setTextColor(Some(&theme.warn));
             }
             if text.starts_with("SHA-256:") {
                 field.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(
@@ -2058,27 +3681,14 @@ pub fn jobs_view(
                 )));
             }
             view.addSubview(&field);
-            row_y += compact_height(&view, &text, width - 28., size, false) + 8.;
+            row_y += compact_height(&view, &text, width - 28., size, false) + 6.;
         }
-        y += height + 20.;
+        y += height + 16.;
     }
     view.setFrameSize(NSSize::new(width, y.max(60.)));
     view
 }
 
-fn set_preview_appearance(mtm: MainThreadMarker) {
-    let dark = std::env::var("SMARTLB_RENDER_APPEARANCE").is_ok_and(|value| value == "dark");
-    let name = unsafe {
-        if dark {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        }
-    };
-    if let Some(appearance) = NSAppearance::appearanceNamed(name) {
-        NSApplication::sharedApplication(mtm).setAppearance(Some(&appearance));
-    }
-}
 pub fn render_view(view: &NSView, path: &Path) -> Result<(), String> {
     let mtm = view.mtm();
     let app = NSApplication::sharedApplication(mtm);
@@ -2095,7 +3705,6 @@ pub fn render_view(view: &NSView, path: &Path) -> Result<(), String> {
     unsafe {
         window.setReleasedWhenClosed(false);
     }
-    set_preview_appearance(mtm);
     let dark = std::env::var("SMARTLB_RENDER_APPEARANCE").is_ok_and(|value| value == "dark");
     let appearance = NSAppearance::appearanceNamed(unsafe {
         if dark {
@@ -2105,15 +3714,35 @@ pub fn render_view(view: &NSView, path: &Path) -> Result<(), String> {
         }
     })
     .ok_or("Aqua appearance unavailable")?;
+    app.setAppearance(Some(&appearance));
     window.setAppearance(Some(&appearance));
     view.setAppearance(Some(&appearance));
     window.setContentView(Some(view));
     view.layoutSubtreeIfNeeded();
     window.layoutIfNeeded();
-    let image = view
-        .bitmapImageRepForCachingDisplayInRect(view.bounds())
-        .ok_or("Bitmap unavailable")?;
-    view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &image);
+
+    let bounds = view.bounds();
+    let px_w = (bounds.size.width * 2.).round().max(1.) as isize;
+    let px_h = (bounds.size.height * 2.).round().max(1.) as isize;
+    let image = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            px_w,
+            px_h,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )
+    }
+    .or_else(|| view.bitmapImageRepForCachingDisplayInRect(bounds))
+    .ok_or("Bitmap unavailable")?;
+    image.setSize(bounds.size);
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
     let data = unsafe {
         image.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }
@@ -2122,6 +3751,7 @@ pub fn render_view(view: &NSView, path: &Path) -> Result<(), String> {
     window.close();
     Ok(())
 }
+
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -2145,7 +3775,7 @@ pub fn run() -> i32 {
     let paths = Paths::discover();
     let Some(lock) = lock(&paths) else {
         eprintln!(
-            "SmartLB è già in esecuzione (o lock non disponibile): esco senza toccare il proxy."
+            "SmartLB is already running (or instance lock unavailable): exiting without touching proxy."
         );
         return 0;
     };
@@ -2168,6 +3798,7 @@ fn network_chips(view: &FlippedView, status: Option<&Status>) {
     for child in view.subviews().to_vec() {
         child.removeFromSuperview();
     }
+    let theme = Theme::for_mtm(view.mtm());
     let mut x = 0.;
     if let Some(status) = status {
         for link in status.active() {
@@ -2177,13 +3808,14 @@ fn network_chips(view: &FlippedView, status: Option<&Status>) {
                 break;
             }
             let healthy = link.health == "active" && !link.quarantined;
-            let color = if healthy { ok_color() } else { warn_color() };
+            let color = if healthy { &theme.ok } else { &theme.warn };
             surface(
                 view,
                 rect(x, 0., width, 26.),
                 color.colorWithAlphaComponent(0.15),
                 13.,
-                false,
+                Some(color.colorWithAlphaComponent(0.32)),
+                0.75,
             );
             symbol(
                 view,
@@ -2193,7 +3825,7 @@ fn network_chips(view: &FlippedView, status: Option<&Status>) {
                     "network"
                 },
                 rect(x + 10., 6., 13., 14.),
-                &NSColor::labelColor(),
+                color,
             );
             single_label(
                 view,
@@ -2207,6 +3839,7 @@ fn network_chips(view: &FlippedView, status: Option<&Status>) {
         }
     }
 }
+
 fn layout_download_content(downloads: &DownloadWindow) {
     let job_height = downloads
         .jobs_scroll
@@ -2225,6 +3858,7 @@ fn layout_download_content(downloads: &DownloadWindow) {
         footer.origin.y + 37.,
     ));
 }
+
 fn toggle_download_hash(downloads: &mut DownloadWindow) {
     downloads.hash_expanded = !downloads.hash_expanded;
     downloads.hash.setHidden(!downloads.hash_expanded);
@@ -2253,15 +3887,22 @@ fn toggle_download_hash(downloads: &mut DownloadWindow) {
         downloads
             .disclosure
             .setAccessibilityValue(Some(&NSString::from_str(if downloads.hash_expanded {
-                "Espanso"
+                "Expanded"
             } else {
-                "Compresso"
+                "Collapsed"
             })));
     }
     downloads.jobs_top += delta;
     layout_download_content(downloads);
 }
-fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> DownloadWindow {
+
+fn build_download_window(
+    mtm: MainThreadMarker,
+    target: Option<&Delegate>,
+    lang: Lang,
+) -> DownloadWindow {
+    let l = tr(lang);
+    let theme = Theme::for_mtm(mtm);
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -2274,7 +3915,9 @@ fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> Do
             false,
         )
     };
-    window.setTitle(ns_string!("SmartLB · Download parallelo di un file"));
+    window.setTitle(&NSString::from_str(l.dl_window_title));
+    window.setTitlebarAppearsTransparent(true);
+    window.setMovableByWindowBackground(true);
     unsafe {
         window.setReleasedWhenClosed(false);
         window.setContentMinSize(NSSize::new(540., 480.));
@@ -2293,66 +3936,44 @@ fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> Do
         root.bounds(),
         NSColor::windowBackgroundColor(),
         0.,
-        false,
+        None,
+        0.,
     )
     .setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
     let mut y = 24.;
-    compact_label(
-        &root,
-        "Download parallelo di un file",
-        24.,
-        &mut y,
-        612.,
-        24.,
-        true,
-        false,
-    );
+    compact_label(&root, l.dl_heading, 24., &mut y, 612., 22., true, false);
     y += 3.;
-    compact_label(
-        &root,
-        "Strumento facoltativo per un file tramite HTTP Range. Con il proxy attivo, SmartLB distribuisce già le nuove connessioni TCP delle app che lo usano.",
-        24.,
-        &mut y,
-        612.,
-        12.,
-        false,
-        true,
-    );
+    compact_label(&root, l.dl_subtitle, 24., &mut y, 612., 12., false, true);
     y += 17.;
     let network = FlippedView::new(mtm, rect(24., y, 612., 26.));
     network.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     root.addSubview(&network);
     y += 46.;
-    let url = text_input(
-        mtm,
-        &root,
-        rect(24., y, 612., 26.),
-        "Collegamento HTTPS al file",
-    );
-    url.setAccessibilityLabel(Some(ns_string!("Collegamento al file")));
+    let url = text_input(mtm, &root, rect(24., y, 612., 26.), l.dl_url_placeholder);
+    url.setAccessibilityLabel(Some(&NSString::from_str(l.dl_url_placeholder)));
     y += 36.;
     let output = label(mtm, "", rect(24., y + 4., 414., 26.), 11., false, true);
-    output.setPlaceholderString(Some(ns_string!("Destinazione da scegliere")));
+    output.setPlaceholderString(Some(&NSString::from_str(l.dl_dest_placeholder)));
     output.setMaximumNumberOfLines(2);
     output.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-    output.setAccessibilityLabel(Some(ns_string!("Destinazione del file")));
+    output.setAccessibilityLabel(Some(&NSString::from_str(l.dl_dest_placeholder)));
     root.addSubview(&output);
     button(
         &root,
-        "Scegli destinazione…",
+        l.dl_choose_dest,
         rect(448., y, 188., 28.),
-        100,
+        ACTION_DL_CHOOSE,
         target,
         true,
     );
     y += 38.;
     let disclosure = button(
         &root,
-        "SHA-256 atteso, facoltativo",
-        rect(24., y, 248., 22.),
-        102,
+        l.dl_sha_toggle,
+        rect(24., y, 260., 22.),
+        ACTION_DL_HASH_TOGGLE,
         target,
         true,
     );
@@ -2361,7 +3982,7 @@ fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> Do
     disclosure.setFont(Some(&NSFont::systemFontOfSize(11.)));
     disclosure.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxXMargin);
     unsafe {
-        disclosure.setAccessibilityValue(Some(ns_string!("Compresso")));
+        disclosure.setAccessibilityValue(Some(ns_string!("Collapsed")));
     }
     if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         ns_string!("chevron.right"),
@@ -2375,36 +3996,35 @@ fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> Do
         mtm,
         &root,
         rect(24., y + 27., 612., 26.),
-        "64 caratteri esadecimali",
+        l.dl_sha_placeholder,
     );
-    hash.setAccessibilityLabel(Some(ns_string!("SHA-256 atteso, facoltativo")));
+    hash.setAccessibilityLabel(Some(&NSString::from_str(l.dl_sha_toggle)));
     hash.setHidden(true);
     y += 38.;
-    let explanation_text = "Con server HTTP Range compatibili, distribuisce i blocchi sulle reti verificate e rispetta il limite dati dell’iPhone. Il file è disponibile dopo la verifica.";
-    let explanation = label(
-        mtm,
-        explanation_text,
-        rect(24., y, 492., 44.),
-        10.,
-        false,
+    let explanation = label(mtm, l.dl_note, rect(24., y, 480., 44.), 10., false, true);
+    root.addSubview(&explanation);
+    let start_button = button(
+        &root,
+        l.dl_start,
+        rect(526., y, 110., 28.),
+        ACTION_DL_START,
+        target,
         true,
     );
-    root.addSubview(&explanation);
-    let start_button = button(&root, "Scarica", rect(542., y, 94., 28.), 101, target, true);
-    start_button.setBezelColor(Some(&link_color()));
+    start_button.setBezelColor(Some(&theme.brand));
+    start_button.setKeyEquivalent(ns_string!("\r"));
     y += 49.;
     let message = label(mtm, "", rect(24., y, 612., 30.), 11., false, true);
-    message.setTextColor(Some(&warn_color()));
+    message.setTextColor(Some(&theme.warn));
     root.addSubview(&message);
-    // Reserve a single compact status line so asynchronous validation errors
-    // remain readable without moving the user's form controls.
     y += 32.;
     let divider = surface(
         &root,
         rect(24., y, 612., 1.),
         NSColor::separatorColor(),
         0.,
-        false,
+        None,
+        0.,
     );
     divider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     y += 20.;
@@ -2416,7 +4036,7 @@ fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> Do
     root.addSubview(&scroll);
     let footer = label(
         mtm,
-        "Puoi chiudere questa finestra: i download avviati proseguono.",
+        l.dl_footer,
         rect(24., y + 90., 612., 17.),
         10.,
         false,
@@ -2447,24 +4067,35 @@ fn build_download_window(mtm: MainThreadMarker, target: Option<&Delegate>) -> Do
     layout_download_content(&downloads);
     downloads
 }
+
 pub fn render_downloads_preview(
     mtm: MainThreadMarker,
     jobs: &[DownloadJob],
     status: Option<&Status>,
     path: &Path,
 ) -> Result<(), String> {
-    set_preview_appearance(mtm);
-    let mut downloads = build_download_window(mtm, None);
+    let lang = resolve_lang(UiLanguage::Auto);
+    let dark = std::env::var("SMARTLB_RENDER_APPEARANCE").is_ok_and(|value| value == "dark");
+    let appearance = NSAppearance::appearanceNamed(unsafe {
+        if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    })
+    .ok_or("Aqua unavailable")?;
+    NSApplication::sharedApplication(mtm).setAppearance(Some(&appearance));
+    let mut downloads = build_download_window(mtm, None, lang);
     if std::env::var_os("SMARTLB_RENDER_COMPACT").is_some() {
         downloads.window.setContentSize(NSSize::new(540., 480.));
         downloads.window.layoutIfNeeded();
     }
     downloads
         .url
-        .setStringValue(ns_string!("https://example.test/archivio.zip"));
+        .setStringValue(ns_string!("https://example.test/archive.zip"));
     downloads
         .output
-        .setStringValue(ns_string!("/Users/example/Downloads/archivio.zip"));
+        .setStringValue(ns_string!("/Users/example/Downloads/archive.zip"));
     network_chips(&downloads.network, status);
     if std::env::var_os("SMARTLB_RENDER_EXPANDED").is_some() {
         downloads
@@ -2473,7 +4104,7 @@ pub fn render_downloads_preview(
         toggle_download_hash(&mut downloads);
     }
     let width = downloads.jobs_scroll.contentSize().width.max(1.);
-    let jobs = jobs_view(mtm, jobs, status, width, None);
+    let jobs = jobs_view(mtm, jobs, status, width, None, lang);
     downloads.jobs_scroll.setDocumentView(Some(&jobs));
     layout_download_content(&downloads);
     let root = downloads.window.contentView().unwrap();
@@ -2491,19 +4122,29 @@ pub fn self_test_actions_and_instance() -> Result<(), String> {
     let windows = app.windows().count();
     let delegate = Delegate::new(mtm);
     let menu = NSMenu::new(mtm);
-    let expected = [10, 20, 30, 40, 50];
+    let expected = [
+        ACTION_OPEN_DOWNLOADS,
+        ACTION_PANIC,
+        ACTION_WIFI_LOGIN,
+        ACTION_OPEN_DASHBOARD,
+        ACTION_QUIT,
+        ACTION_UPDATE_INSTALL,
+        ACTION_OPEN_KOFI,
+        ACTION_TAB_LINKS,
+        ACTION_TAB_SETTINGS,
+    ];
     let mut delivered = true;
     let mut termination_deferred = false;
     UI.with(|slot| {
         let _held = slot.borrow_mut();
-        for tag in expected {
+        for &tag in &expected {
             menu_item(&menu, "fixture", tag, &delegate, true, "");
             let item = menu.itemAtIndex(menu.numberOfItems() - 1).unwrap();
             delivered &=
                 unsafe { app.sendAction_to_from(sel!(action:), Some(&delegate), Some(&item)) };
         }
         let reply: NSApplicationTerminateReply =
-            unsafe { msg_send![&delegate,applicationShouldTerminate:&*app] };
+            unsafe { msg_send![&delegate, applicationShouldTerminate: &*app] };
         termination_deferred = reply == NSApplicationTerminateReply::TerminateLater;
     });
     if !delivered || drain_pending_actions() != expected {
@@ -2515,35 +4156,40 @@ pub fn self_test_actions_and_instance() -> Result<(), String> {
     if app.windows().count() != windows || NSRunningApplication::currentApplication().isActive() {
         return Err("action test activated app or created a window".into());
     }
-    let panel = panel_view(
+
+    let opts = PanelRenderOptions::default();
+    let panel = build_panel_container(
         mtm,
         &Snapshot::default(),
         false,
         true,
-        "Portale in attesa",
+        "Automatic for compatible captive portals",
         Some(&delegate),
+        &opts,
+        None,
+        None,
     );
-    // hitTest: accepts superview coordinates. Give the flipped panel a real
-    // (unflipped) parent and convert local fixture points through AppKit, as
-    // a native mouse event would, rather than relying on nil-window geometry.
+    // Probe left, center, and right regions inside the Hero Proxy Stage Card
+    // (`y` inside scroll content top area: header 58 + tabs 30 + gap 10 + 2 = y ~ 100..184).
     let parent = NSView::initWithFrame(NSView::alloc(mtm), panel.frame());
     parent.addSubview(&panel);
     for point in [
-        NSPoint::new(136., 61.),
-        NSPoint::new(185., 78.),
-        NSPoint::new(235., 94.),
+        NSPoint::new(40., 140.),
+        NSPoint::new(196., 140.),
+        NSPoint::new(340., 140.),
     ] {
         let hit = panel
             .hitTest(panel.convertPoint_toView(point, Some(&parent)))
-            .ok_or("proxy tile has a dead hit target")?;
+            .ok_or("hero proxy card has a dead hit target")?;
         if hit
             .downcast_ref::<NSButton>()
-            .is_none_or(|button| button.tag() != 1)
+            .is_none_or(|button| button.tag() != ACTION_PROXY_TOGGLE)
         {
-            return Err("proxy tile's decorative content intercepted its action".into());
+            return Err("hero proxy card's decorative content intercepted its action".into());
         }
     }
-    let mut downloads = build_download_window(mtm, Some(&delegate));
+
+    let mut downloads = build_download_window(mtm, Some(&delegate), Lang::En);
     downloads
         .url
         .setStringValue(ns_string!("https://example.invalid/fixture.zip"));
@@ -2567,7 +4213,7 @@ pub fn self_test_actions_and_instance() -> Result<(), String> {
     }
     if !unsafe {
         app.sendAction_to_from(sel!(action:), Some(&delegate), Some(&downloads.disclosure))
-    } || drain_pending_actions() != [102]
+    } || drain_pending_actions() != [ACTION_DL_HASH_TOGGLE]
     {
         return Err("hash disclosure lost its queued native action".into());
     }
@@ -2582,6 +4228,7 @@ pub fn self_test_actions_and_instance() -> Result<(), String> {
         return Err("hash disclosure changed form values or failed to restore layout".into());
     }
     downloads.window.close();
+
     let directory =
         std::env::temp_dir().join(format!("smartlb-instance-fixture-{}", std::process::id()));
     let paths = Paths {

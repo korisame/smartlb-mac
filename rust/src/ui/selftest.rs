@@ -1077,7 +1077,76 @@ fn forms() -> Result<(), String> {
     Ok(())
 }
 fn sample_snapshot() -> Snapshot {
-    let status:Status=serde_json::from_value(json!({"rtt_metric":"https_data_transfer","telemetry":{"started_at":chrono::Utc::now().checked_sub_signed(chrono::Duration::minutes(21)).unwrap().to_rfc3339(),"window_seconds":60,"attempts":128,"successes":125,"failures":3,"recovered":2,"hedge_wins":0,"cancelled":0,"blocked":0,"last_recovery_ms":120},"ifaces":[{"name":"en0","index":4,"hardware_port":"Wi-Fi","ipv4":"","rtt_ms":24,"loss":0,"samples":5,"health":"active","up_bytes":62914560,"down_bytes":838860800,"bytes_share_pct":66,"proof_age_ms":1000,"up_bw_mbps":25,"down_bw_mbps":110,"up_bandwidth_known":true,"down_bandwidth_known":true,"automatic_eligible":true},{"name":"en7","index":7,"hardware_port":"iPhone USB","ipv4":"","rtt_ms":75,"loss":0,"samples":5,"health":"active","standby":true,"up_bytes":41943040,"down_bytes":419430400,"bytes_share_pct":34,"proof_age_ms":2000,"up_bw_mbps":12.5,"down_bw_mbps":65,"up_bandwidth_known":false,"down_bandwidth_known":true,"automatic_eligible":true}]})).unwrap();
+    let status: Status = serde_json::from_value(json!({
+        "version": "4.1.0",
+        "strategy": "adaptive",
+        "rtt_metric": "https_data_transfer",
+        "route_protection": { "enabled": true, "active": true },
+        "telemetry": {
+            "started_at": chrono::Utc::now().checked_sub_signed(chrono::Duration::minutes(21)).unwrap().to_rfc3339(),
+            "window_seconds": 60,
+            "attempts": 128,
+            "successes": 125,
+            "failures": 3,
+            "recovered": 2,
+            "hedge_wins": 0,
+            "cancelled": 0,
+            "blocked": 0,
+            "last_recovery_ms": 120
+        },
+        "ifaces": [
+            {
+                "name": "en0",
+                "index": 4,
+                "hardware_port": "Wi-Fi",
+                "ipv4": "",
+                "rtt_ms": 24,
+                "jitter_ms": 2.1,
+                "loss": 0,
+                "samples": 5,
+                "health": "active",
+                "down_mbps": 95.2,
+                "up_mbps": 21.8,
+                "active_flows": 14,
+                "cellular": false,
+                "up_bytes": 62914560,
+                "down_bytes": 838860800,
+                "bytes_share_pct": 66,
+                "proof_age_ms": 1000,
+                "up_bw_mbps": 25,
+                "down_bw_mbps": 110,
+                "up_bandwidth_known": true,
+                "down_bandwidth_known": true,
+                "automatic_eligible": true
+            },
+            {
+                "name": "en7",
+                "index": 7,
+                "hardware_port": "iPhone USB",
+                "ipv4": "",
+                "rtt_ms": 75,
+                "jitter_ms": 6.4,
+                "loss": 0,
+                "samples": 5,
+                "health": "active",
+                "standby": true,
+                "down_mbps": 47.6,
+                "up_mbps": 12.4,
+                "active_flows": 8,
+                "cellular": true,
+                "up_bytes": 41943040,
+                "down_bytes": 419430400,
+                "bytes_share_pct": 34,
+                "proof_age_ms": 2000,
+                "up_bw_mbps": 12.5,
+                "down_bw_mbps": 65,
+                "up_bandwidth_known": false,
+                "down_bandwidth_known": true,
+                "automatic_eligible": true
+            }
+        ]
+    }))
+    .unwrap();
     Snapshot {
         daemon: true,
         proxy: true,
@@ -1089,18 +1158,42 @@ fn sample_snapshot() -> Snapshot {
 }
 fn render(flag: &str, path: &Path) -> Result<(), String> {
     let (mtm, _) = headless();
+    let en_render = std::env::var("SMARTLB_RENDER_LANG")
+        .map(|v| v.eq_ignore_ascii_case("en"))
+        .unwrap_or(false);
     if flag == "--render-panel" {
-        let view = appkit::panel_view(
-            mtm,
-            &sample_snapshot(),
-            false,
-            true,
-            "Automatico per i portali compatibili",
-            None,
-        );
+        let portal_label = if en_render {
+            "Automatic for compatible portals"
+        } else {
+            "Automatico per i portali compatibili"
+        };
+        let view = appkit::panel_view(mtm, &sample_snapshot(), false, true, portal_label, None);
         appkit::render_view(&view, path)?;
     } else {
-        let job:DownloadJob=serde_json::from_value(json!({"id":"preview","state":"running","url_host":"example.test","output":"/Users/example/Downloads/archivio.zip","total_bytes":104857600,"completed_bytes":62914560,"network_bytes":63963136,"retry_bytes":1048576,"speed_mbps":142.8,"per_interface":{"en0":{"completed_bytes":41943040,"network_bytes":42991616,"retry_bytes":1048576,"speed_mbps":95.2,"network_speed_mbps":97.5},"en7":{"completed_bytes":20971520,"network_bytes":20971520,"retry_bytes":0,"speed_mbps":47.6,"network_speed_mbps":47.6}},"error":null,"sha256":null,"transfer_mode":"parallel_ranges"})).unwrap();
+        let output_path = if en_render {
+            "/Users/example/Downloads/ubuntu-24.04-desktop.iso"
+        } else {
+            "/Users/example/Downloads/archivio.zip"
+        };
+        let job: DownloadJob = serde_json::from_value(json!({
+            "id": "preview",
+            "state": "running",
+            "url_host": "example.test",
+            "output": output_path,
+            "total_bytes": 104857600,
+            "completed_bytes": 62914560,
+            "network_bytes": 63963136,
+            "retry_bytes": 1048576,
+            "speed_mbps": 142.8,
+            "per_interface": {
+                "en0": {"completed_bytes": 41943040, "network_bytes": 42991616, "retry_bytes": 1048576, "speed_mbps": 95.2, "network_speed_mbps": 97.5},
+                "en7": {"completed_bytes": 20971520, "network_bytes": 20971520, "retry_bytes": 0, "speed_mbps": 47.6, "network_speed_mbps": 47.6}
+            },
+            "error": null,
+            "sha256": null,
+            "transfer_mode": "parallel_ranges"
+        }))
+        .unwrap();
         appkit::render_downloads_preview(mtm, &[job], sample_snapshot().status.as_ref(), path)?;
     }
     println!("native UI preview rendered: {}", path.display());

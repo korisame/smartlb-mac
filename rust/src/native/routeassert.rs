@@ -185,11 +185,27 @@ impl<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> Drop for Lease<F> {
     }
 }
 pub fn socket_path(uid: u32) -> PathBuf {
+    PathBuf::from(format!(
+        "/var/run/io.github.korisame.smartlb-route-{uid}.sock"
+    ))
+}
+pub fn legacy_socket_path(uid: u32) -> PathBuf {
     PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"))
+}
+pub fn active_socket_path(uid: u32) -> PathBuf {
+    let primary = socket_path(uid);
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = legacy_socket_path(uid);
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
 }
 pub async fn client(plan: Plan) -> io::Result<()> {
     // SAFETY: getuid reads the caller's real UID and has no pointer arguments.
-    client_at(&socket_path(unsafe { libc::getuid() }), plan).await
+    client_at(&active_socket_path(unsafe { libc::getuid() }), plan).await
 }
 pub async fn client_at(path: &Path, plan: Plan) -> io::Result<()> {
     let mut conn = timeout(Duration::from_millis(500), UnixStream::connect(path))

@@ -30,6 +30,8 @@ Historical/
 *.zip
 *.dmg
 
-# Local executable and diagnostic reports
+# Local executable, workflow hygiene, and diagnostic reports
 /smartlb-tun
 /report-*.html
+.engineering-hygiene.lock
+CLAUDE.md

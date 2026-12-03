@@ -3,8 +3,9 @@ CARGO_TARGET_DIR ?= $(CURDIR)/rust/target
 export CARGO_TARGET_DIR
 SMARTLB_BASE_DIR ?= $(CURDIR)
 export SMARTLB_BASE_DIR
+APPLICATIONS_DIR ?= $(HOME)/Applications
 
-.PHONY: all daemon ctl dl guard portal app native-supervisor route-helper verify clean prepare-services
+.PHONY: all daemon ctl dl guard portal app native-supervisor route-helper verify clean prepare-services install uninstall
 
 # Every custom production component and the maintenance tooling is Rust.
 all:
@@ -21,7 +22,13 @@ verify:
 # Prepare the same three named user services. Stop owned jobs and keep Internet
 # direct before installing a replacement; see docs/all-rust.md. Does not start jobs.
 prepare-services: all
-	$(CARGO_TARGET_DIR)/release/smartlb-maintenance prepare-services "$(CURDIR)" "$(HOME)/Applications/Automazioni" "$(HOME)/Library/LaunchAgents"
+	$(CARGO_TARGET_DIR)/release/smartlb-maintenance prepare-services "$(CURDIR)" "$(APPLICATIONS_DIR)" "$(HOME)/Library/LaunchAgents"
+
+install: all
+	$(CARGO_TARGET_DIR)/release/smartlb-maintenance install
+
+uninstall:
+	$(CARGO_TARGET_DIR)/release/smartlb-maintenance uninstall
 
 clean:
 	$(CARGO) clean --manifest-path rust/Cargo.toml

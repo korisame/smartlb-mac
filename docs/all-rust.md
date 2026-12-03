@@ -2,7 +2,7 @@
 
 ## Request and scope
 
-On 19 October 2026 Shaun explicitly requested replacing the remaining Go and Swift with Rust. This supersedes the earlier instruction to retain those implementation languages. Production networking, downloads, native menu app, portal browser, CLI, serialized proxy controller, safety guard, native supervisor and privileged route helper must all be built from Rust. Native macOS frameworks remain system dependencies. Portal DOM scripts remain embedded data evaluated by WebKit, because login pages are web documents; they are not a separate application frontend.
+All remaining Go and Swift components were migrated to Rust in SmartLB 4.0. Production networking, downloads, native menu app, portal browser, CLI, serialized proxy controller, safety guard, native supervisor and privileged route helper must all be built from Rust. Native macOS frameworks remain system dependencies. Portal DOM scripts remain embedded data evaluated by WebKit, because login pages are web documents; they are not a separate application frontend.
 
 This migration preserves the existing 3.1 automatic TCP scheduling and its actual scope: applications must use the SOCKS proxy, one established TCP connection stays on its original path, and UDP/QUIC and single-flow packet bonding are outside the supported local-only design. No VPS or additional paid service is introduced. The disabled experimental Go TUN is retired from the active source tree; its historical source and prior releases remain in Git history.
 

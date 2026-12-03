@@ -52,6 +52,67 @@ pub struct IfaceStatus {
     pub down_bytes: Option<u64>,
     pub bytes_share_pct: Option<f64>,
     pub conn_share_pct: Option<f64>,
+    #[serde(default)]
+    pub up_mbps: Option<f64>,
+    #[serde(default)]
+    pub down_mbps: Option<f64>,
+    #[serde(default)]
+    pub jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub active_flows: Option<u64>,
+    #[serde(default, deserialize_with = "bool_or_false")]
+    pub cellular: bool,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    En,
+    It,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    #[default]
+    Auto,
+    En,
+    It,
+}
+
+impl UiLanguage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::En => "en",
+            Self::It => "it",
+        }
+    }
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "it" => Self::It,
+            "en" => Self::En,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelTab {
+    #[default]
+    Overview,
+    Links,
+    Settings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateBanner {
+    pub tag: String,
+    pub html_url: String,
+    pub installing: bool,
 }
 impl IfaceStatus {
     pub fn port(&self) -> &str {
@@ -89,46 +150,77 @@ impl IfaceStatus {
         (latency * 0.55 + (1. - self.loss * 2.).max(0.) * 0.45).clamp(0., 1.)
     }
     pub fn evidence(&self) -> Option<String> {
+        self.evidence_in(Lang::It)
+    }
+    pub fn evidence_in(&self, lang: Lang) -> Option<String> {
         if self.quarantined {
-            return Some(match self.retry_after_ms.filter(|v| *v > 0) {
-                Some(v) => format!(
+            return Some(match (lang, self.retry_after_ms.filter(|v| *v > 0)) {
+                (Lang::It, Some(v)) => format!(
                     "Internet non verificato. Riprovo tra {} s. Accesso locale non bloccato.",
                     v.div_ceil(1000)
                 ),
-                None => {
+                (Lang::It, None) => {
                     "Internet non verificato. Controllo il rientro; accesso locale non bloccato."
+                        .into()
+                }
+                (Lang::En, Some(v)) => format!(
+                    "Internet unverified. Retrying in {}s. Local subnet access remains open.",
+                    v.div_ceil(1000)
+                ),
+                (Lang::En, None) => {
+                    "Internet unverified. Checking recovery; local subnet access remains open."
                         .into()
                 }
             });
         }
         if ["probing", "suspect", "recovering"].contains(&self.health.as_str()) {
-            return Some("Verifico Internet su questa rete".into());
+            return Some(match lang {
+                Lang::It => "Verifico Internet su questa rete".into(),
+                Lang::En => "Verifying Internet connectivity on this link".into(),
+            });
         }
         if self.standby && self.automatic_eligible == Some(true) {
-            return Some("Disponibile per traffico automatico".into());
+            return Some(match lang {
+                Lang::It => "Disponibile per traffico automatico".into(),
+                Lang::En => "Available for automatic balancing".into(),
+            });
         }
         if self.standby && self.automatic_eligible.is_none() && self.bulk_eligible == Some(true) {
-            return Some("Pronta per download e recupero".into());
+            return Some(match lang {
+                Lang::It => "Pronta per download e recupero".into(),
+                Lang::En => "Ready for parallel downloads and failover".into(),
+            });
         }
-        self.proof_age_ms
-            .filter(|v| *v >= 0)
-            .map(|v| format!("Internet verificato {} s fa", v / 1000))
+        self.proof_age_ms.filter(|v| *v >= 0).map(|v| match lang {
+            Lang::It => format!("Internet verificato {} s fa", v / 1000),
+            Lang::En => format!("Verified {}s ago", v / 1000),
+        })
     }
     pub fn capacity(&self) -> Option<String> {
-        fn value(n: Option<f64>, known: Option<bool>) -> String {
-            match n.filter(|v| known != Some(false) && v.is_finite() && *v > 0.) {
-                Some(v) if v >= 10. => format!("{v:.0} Mbps"),
-                Some(v) => format!("{v:.1} Mbps"),
-                _ => "in misura".into(),
-            }
-        }
+        self.capacity_in(Lang::It)
+    }
+    pub fn capacity_in(&self, lang: Lang) -> Option<String> {
+        let value = |n: Option<f64>, known: Option<bool>| match n
+            .filter(|v| known != Some(false) && v.is_finite() && *v > 0.)
+        {
+            Some(v) if v >= 10. => format!("{v:.0} Mbps"),
+            Some(v) => format!("{v:.1} Mbps"),
+            _ => match lang {
+                Lang::It => "in misura".into(),
+                Lang::En => "measuring".into(),
+            },
+        };
         if self.up_bw_mbps.is_some()
             || self.down_bw_mbps.is_some()
             || self.up_bandwidth_known.is_some()
             || self.down_bandwidth_known.is_some()
         {
             return Some(format!(
-                "Capacità osservata · ↓ {} · ↑ {}",
+                "{} · ↓ {} · ↑ {}",
+                match lang {
+                    Lang::It => "Capacità osservata",
+                    Lang::En => "Observed capacity",
+                },
                 value(self.down_bw_mbps, self.down_bandwidth_known),
                 value(self.up_bw_mbps, self.up_bandwidth_known)
             ));
@@ -137,13 +229,23 @@ impl IfaceStatus {
             && self.bandwidth_known != Some(false)
         {
             return Some(format!(
-                "Capacità osservata · {}",
+                "{} · {}",
+                match lang {
+                    Lang::It => "Capacità osservata",
+                    Lang::En => "Observed capacity",
+                },
                 value(self.bw_mbps, self.bandwidth_known)
             ));
         }
-        (self.bandwidth_known == Some(false)).then(|| "Capacità in misura".into())
+        (self.bandwidth_known == Some(false)).then(|| match lang {
+            Lang::It => "Capacità in misura".into(),
+            Lang::En => "Capacity measuring".into(),
+        })
     }
     pub fn probe_error(&self) -> Option<String> {
+        self.probe_error_in(Lang::It)
+    }
+    pub fn probe_error_in(&self, lang: Lang) -> Option<String> {
         if !self.quarantined && (self.health.is_empty() || self.health == "active") {
             return None;
         }
@@ -166,14 +268,21 @@ impl IfaceStatus {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let reason = match code {
-                    "dns" => "DNS non disponibile",
-                    "tls" => "verifica TLS non riuscita",
-                    "timeout" => "tempo di attesa scaduto",
-                    "payload" => "risposta Internet non valida",
-                    "interface" => "interfaccia non disponibile",
-                    "transport" => "connessione non riuscita",
-                    _ => "verifica non riuscita",
+                let reason = match (lang, code) {
+                    (Lang::It, "dns") => "DNS non disponibile",
+                    (Lang::It, "tls") => "verifica TLS non riuscita",
+                    (Lang::It, "timeout") => "tempo di attesa scaduto",
+                    (Lang::It, "payload") => "risposta Internet non valida",
+                    (Lang::It, "interface") => "interfaccia non disponibile",
+                    (Lang::It, "transport") => "connessione non riuscita",
+                    (Lang::It, _) => "verifica non riuscita",
+                    (Lang::En, "dns") => "DNS unavailable",
+                    (Lang::En, "tls") => "TLS verification failed",
+                    (Lang::En, "timeout") => "timed out",
+                    (Lang::En, "payload") => "invalid HTTPS payload",
+                    (Lang::En, "interface") => "interface unavailable",
+                    (Lang::En, "transport") => "connection failed",
+                    (Lang::En, _) => "check failed",
                 };
                 if !reasons.contains(&reason) {
                     reasons.push(reason);
@@ -183,7 +292,13 @@ impl IfaceStatus {
                 families.push(format!("{name}: {}", reasons.join(", ")));
             }
         }
-        (!families.is_empty()).then(|| format!("Ultima prova fallita · {}", families.join(" · ")))
+        (!families.is_empty()).then(|| {
+            let prefix = match lang {
+                Lang::It => "Ultima prova fallita",
+                Lang::En => "Last probe failed",
+            };
+            format!("{prefix} · {}", families.join(" · "))
+        })
     }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -200,12 +315,29 @@ pub struct Telemetry {
     pub last_recovery_ms: Option<f64>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RouteProtectionStatus {
+    #[serde(default, deserialize_with = "bool_or_false")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "bool_or_false")]
+    pub active: bool,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub native_iface: String,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Status {
     pub rtt_metric: Option<String>,
     pub ifaces: Vec<IfaceStatus>,
     #[serde(default, deserialize_with = "bool_or_false")]
     pub dns_fallback: bool,
     pub telemetry: Option<Telemetry>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub route_protection: Option<RouteProtectionStatus>,
 }
 impl Status {
     pub fn active(&self) -> Vec<IfaceStatus> {
@@ -219,9 +351,29 @@ impl Status {
             .filter(|i| i.active() && i.healthy())
             .count()
     }
+    pub fn live_down_mbps(&self) -> f64 {
+        self.ifaces
+            .iter()
+            .filter(|i| i.active())
+            .filter_map(|i| i.down_mbps.filter(|v| v.is_finite() && *v > 0.))
+            .sum()
+    }
+    pub fn live_up_mbps(&self) -> f64 {
+        self.ifaces
+            .iter()
+            .filter(|i| i.active())
+            .filter_map(|i| i.up_mbps.filter(|v| v.is_finite() && *v > 0.))
+            .sum()
+    }
     pub fn latency_label(&self) -> &str {
+        self.latency_label_in(Lang::It)
+    }
+    pub fn latency_label_in(&self, lang: Lang) -> &str {
         if self.rtt_metric.as_deref() == Some("https_data_transfer") {
-            "dati HTTPS"
+            match lang {
+                Lang::It => "dati HTTPS",
+                Lang::En => "HTTPS RTT",
+            }
         } else {
             "ping"
         }
@@ -515,9 +667,15 @@ pub fn bytes(n: u64) -> String {
     }
 }
 pub fn retry_text(seconds: f64) -> String {
+    retry_text_in(seconds, Lang::It)
+}
+pub fn retry_text_in(seconds: f64, lang: Lang) -> String {
     let s = seconds.max(0.).ceil() as u64;
     if s == 0 {
-        return "Verifica della connessione del proxy in corso.".into();
+        return match lang {
+            Lang::It => "Verifica della connessione del proxy in corso.".into(),
+            Lang::En => "Verifying proxy connectivity…".into(),
+        };
     }
     let wait = if s < 60 {
         format!("{s} s")
@@ -526,21 +684,37 @@ pub fn retry_text(seconds: f64) -> String {
     } else {
         format!("{} min {} s", s / 60, s % 60)
     };
-    format!("Proxy sospeso dopo ripetuti errori. Prossima verifica tra {wait}.")
+    match lang {
+        Lang::It => format!("Proxy sospeso dopo ripetuti errori. Prossima verifica tra {wait}."),
+        Lang::En => format!("Proxy paused after repeated errors. Next check in {wait}."),
+    }
 }
 pub fn mode_label(mode: &str) -> &str {
-    match mode {
-        "balanced" => "Bilanciato",
-        "proxy-on" => "Proxy attivo",
-        "manual-off" => "Spento",
-        "direct" => "Diretto",
-        "fallback" => "Fallback",
-        "dns-fallback" => "DNS salvato",
-        "captive" => "Login rete",
-        "offline" => "Offline",
-        "verifica" => "Verifica rete",
-        "attesa" => "Attesa",
-        _ => mode,
+    mode_label_in(mode, Lang::It)
+}
+pub fn mode_label_in(mode: &str, lang: Lang) -> &str {
+    match (lang, mode) {
+        (Lang::It, "balanced") => "Bilanciato",
+        (Lang::It, "proxy-on") => "Proxy attivo",
+        (Lang::It, "manual-off") => "Spento",
+        (Lang::It, "direct") => "Diretto",
+        (Lang::It, "fallback") => "Fallback",
+        (Lang::It, "dns-fallback") => "DNS salvato",
+        (Lang::It, "captive") => "Login rete",
+        (Lang::It, "offline") => "Offline",
+        (Lang::It, "verifica") => "Verifica rete",
+        (Lang::It, "attesa") => "Attesa",
+        (Lang::En, "balanced") => "Balanced",
+        (Lang::En, "proxy-on") => "Proxy Active",
+        (Lang::En, "manual-off") => "Manual Off",
+        (Lang::En, "direct") => "Direct",
+        (Lang::En, "fallback") => "Direct Fallback",
+        (Lang::En, "dns-fallback") => "Saved DNS",
+        (Lang::En, "captive") => "Login Required",
+        (Lang::En, "offline") => "Offline",
+        (Lang::En, "verifica") => "Verifying",
+        (Lang::En, "attesa") => "Cooldown",
+        (_, other) => other,
     }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -586,26 +760,48 @@ impl DownloadJob {
             .into_owned()
     }
     pub fn state_label(&self) -> &str {
-        match self.state.as_str() {
-            "queued" => "In coda",
-            "running" => "Download in corso",
-            "verifying" => "Verifico il file",
-            "publishing" => "Salvo il file verificato",
-            "cancelling" => "Annullamento",
-            "completed" => "Completato e verificato",
-            "cancelled" => "Annullato",
-            "failed" => "Non completato",
-            _ => "In preparazione",
+        self.state_label_in(Lang::It)
+    }
+    pub fn state_label_in(&self, lang: Lang) -> &str {
+        match (lang, self.state.as_str()) {
+            (Lang::It, "queued") => "In coda",
+            (Lang::It, "running") => "Download in corso",
+            (Lang::It, "verifying") => "Verifico il file",
+            (Lang::It, "publishing") => "Salvo il file verificato",
+            (Lang::It, "cancelling") => "Annullamento",
+            (Lang::It, "completed") => "Completato e verificato",
+            (Lang::It, "cancelled") => "Annullato",
+            (Lang::It, "failed") => "Non completato",
+            (Lang::It, _) => "In preparazione",
+            (Lang::En, "queued") => "Queued",
+            (Lang::En, "running") => "Downloading",
+            (Lang::En, "verifying") => "Verifying integrity",
+            (Lang::En, "publishing") => "Saving verified file",
+            (Lang::En, "cancelling") => "Cancelling",
+            (Lang::En, "completed") => "Completed & verified",
+            (Lang::En, "cancelled") => "Cancelled",
+            (Lang::En, "failed") => "Failed",
+            (Lang::En, _) => "Preparing",
         }
     }
     pub fn mode_label(&self) -> Option<&str> {
-        match self.transfer_mode.as_str() {
-            "parallel_ranges" => Some("Trasferimento parallelo sulle reti verificate"),
-            "single_stream_no_strong_validator" => {
+        self.mode_label_in(Lang::It)
+    }
+    pub fn mode_label_in(&self, lang: Lang) -> Option<&str> {
+        match (lang, self.transfer_mode.as_str()) {
+            (Lang::It, "parallel_ranges") => Some("Trasferimento parallelo sulle reti verificate"),
+            (Lang::It, "single_stream_no_strong_validator") => {
                 Some("Flusso singolo: il server non garantisce una versione stabile per i blocchi")
             }
-            "single_stream_server_no_ranges" => {
+            (Lang::It, "single_stream_server_no_ranges") => {
                 Some("Flusso singolo: il server non supporta gli intervalli")
+            }
+            (Lang::En, "parallel_ranges") => Some("Parallel range transfer across verified links"),
+            (Lang::En, "single_stream_no_strong_validator") => {
+                Some("Single stream: server does not provide a strong validator for safe chunks")
+            }
+            (Lang::En, "single_stream_server_no_ranges") => {
+                Some("Single stream: server does not support HTTP Byte Ranges")
             }
             _ => None,
         }

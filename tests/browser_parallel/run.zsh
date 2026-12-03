@@ -6,9 +6,9 @@ umask 077
 
 root="${0:A:h:h:h}"
 daemon="${SMARTLB_DAEMON:-$root/rust/target/release/smartlbd-rust}"
-pilot="${SMARTLB_PILOT:-$HOME/.claude/skills/mac-pilot/bin/pilot}"
+pilot="${SMARTLB_PILOT:-}"
 [[ -x "$daemon" ]] || { print -u2 "Build the release daemon first, or set SMARTLB_DAEMON."; exit 2; }
-[[ -x "$pilot" ]] || { print -u2 "MacPilot is required; set SMARTLB_PILOT."; exit 2; }
+[[ -n "$pilot" && -x "$pilot" ]] || { print -u2 "Set SMARTLB_PILOT to a compatible Chrome CDP controller binary."; exit 2; }
 for tool in node rustc openssl curl jq; do
   (( $+commands[$tool] )) || { print -u2 "Missing required tool: $tool"; exit 2; }
 done

@@ -184,6 +184,18 @@ fn bundle() -> Result<()> {
     Ok(())
 }
 
+const USER_DAEMON_LABEL: &str = "io.github.korisame.smartlbd";
+const USER_GUARD_LABEL: &str = "io.github.korisame.smartlb-guard";
+const USER_MENUBAR_LABEL: &str = "io.github.korisame.smartlb-menubar";
+const ROUTE_HELPER_LABEL: &str = "io.github.korisame.smartlb-route-helper";
+const LEGACY_ROUTE_HELPER_LABEL: &str = "com.shaun.smartlb-route-helper";
+const LEGACY_USER_LABELS: &[&str] = &[
+    "com.shaun.smartlb-menubar",
+    "com.shaun.smartlb-guard",
+    "com.shaun.smartlb",
+    "com.shaun.smartlbd",
+];
+
 fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<()> {
     if !base.is_absolute() || !applications.is_absolute() || !agents.is_absolute() {
         return Err("service preparation requires absolute paths".into());
@@ -197,8 +209,8 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
     let menubar_log = logs_dir.join("smartlb-menubar.log").display().to_string();
     let services = [
         (
-            "com.shaun.smartlbd",
-            "SmartLB - Motore rete",
+            USER_DAEMON_LABEL,
+            "SmartLB - Network Engine",
             vec![
                 base.join("bin/smartlbd").display().to_string(),
                 "-print".into(),
@@ -213,16 +225,16 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
             true,
         ),
         (
-            "com.shaun.smartlb-guard",
-            "SmartLB - Protezione connessione",
+            USER_GUARD_LABEL,
+            "SmartLB - Connection Guard",
             vec![base.join("bin/smartlb-guard").display().to_string()],
             guard_log.clone(),
             guard_log,
             true,
         ),
         (
-            "com.shaun.smartlb-menubar",
-            "SmartLB - Barra menu",
+            USER_MENUBAR_LABEL,
+            "SmartLB - Menu Bar",
             vec![
                 base.join("SmartLB.app/Contents/MacOS/SmartLB")
                     .display()
@@ -278,10 +290,7 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
         };
         // Both guard and menubar may run an emergency/quit proxy rollback on exit:
         // lock 8s + mutation 30s + teardown margin.
-        let exit_timeout = if matches!(
-            label,
-            "com.shaun.smartlb-guard" | "com.shaun.smartlb-menubar"
-        ) {
+        let exit_timeout = if matches!(label, USER_GUARD_LABEL | USER_MENUBAR_LABEL) {
             45
         } else {
             20
@@ -461,10 +470,23 @@ fn install_route_helper(source: &Path, uid: u32) -> Result<()> {
                 .into(),
         );
     }
-    let label = "com.shaun.smartlb-route-helper";
-    let binary = Path::new("/Library/PrivilegedHelperTools/com.shaun.smartlb-route-helper");
-    let plist = Path::new("/Library/LaunchDaemons/com.shaun.smartlb-route-helper.plist");
-    let socket = PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"));
+    let label = ROUTE_HELPER_LABEL;
+    let binary =
+        Path::new("/Library/PrivilegedHelperTools/io.github.korisame.smartlb-route-helper");
+    let plist = Path::new("/Library/LaunchDaemons/io.github.korisame.smartlb-route-helper.plist");
+    let socket = PathBuf::from(format!(
+        "/var/run/io.github.korisame.smartlb-route-{uid}.sock"
+    ));
+    // Unload any legacy route-helper installation first so migrating to the
+    // public namespace cannot leave two root daemons racing.
+    let legacy_domain = format!("system/{LEGACY_ROUTE_HELPER_LABEL}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &legacy_domain])
+        .status();
+    let _ = fs::remove_file("/Library/LaunchDaemons/com.shaun.smartlb-route-helper.plist");
+    let _ = fs::remove_file("/Library/PrivilegedHelperTools/com.shaun.smartlb-route-helper");
+    let legacy_socket = PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"));
+    let _ = fs::remove_file(&legacy_socket);
     // Installation must remain fail-open with no owned rank lease. The core
     // may remain active only with a compatible native supervisor that tolerates
     // helper replacement without acquiring a lease during this operation.
@@ -601,19 +623,13 @@ fn doctor() -> Result<()> {
         println!("ok codesign {}", app.display());
     }
     let agents = home.join("Library/LaunchAgents");
-    for label in [
-        "com.shaun.smartlbd",
-        "com.shaun.smartlb-guard",
-        "com.shaun.smartlb-menubar",
-    ] {
+    for label in [USER_DAEMON_LABEL, USER_GUARD_LABEL, USER_MENUBAR_LABEL] {
         let plist = agents.join(format!("{label}.plist"));
         match fs::read_to_string(&plist) {
             Ok(raw) => {
                 let timeout = plist_exit_timeout(&raw);
-                if matches!(
-                    label,
-                    "com.shaun.smartlb-guard" | "com.shaun.smartlb-menubar"
-                ) && timeout.is_none_or(|t| t < 45)
+                if matches!(label, USER_GUARD_LABEL | USER_MENUBAR_LABEL)
+                    && timeout.is_none_or(|t| t < 45)
                 {
                     issues.push(format!(
                         "{}: ExitTimeOut={timeout:?} (<45s)",
@@ -628,9 +644,14 @@ fn doctor() -> Result<()> {
     }
     // SAFETY: getuid reads current user ID with no side effects.
     let uid = unsafe { libc::getuid() };
-    let helper_bin = Path::new("/Library/PrivilegedHelperTools/com.shaun.smartlb-route-helper");
-    let helper_plist = Path::new("/Library/LaunchDaemons/com.shaun.smartlb-route-helper.plist");
-    let helper_sock = PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"));
+    let helper_bin =
+        Path::new("/Library/PrivilegedHelperTools/io.github.korisame.smartlb-route-helper");
+    let helper_plist =
+        Path::new("/Library/LaunchDaemons/io.github.korisame.smartlb-route-helper.plist");
+    let helper_sock = PathBuf::from(format!(
+        "/var/run/io.github.korisame.smartlb-route-{uid}.sock"
+    ));
+    let legacy_sock = PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"));
     if helper_bin.is_file() && helper_plist.is_file() && helper_sock.exists() {
         let sock_mode = fs::metadata(&helper_sock)
             .map(|m| m.permissions().mode() & 0o777)
@@ -638,6 +659,13 @@ fn doctor() -> Result<()> {
         println!(
             "ok route-helper socket={} mode={sock_mode:03o}",
             helper_sock.display()
+        );
+    } else if legacy_sock.exists() {
+        println!(
+            "warn route-helper using legacy socket {} (optional update: sudo {} install-route-helper {} {uid})",
+            legacy_sock.display(),
+            base.join("bin/smartlb-maintenance").display(),
+            base.join("bin/smartlb-route-helper").display(),
         );
     } else {
         println!(
@@ -676,6 +704,105 @@ fn doctor() -> Result<()> {
     }
 }
 
+fn install() -> Result<()> {
+    let base = root();
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME unavailable")?;
+    let applications = env::var_os("SMARTLB_APPLICATIONS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("Applications"));
+    let agents = home.join("Library/LaunchAgents");
+    // SAFETY: getuid reads current user ID with no side effects.
+    let uid = unsafe { libc::getuid() };
+
+    let ctl = base.join("bin/smartlbctl");
+    if ctl.is_file() {
+        let _ = Command::new(&ctl)
+            .args(["sysproxy-off", "--mode", "auto", "--reason", "install"])
+            .status();
+    }
+    for label in [USER_MENUBAR_LABEL, USER_GUARD_LABEL, USER_DAEMON_LABEL] {
+        let domain = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain])
+            .status();
+    }
+    for label in LEGACY_USER_LABELS {
+        let domain = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain])
+            .status();
+        let _ = fs::remove_file(agents.join(format!("{label}.plist")));
+    }
+
+    prepare_services(&base, &applications, &agents)?;
+    let gui_domain = format!("gui/{uid}");
+    for label in [USER_DAEMON_LABEL, USER_GUARD_LABEL, USER_MENUBAR_LABEL] {
+        let plist = agents.join(format!("{label}.plist"));
+        run(
+            "/bin/launchctl",
+            &[
+                "bootstrap",
+                &gui_domain,
+                plist.to_str().ok_or("invalid plist path")?,
+            ],
+            &base,
+        )?;
+    }
+    println!(
+        "SmartLB {} installed and started",
+        env!("CARGO_PKG_VERSION")
+    );
+    Ok(())
+}
+
+fn uninstall() -> Result<()> {
+    let base = root();
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME unavailable")?;
+    let applications = env::var_os("SMARTLB_APPLICATIONS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("Applications"));
+    let agents = home.join("Library/LaunchAgents");
+    // SAFETY: getuid reads current user ID with no side effects.
+    let uid = unsafe { libc::getuid() };
+
+    let ctl = base.join("bin/smartlbctl");
+    if ctl.is_file() {
+        let _ = Command::new(&ctl)
+            .args(["sysproxy-off", "--mode", "auto", "--reason", "uninstall"])
+            .status();
+    }
+    for label in [USER_MENUBAR_LABEL, USER_GUARD_LABEL, USER_DAEMON_LABEL] {
+        let domain = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain])
+            .status();
+        let _ = fs::remove_file(agents.join(format!("{label}.plist")));
+    }
+    for label in LEGACY_USER_LABELS {
+        let domain = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain])
+            .status();
+        let _ = fs::remove_file(agents.join(format!("{label}.plist")));
+    }
+    for wrapper in [
+        "SmartLB - Network Engine.app",
+        "SmartLB - Connection Guard.app",
+        "SmartLB - Menu Bar.app",
+    ] {
+        let path = applications.join(wrapper);
+        if path.exists() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    println!("SmartLB user services removed; direct Internet preserved (~/.config/smartlb kept)");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -683,9 +810,15 @@ fn main() -> ExitCode {
         Some("verify") if args.len() == 1 => verify(),
         Some("icon") if args.len() == 1 => icon(),
         Some("doctor") if args.len() == 1 => doctor(),
+        Some("install") if args.len() == 1 => install(),
+        Some("uninstall") if args.len() == 1 => uninstall(),
+        Some("--version" | "-V" | "version") if args.len() == 1 => {
+            println!("smartlb-maintenance {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("prepare-services") if args.len() == 4 => prepare_services(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3])),
         Some("install-route-helper") if args.len() == 3 => args[2].parse::<u32>().map_err(Into::into).and_then(|uid| install_route_helper(Path::new(&args[1]), uid)),
-        _ => Err("usage: smartlb-maintenance bundle | verify | icon | doctor | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root)".into()),
+        _ => Err("usage: smartlb-maintenance bundle | verify | icon | doctor | install | uninstall | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root)".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -718,14 +851,14 @@ mod tests {
     }
     #[test]
     fn helper_job_absence_requires_explicit_missing_service_diagnostic() {
-        let label = "com.shaun.smartlb-route-helper";
-        let absent = b"Bad request.\nCould not find service \"com.shaun.smartlb-route-helper\" in domain for system\n";
+        let label = ROUTE_HELPER_LABEL;
+        let absent = b"Bad request.\nCould not find service \"io.github.korisame.smartlb-route-helper\" in domain for system\n";
         assert!(helper_job_absent(false, b"", absent, label));
         assert!(!helper_job_absent(true, absent, b"", label));
         assert!(!helper_job_absent(
             false,
             b"",
-            b"Could not find service \"com.shaun.smartlb-route-helper-other\" in domain for system",
+            b"Could not find service \"io.github.korisame.smartlb-route-helper-other\" in domain for system",
             label
         ));
         assert!(!helper_job_absent(
@@ -789,7 +922,7 @@ mod tests {
     #[test]
     fn write_file_uses_hidden_stage_name_and_parses_plist_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("com.shaun.test.plist");
+        let target = dir.path().join("io.github.korisame.test.plist");
         write_file(
             &target,
             "<dict><key>ExitTimeOut</key><integer>45</integer></dict>",

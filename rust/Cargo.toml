@@ -1,7 +1,15 @@
 [package]
 name = "smartlb"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2024"
+rust-version = "1.87"
+description = "Native macOS multi-link load balancer, parallel range downloader, and captive portal helper written in Rust"
+license = "MIT"
+repository = "https://github.com/korisame/smartlb-mac"
+homepage = "https://github.com/korisame/smartlb-mac"
+readme = "../README.md"
+keywords = ["macos", "load-balancer", "socks5", "multi-wan", "networking"]
+categories = ["network-programming", "command-line-utilities"]
 default-run = "smartlbd-rust"
 
 [lib]

@@ -2,7 +2,7 @@
 
 ## Complete Rust migration, 19 October 2026
 
-Shaun explicitly requested replacing all remaining Go and Swift with Rust. Production engines, controller, CLI, guard, portal transport, native supervisor, privileged route helper, native AppKit/WebKit interface and service/packaging tooling now belong in rust/. This supersedes the earlier language-preservation exception. The operating system's frameworks and utilities remain supported integration boundaries. Preserve the approved icon and native application experience. See docs/all-rust.md for ordered migration, acceptance and rollback.
+All remaining Go and Swift components were replaced with Rust. Production engines, controller, CLI, guard, portal transport, native supervisor, privileged route helper, native AppKit/WebKit interface and service/packaging tooling belong in `rust/`. The operating system's frameworks and utilities remain supported integration boundaries. Preserve the approved icon and native application experience. See `docs/all-rust.md` for ordered migration, acceptance and rollback.
 
 ## Invariants
 
@@ -48,4 +48,4 @@ Run cargo fmt, clippy with warnings denied, all Rust tests and a locked release 
 
 Stage an owned service update with direct Internet available, stop the UI before maintenance OFF and reap prior state writers before replacement. Never restore stale monthly usage or credentials, force a safety cooldown or rearm a dead proxy. Verify actual installed identities, executable hashes, user data continuity, authenticated direct/SOCKS payload and observed network state. Do not assert a physical transition or WAN speed gain without measuring it.
 
-Shaun authorizes updating the existing private GitHub repository with pertinent verified source. Inventory the source-only export, complete sdd-scan --history, review findings and secrets, retain secret-protection hooks and verify the remote commit after a normal push. Do not publish runtime data, credentials, local dossiers or unrelated files. No new repository is authorized.
+Publishing or updating the repository requires reviewing the source-only export, running `sdd-scan --history`, reviewing findings and secrets, retaining secret-protection hooks and verifying the remote commit after a normal push. Do not publish runtime data, credentials, local dossiers or unrelated files.

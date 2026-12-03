@@ -2,6 +2,7 @@
 #[cfg(target_os = "macos")]
 mod appkit;
 pub mod contracts;
+pub mod l10n;
 #[cfg(target_os = "macos")]
 mod portal;
 #[cfg(target_os = "macos")]

@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v4.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Universal macOS Release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Resolve version tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build arm64 binaries
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target aarch64-apple-darwin --bins
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target aarch64-apple-darwin --features native-ui --bin smartlb-ui
+
+      - name: Build x86_64 binaries
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target x86_64-apple-darwin --bins
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target x86_64-apple-darwin --features native-ui --bin smartlb-ui
+
+      - name: Package arm64 tarball
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p rust/target/release dist stage-arm64/"smartlb-${TAG}"
+          for bin in smartlb-dl-rust smartlb-guard smartlb-maintenance smartlb-native-supervisor smartlb-portal-proxy smartlb-route-helper smartlb-service-launcher smartlb-ui smartlbctl smartlbd-rust; do
+            cp -f "rust/target/aarch64-apple-darwin/release/${bin}" "rust/target/release/${bin}"
+          done
+          rust/target/release/smartlb-maintenance bundle
+          cp -R bin SmartLB.app menubar README.md LICENSE "stage-arm64/smartlb-${TAG}/"
+          tar -C stage-arm64 -czf "dist/smartlb-${TAG}-macos-arm64.tar.gz" "smartlb-${TAG}"
+
+      - name: Package universal tarball & checksums
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist stage-uni/"smartlb-${TAG}"
+          for bin in smartlb-dl-rust smartlb-guard smartlb-maintenance smartlb-native-supervisor smartlb-portal-proxy smartlb-route-helper smartlb-service-launcher smartlb-ui smartlbctl smartlbd-rust; do
+            lipo -create \
+              "rust/target/aarch64-apple-darwin/release/${bin}" \
+              "rust/target/x86_64-apple-darwin/release/${bin}" \
+              -output "rust/target/release/${bin}"
+          done
+          rust/target/release/smartlb-maintenance bundle
+          cp -R bin SmartLB.app menubar README.md LICENSE "stage-uni/smartlb-${TAG}/"
+          tar -C stage-uni -czf "dist/smartlb-${TAG}-macos-universal.tar.gz" "smartlb-${TAG}"
+          (cd dist && shasum -a 256 "smartlb-${TAG}-macos-universal.tar.gz" "smartlb-${TAG}-macos-arm64.tar.gz" > checksums-sha256.txt)
+          cat dist/checksums-sha256.txt
+
+      - name: Extract release notes
+        id: notes
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          awk "/^## \\[${VER}\\]/{flag=1;next}/^## \\[/{flag=0}flag" CHANGELOG.md > release_notes.md || true
+          if [ ! -s release_notes.md ]; then
+            printf 'SmartLB %s macOS release.\n' "${{ steps.meta.outputs.tag }}" > release_notes.md
+          fi
+          {
+            echo ""
+            echo "### Install"
+            echo "\`\`\`bash"
+            echo "brew install korisame/tap/smartlb"
+            echo "smartlb-maintenance install"
+            echo "\`\`\`"
+          } >> release_notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SmartLB ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          files: |
+            dist/smartlb-${{ steps.meta.outputs.tag }}-macos-universal.tar.gz
+            dist/smartlb-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz
+            dist/checksums-sha256.txt

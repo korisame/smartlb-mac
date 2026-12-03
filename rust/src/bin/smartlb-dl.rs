@@ -8,6 +8,7 @@ use url::Url;
 #[derive(Debug, Parser)]
 #[command(
     name = "smartlb-dl-rust",
+    version,
     about = "Download through the running SmartLB daemon"
 )]
 struct Args {

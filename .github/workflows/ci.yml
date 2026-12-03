@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Clippy lints
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets --features native-ui -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --manifest-path rust/Cargo.toml --locked --features native-ui
+
+      - name: Build release bundle
+        run: make all
+
+      - name: Run native UI decision tests
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-network-decision
+
+      - name: Run native UI downloads self-test
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-downloads
+
+      - name: Run native UI action hit-tests
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-ui-actions
+
+      - name: Run portal form self-tests
+        run: bash tests/run-portal-form-tests.sh
+
+      - name: Run shell syntax checks
+        run: bash -n install.sh uninstall.sh

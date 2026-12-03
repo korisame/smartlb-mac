@@ -1,51 +1,202 @@
-# SmartLB for macOS
+<div align="center">
 
-SmartLB distributes connections over independently verified networks using a local SOCKS5 proxy and a native menu bar app. Its dashboard reports measured SOCKS payload and connection outcomes. Health admission requires complete authenticated HTTPS payloads.
+<img src="docs/assets/banner.png" alt="SmartLB Banner" width="760">
 
-## Version 4.0.0 — Rust throughout
+# SmartLB
 
-All custom production components are Rust: network and download engines, AppKit/WebKit interface, proxy controller, CLI, safety guard, portal transport, native route supervisor, privileged helper, service launcher and maintenance tools. Go and Swift compilers are no longer needed. macOS frameworks are called through narrow Rust FFI boundaries. Portal form scripts are embedded WebKit DOM automation, preserving existing login behavior without a separate web frontend.
+**Combine Wi-Fi, Ethernet, USB tethering, and hotspots on macOS with zero cloud VPNs.**
 
-Automatic scheduling applies to new TCP connections made through SmartLB in both directions. Balanced/bandwidth traffic can use every admitted healthy link, including quality standby. Upload and download have separate observed capacities and recent byte pressure; bounded exploration checks measured as well as unknown paths. Explicit latency/stability rules, per-family proofs, and interface epochs retain priority. Existing streams are never decrypted, replayed or moved. Direction hints stay in bounded volatile memory and expire after two minutes.
+A pure Rust (`edition = "2024"`) multi-link SOCKS5 load balancer, parallel HTTP Byte-Range downloader, captive-portal helper, and native AppKit menu bar app built specifically for macOS.
 
-One ordinary TCP/HTTPS connection uses one link; simultaneous connections can use different links. Applications must use the configured SOCKS proxy. UDP/QUIC and applications ignoring it remain outside this release. The separate HTTP Range downloader can combine links for large enough files from compatible servers; ordinary browser downloads are not automatically intercepted. Local-only SmartLB cannot promise packet bonding for arbitrary single downloads or uploads. See [automatic traffic scope](docs/automatic-traffic.md).
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-111827?style=flat-square&logo=apple&logoColor=white)](https://github.com/korisame/smartlb-mac/releases)
+[![Rust 1.87+](https://img.shields.io/badge/Rust-100%25%20Edition%202024-000000?style=flat-square&logo=rust&logoColor=white)](rust/Cargo.toml)
+[![CI](https://img.shields.io/github/actions/workflow/status/korisame/smartlb-mac/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/korisame/smartlb-mac/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/korisame/smartlb-mac?style=flat-square&color=0D6EFD)](https://github.com/korisame/smartlb-mac/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/shaungori)
 
-Fresh health proofs govern new connections. A connected TCP stream stays on its original socket and can continue during probe-only failures; its interface epoch, actual I/O errors and cancellation still apply. Native route protection distinguishes a provisional health result from a confirmed unusable path and keeps only already-owned protection through provisional recovery.
+[Install](#install) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Comparison](#how-smartlb-compares) · [CLI & Architecture](#architecture--cli) · [Support](#support)
 
-The optional `smartlb-dl` command shares health admission, validates object identity and ranges, supports cancellation and publishes a new output file only after integrity checks. Servers without safe range identity use a visible single-stream fallback. Redirects are rejected: supply the final HTTPS URL. Existing files are never overwritten. This tool is not required for ordinary automatic scheduling.
+</div>
 
-The native UI retains portal login, Wi-Fi-bound authenticated temporary portal transport, network status, traffic statistics and the actual main-loop heartbeat. The controller remains the sole serialized system-proxy writer; safety intent, stale-generation refusal, manual OFF and recovery backoff remain. The privileged route helper owns an expiring narrow lease and releases only owned state. The old disabled experimental Go TUN is retired from the active tree and remains in Git history.
+---
 
-## Build and verify
+## Why SmartLB?
 
-macOS, Rust/Cargo with edition 2024 and Apple command-line tools are required. Cargo.lock is versioned. Builds use portable target features, without target-cpu=native.
+Most multi-WAN tools on macOS force a frustrating trade-off: pay a monthly subscription to route every packet through a remote cloud VPN (breaking local NAS access, triggering CAPTCHAs, and capping peak speeds), or wrestle with router-level hardware setups like OpenMPTCProuter.
 
-```sh
+**SmartLB runs 100% locally on your Mac.** It probes every active network interface (`Wi-Fi`, `Ethernet`, `iPhone USB`, `5G/LTE` dongles, hotspots), scores live latency, jitter, packet loss, and observed throughput, and balances connections across verified uplinks using macOS socket binding (`IP_BOUND_IF` / `IPV6_BOUND_IF`) with zero third-party relays.
+
+<a id="screenshots"></a>
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><strong>Menu Bar Overview (Dark)</strong></td>
+    <td align="center"><strong>Menu Bar Overview (Light)</strong></td>
+  </tr>
+  <tr>
+    <td><img src="docs/assets/panel-dark.png" alt="SmartLB Menu Bar Overview Dark" width="380"></td>
+    <td><img src="docs/assets/panel-light.png" alt="SmartLB Menu Bar Overview Light" width="380"></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Live Uplinks Inspector</strong></td>
+    <td align="center"><strong>Parallel Byte-Range Downloader</strong></td>
+  </tr>
+  <tr>
+    <td><img src="docs/assets/links-dark.png" alt="SmartLB Links Inspector" width="380"></td>
+    <td><img src="docs/assets/downloads-dark.png" alt="SmartLB Parallel Downloader" width="380"></td>
+  </tr>
+</table>
+
+---
+
+## Key Features
+
+- **Native macOS Menu Bar UI (AppKit, Zero Electron/Swift Bloat)**: Instant 3-tab popover (`Overview | Links | Settings`), clickable proxy mode hero toggle, horizontal stats strip, proportional multi-link split bar, bilingual runtime toggle (`Auto | EN | IT`), and adaptive Dark/Light appearance.
+- **Parallel Byte-Range Downloader (`SmartLB.app` UI & `smartlb-dl`)**: Splits large HTTPS downloads into verified HTTP `Range` chunks across **all active interfaces simultaneously** (`Wi-Fi + iPhone USB + Ethernet`) with per-link speed tracking and optional SHA-256 verification before committing the file.
+- **Cellular & Hotspot Quota Intelligence**: Supports standby preservation mode (keeps metered mobile tethering ready for instant failover or parallel burst downloads without needlessly draining hotspot data during casual browsing).
+- **Quarantine, Fast Failover & Happy-Eyeballs Racing**: Measures live `RTT +- jitter`, packet loss, and HTTPS transfer speed; automatically quarantines degraded links, skips refused addresses immediately, and recovers stalled handshakes across backup uplinks.
+- **Loopback Web Dashboard (`http://127.0.0.1:8473/`)**: Self-contained live telemetry console with 60-sample aggregate throughput sparkline, multi-link split bar, per-interface cards, EN/IT toggle, and strict CSP.
+- **Built-in Captive Portal Assistant**: Embedded `WKWebView` flow with scoped interface routing for hotel, airport, and train Wi-Fi login portals while keeping other links untouched.
+- **Fail-Open Route Guard**: Continuous `smartlb-guard` watchdog automatically disables the macOS SOCKS proxy if the engine exits or stalls, preventing accidental offline lockouts.
+- **GitHub Auto-Update & 1-Click Quick-Update**: Checks GitHub Releases daily (and on Mac wake), lights up a subtle menu bar dot (`•`), fires a once-per-tag macOS notification, and supports 1-click self-update (`Install` button or `smartlbctl update`) via Homebrew or SHA-256-verified tarball replacement.
+
+---
+
+<a id="install"></a>
+## Install
+
+### Option 1: Homebrew (Recommended)
+
+```bash
+brew install korisame/tap/smartlb
+smartlb-maintenance install
+```
+
+Homebrew formula updates automatically integrate with SmartLB's 1-click updater (`smartlbctl update`).
+
+### Option 2: Universal macOS Installer (`install.sh`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/korisame/smartlb-mac/main/install.sh | bash
+```
+
+This downloads the signed universal (`arm64` + `x86_64`) archive from GitHub Releases, verifies its `SHA-256` checksum, strips the Gatekeeper quarantine attribute, installs under `~/.local/share/smartlb`, and configures user LaunchAgents (`io.github.korisame.smartlb*`).
+
+### Option 3: Build From Source
+
+Requires macOS 13+ with Xcode Command Line Tools (`xcode-select --install`) and Rust `1.87+`:
+
+```bash
+git clone https://github.com/korisame/smartlb-mac.git
+cd smartlb-mac
 make all
-make verify
+make install
 ```
 
-`make all` builds every Rust executable, packages SmartLB.app with the approved icon and applies/verifies its ad-hoc signature. `make verify` runs Cargo fmt, clippy with denied warnings, all Rust tests, release builds and native UI/portal self-tests. Tests use temporary state and loopback fixtures and do not change host proxy settings or routes.
+Run a complete health check anytime:
 
-`bin/smartlb-maintenance prepare-services ABSOLUTE_PROJECT ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS` prepares the three named user service bundles and launchd definitions without starting them. Existing labels and log identities are preserved. The optional root helper is also built from Rust; `bin/smartlb-maintenance install-route-helper ABSOLUTE_BINARY UID` requires administrator authorization. Keep Internet direct and stop the old user engine before privileged replacement.
-
-Use the [complete migration and rollback contract](docs/all-rust.md) before activating a replacement. Stop the UI before maintenance OFF, stop/reap the old daemon before acquiring its state directory, preserve current monthly usage and credentials, then verify authenticated SOCKS payload before rearming. Never run two engines against the production state directory or bypass a safety cooldown during installation.
-
-## Diagnostics and downloads
-
-WAN quarantine preserves direct access to connected local networks, including diagnostic Ethernet adapters. The privileged helper prevents a failed WAN path from becoming the default without requiring local applications to bind their sockets. An Internet probe failure therefore does not establish that a local device is unreachable. Updating this behavior requires installing the rebuilt privileged helper, not just restarting the menu app.
-
-The menu's **Riprova reti** action and `smartlbctl recheck-networks` request fresh interface discovery and the existing authenticated recovery checks. They preserve active streams and health requirements; a click never declares a failed path healthy. Repeated requests are coalesced. The local API requires its private token and rejects cross-site mutations. **Internet escluso** describes exclusion from Internet distribution, not a disconnected Wi-Fi radio or blocked local subnet.
-
-When an Internet fallback disappears or its proof expires, a connected diagnostic LAN no longer delays the remaining path's return to monitoring. This does not admit unproven Internet traffic.
-
-```sh
-smartlbctl check-connectivity --route socks
-smartlbctl check-connectivity --route direct
-smartlbctl proxy-state
-smartlb-dl 'https://example.org/final-file.zip' --out "$HOME/Downloads/file.zip" --streams 8 --sha256 EXPECTED_HEX_DIGEST
+```bash
+smartlb-maintenance doctor
 ```
 
-The local API token at ~/.config/smartlb/api-token has owner-only permissions. Download listing and mutations require it and reject cross-site requests. Status and the read-only dashboard remain available on loopback. Default listeners are 127.0.0.1:1080 (SOCKS) and 127.0.0.1:8473 (status/API).
+---
 
-Runtime settings, credentials, logs, applications and local reports are excluded from source versioning. See [VERSIONING.md](VERSIONING.md) and [engineering constraints](docs/constitution.md).
+<a id="how-it-works"></a>
+## How It Works & Honest Trade-Offs
+
+SmartLB deliberately optimizes for **local transparency, privacy, and zero monthly fees**, so it is important to be clear about what TCP/SOCKS5 load balancing does and does not do:
+
+1. **Multi-connection & multi-tab acceleration**: Browsers, `curl`, package managers, cloud sync tools, and Git open multiple concurrent TCP/TLS streams. SmartLB distributes each connection dynamically across verified uplinks weighted by live latency and capacity.
+2. **Single-file maximum speed**: Because a single TLS socket cannot be split without a remote server reassembling packets, SmartLB provides **Parallel File Downloads** (`Downloads` window / `smartlb-dl`) that combine full aggregate bandwidth across all links via standard HTTP `Range` requests with SHA-256 integrity checks.
+3. **What bypasses SmartLB**: Raw UDP/QUIC streams (`HTTP/3`, FaceTime media, WebRTC, VoIP calls) and apps/CLIs that ignore macOS system proxy settings use the macOS native route directly. That keeps video calls stable without proxy overhead, while browser/API/download traffic benefits from balancing.
+4. **Coexists with VPNs**: SmartLB never touches VPN tunnel interfaces (`utun*` such as Tailscale or WireGuard) for routing decisions.
+
+---
+
+<a id="how-smartlb-compares"></a>
+## How SmartLB Compares
+
+| Capability | **SmartLB v4.1** | **Speedify** | **Netwich** | **OpenMPTCProuter** | **TripMode** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **License & Cost** | **MIT Open Source (Free)** | Proprietary SaaS subscription | MIT Open Source | GPL Open Source + cloud VPS | Proprietary paid app |
+| **Cloud Relay Required** | **No (100% local)** | Yes (third-party VPN) | No | Yes (self-hosted VPS) | N/A (per-app firewall) |
+| **Native macOS UI** | **Pure Rust + AppKit** | Electron/desktop client | SwiftUI app | Web admin on router | Native macOS menu bar |
+| **Multi-Link Balancing** | **Adaptive + Fast Failover** | Packet-level channel bonding | Basic SOCKS5 dispatch | MPTCP packet bonding | No (blocks/allows only) |
+| **Parallel Download Aggregator** | **Built-in UI + CLI + SHA-256** | Combined VPN tunnel | Browser extension + CLI | Combined LAN tunnel | No |
+| **Cellular Standby Protection** | **Yes (quota/standby aware)** | Redundant / secondary mode | Manual toggle | Failover weight | Per-app metered rules |
+| **Single-Flow / UDP Bonding** | Single flow pinned; `smartlb-dl` bonds HTTP | Yes (via VPN) | No | Yes (via MPTCP + VPS) | No |
+| **macOS Captive Portal UI** | **Built-in scoped WKWebView** | Standard OS handling | Manual | Router-side | None |
+
+---
+
+<a id="architecture--cli"></a>
+## Architecture & CLI
+
+SmartLB runs cleanly as modular unprivileged binaries written 100% in Rust (`rust/Cargo.toml`):
+
+| Binary / Component | Role |
+| :--- | :--- |
+| `smartlbd` | Adaptive multi-link SOCKS5 engine (`127.0.0.1:1080`), loopback status API & live web dashboard (`127.0.0.1:8473`), per-interface probe scheduler, and fail-over racing. |
+| `SmartLB.app` (`smartlb-ui`) | Pure Rust `objc2` AppKit menu bar popover, `Downloads` parallel range window, and `WKWebView` captive portal coordinator. |
+| `smartlbctl` | Control CLI: status, traffic verification, proxy mode toggles, route protection checks, update checks, and panic reset. |
+| `smartlb-dl` | CLI parallel HTTPS Byte-Range downloader across verified uplinks with per-link stats and SHA-256 validation. |
+| `smartlb-guard` | Independent fail-open watchdog ensuring user proxy settings recover cleanly if the daemon stops or hangs. |
+| `smartlb-maintenance` | Bundle builder, LaunchAgent installer/uninstaller, and `doctor` diagnostics. |
+| `smartlb-route-helper` | *(Optional)* Minimal root LaunchDaemon for native interface route assertions over `/var/run/io.github.korisame.smartlb-route-<uid>.sock`. |
+
+### Common CLI Commands
+
+```bash
+smartlbctl                                  # Live interface & SOCKS5 status table
+smartlbctl proxy-pref automatic             # Preference: automatic | on | off
+smartlbctl check-connectivity --route socks # Verify real HTTPS connectivity via SOCKS5
+smartlbctl recheck-networks                 # Re-probe all interfaces immediately
+smartlbctl update --check                   # Check GitHub Releases for a newer version
+smartlbctl update                           # Install the latest release cleanly
+smartlbctl panic                            # Kill switch: stop + restore direct routes
+smartlb-dl https://example.com/file.iso --out ~/Downloads/file.iso
+```
+
+### Auto-Updates & Notifications
+
+SmartLB checks GitHub Releases (`korisame/smartlb-mac`) once every 24 hours (plus once on Mac wake if overdue, using zero idle polling).
+- When a newer release exists, a crisp **blue/emerald update dot (`•`)** appears on the menu bar icon, an optional macOS notification is delivered once per version tag, and an `Install` pill appears inside the popover.
+- Prefer terminal control? Run `smartlbctl update` (uses Homebrew automatically if installed via `brew`, or downloads and verifies the `checksums-sha256.txt` release archive otherwise).
+- Disable daily background checks anytime in `Settings > Check for updates daily` or uninstall cleanly with `uninstall.sh`.
+
+### Optional Privileged Route Helper
+
+SmartLB works immediately without `sudo`. If your macOS routing table drops an active secondary interface's host route during complex Wi-Fi/tether transitions, you can optionally enable native route assertions once:
+
+```bash
+# Homebrew install:
+sudo smartlb-maintenance install-route-helper /opt/homebrew/opt/smartlb/libexec/bin/smartlb-route-helper "$(id -u)"
+
+# Or install.sh install:
+sudo smartlb-maintenance install-route-helper "$HOME/.local/share/smartlb/bin/smartlb-route-helper" "$(id -u)"
+```
+
+See [SECURITY.md](SECURITY.md) for full details on privilege separation and local-only API security.
+
+---
+
+## Contributing & Documentation
+
+Deep engineering notes live in [`docs/`](docs/):
+- [Constitutional Invariants](docs/constitution.md)
+- [100% Rust Architecture Notes](docs/all-rust.md)
+- [LaunchAgents & Services](docs/services.md)
+- [Automatic Traffic Scheduling & Recovery](docs/automatic-traffic.md)
+
+Pull requests, issue reports, and benchmark feedback from real dual-ISP macOS setups are welcome!
+
+<a id="support"></a>
+## Support
+
+If SmartLB helps you combine mobile tethering and spotty Wi-Fi on the road without paying for cloud VPN bonding, you can support ongoing development on Ko-fi:
+
+<a href="https://ko-fi.com/shaungori"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support SmartLB on Ko-fi"></a>
+
+MIT License, Copyright (c) 2026 korisame.
