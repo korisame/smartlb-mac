@@ -1078,7 +1078,7 @@ fn forms() -> Result<(), String> {
 }
 fn sample_snapshot() -> Snapshot {
     let status: Status = serde_json::from_value(json!({
-        "version": "4.1.0",
+        "version": "4.1.1",
         "strategy": "adaptive",
         "rtt_metric": "https_data_transfer",
         "route_protection": { "enabled": true, "active": true },

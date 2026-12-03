@@ -50,6 +50,7 @@ const ACTION_UPDATE_AUTO_DAILY: isize = 63;
 const ACTION_UPDATE_CHECK_NOW: isize = 64;
 const ACTION_OPEN_KOFI: isize = 65;
 const ACTION_WAKE_CHECK: isize = 66;
+const ACTION_DAILY_UPDATE_TICK: isize = 67;
 const ACTION_TAB_OVERVIEW: isize = 70;
 const ACTION_TAB_LINKS: isize = 71;
 const ACTION_TAB_SETTINGS: isize = 72;
@@ -603,7 +604,8 @@ impl Ui {
             with_ui(|ui| ui.tick(&delegate_retained))
         }));
 
-        // Trigger a silent 24h-throttled update check when the Mac wakes from sleep.
+        // Trigger a silent 24h-throttled update check when the Mac wakes from sleep,
+        // plus a low-energy 6h periodic check for machines left awake continuously.
         unsafe {
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
             center.addObserver_selector_name_object(
@@ -613,6 +615,9 @@ impl Ui {
                 None,
             );
         }
+        self.timers.push(main_timer(21_600., move || {
+            PENDING_ACTIONS.with(|q| q.borrow_mut().push_back(ACTION_DAILY_UPDATE_TICK));
+        }));
 
         let defaults = NSUserDefaults::standardUserDefaults();
         if !defaults.boolForKey(ns_string!("proxyPreferenceMigrated")) {
@@ -1113,11 +1118,14 @@ impl Ui {
                 self.render(delegate);
             }
             ACTION_UPDATE_CHECK_NOW => {
-                self.manual_update_note = Some("Checking GitHub Releases…".into());
+                self.manual_update_note = Some(l.update_checking_short.into());
                 self.send(Request::CheckUpdates { manual: true });
                 self.render(delegate);
             }
             ACTION_WAKE_CHECK => {
+                self.send(Request::WakeCheckUpdates);
+            }
+            ACTION_DAILY_UPDATE_TICK => {
                 self.send(Request::CheckUpdates { manual: false });
             }
             ACTION_OPEN_KOFI => {
@@ -2047,6 +2055,8 @@ pub fn panel_view(
                 tag: "v4.2.0".into(),
                 html_url: crate::control::update::RELEASES_PAGE_URL.into(),
                 installing: false,
+                stage: crate::control::update::UpdateStage::Idle,
+                progress_label: None,
             });
         }
     }
@@ -2220,15 +2230,26 @@ fn build_panel_container(
             rect(PANEL_PAD + 11., top_y + 11., 16., 16.),
             &theme.ok,
         );
-        let msg = if banner.installing {
-            l.update_installing.to_string()
+        let (msg, msg_w) = if banner.installing {
+            use crate::control::update::UpdateStage;
+            let text = match banner.stage {
+                UpdateStage::Checking => l.update_checking.to_string(),
+                UpdateStage::Downloading => format!("{} {}", l.update_downloading, banner.tag),
+                UpdateStage::Verifying => l.update_verifying.to_string(),
+                UpdateStage::VerifyingHealth => l.update_verifying_health.to_string(),
+                _ => banner
+                    .progress_label
+                    .clone()
+                    .unwrap_or_else(|| l.update_installing.to_string()),
+            };
+            (text, CONTENT_WIDTH - 48.)
         } else {
-            format!("{} {}", l.update_ready_prefix, banner.tag)
+            (format!("{} {}", l.update_ready_prefix, banner.tag), 160.)
         };
         let msg_lbl = single_label(
             &outer,
             &msg,
-            rect(PANEL_PAD + 34., top_y + 11., 160., 16.),
+            rect(PANEL_PAD + 34., top_y + 11., msg_w, 16.),
             11.,
             true,
             false,

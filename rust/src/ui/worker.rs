@@ -2,13 +2,14 @@
 use super::contracts::*;
 use serde_json::{Value, json};
 use std::{
+    fs,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Debug)]
@@ -164,6 +165,7 @@ pub enum Request {
     CheckUpdates {
         manual: bool,
     },
+    WakeCheckUpdates,
     InstallUpdate,
     DismissUpdate(String),
     SetAutoCheckUpdates(bool),
@@ -781,6 +783,30 @@ async fn jobs(paths: &Paths, client: &reqwest::Client) -> Result<Vec<DownloadJob
     jobs.reverse();
     Ok(jobs)
 }
+fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn progress_text(prog: &crate::control::update::UpdateProgress) -> Option<String> {
+    use crate::control::update::UpdateStage;
+    let tag = prog.target_tag.as_deref().unwrap_or("");
+    let s = match prog.stage {
+        UpdateStage::Checking => "Checking release…".to_string(),
+        UpdateStage::Downloading => {
+            if tag.is_empty() {
+                "Downloading update…".to_string()
+            } else {
+                format!("Downloading {tag}…")
+            }
+        }
+        UpdateStage::Verifying => "Verifying SHA-256…".to_string(),
+        UpdateStage::Installing => "Installing update…".to_string(),
+        UpdateStage::VerifyingHealth => "Starting updated engine…".to_string(),
+        UpdateStage::Idle | UpdateStage::Done | UpdateStage::Failed => return None,
+    };
+    Some(s)
+}
+
 fn emit_update_state(
     state_dir: &std::path::Path,
     events: &mpsc::Sender<Event>,
@@ -788,13 +814,18 @@ fn emit_update_state(
     manual_note: Option<String>,
 ) {
     let st = crate::control::update::load_state(state_dir);
+    let prog = crate::control::update::load_progress(state_dir);
+    let active_installing = installing || prog.stage.is_active();
+    let progress_label = progress_text(&prog);
     let current = env!("CARGO_PKG_VERSION");
     let menubar_dot = crate::control::update::cached_available_update_for(&st, current, true);
     let banner = crate::control::update::cached_available_update_for(&st, current, false).map(
         |(tag, html_url)| UpdateBanner {
             tag,
             html_url,
-            installing,
+            installing: active_installing,
+            stage: prog.stage,
+            progress_label,
         },
     );
     let _ = events.send(Event::UpdateState {
@@ -858,6 +889,11 @@ pub fn start(paths: Paths) -> Worker {
                 let mut last_update_gate = Instant::now() - Duration::from_secs(600);
                 let update_in_flight = Arc::new(AtomicBool::new(false));
                 let install_in_progress = Arc::new(AtomicBool::new(false));
+                let wake_pending = Arc::new(AtomicBool::new(false));
+                let check_file = crate::control::update::state_path(&paths.state);
+                let prog_file = crate::control::update::progress_path(&paths.state);
+                let mut last_check_mtime = file_mtime(&check_file);
+                let mut last_prog_mtime = file_mtime(&prog_file);
                 emit_update_state(&paths.state, &events, false, None);
                 while let Ok(first) = requests.recv() {
                     let mut batch = vec![first];
@@ -929,6 +965,20 @@ pub fn start(paths: Paths) -> Worker {
                                     snapshot: Box::new(snapshot),
                                     manual: false,
                                 });
+                                let cur_check_mtime = file_mtime(&check_file);
+                                let cur_prog_mtime = file_mtime(&prog_file);
+                                if cur_check_mtime != last_check_mtime
+                                    || cur_prog_mtime != last_prog_mtime
+                                {
+                                    last_check_mtime = cur_check_mtime;
+                                    last_prog_mtime = cur_prog_mtime;
+                                    emit_update_state(
+                                        &paths.state,
+                                        &events,
+                                        install_in_progress.load(Ordering::SeqCst),
+                                        None,
+                                    );
+                                }
                                 if booted_at.elapsed() >= Duration::from_secs(20)
                                     && last_update_gate.elapsed() >= Duration::from_secs(300)
                                 {
@@ -978,6 +1028,32 @@ pub fn start(paths: Paths) -> Worker {
                                     manual,
                                 );
                             }
+                            Request::WakeCheckUpdates => {
+                                if !wake_pending.swap(true, Ordering::SeqCst) {
+                                    let wake_flag = wake_pending.clone();
+                                    let state_dir = paths.state.clone();
+                                    let ev_tx = events.clone();
+                                    let in_flight = update_in_flight.clone();
+                                    let inst_flag = install_in_progress.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_secs(8)).await;
+                                        wake_flag.store(false, Ordering::SeqCst);
+                                        let st = crate::control::update::load_state(&state_dir);
+                                        if crate::control::update::should_check_now(
+                                            &st,
+                                            crate::control::update::now_secs(),
+                                        ) {
+                                            spawn_update_check(
+                                                state_dir,
+                                                ev_tx,
+                                                in_flight,
+                                                inst_flag,
+                                                false,
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                             Request::InstallUpdate => {
                                 if !install_in_progress.swap(true, Ordering::SeqCst) {
                                     emit_update_state(&paths.state, &events, true, None);
@@ -999,9 +1075,50 @@ pub fn start(paths: Paths) -> Worker {
                                                     "SmartLB",
                                                     "Installing update in the background…",
                                                 );
-                                                tokio::time::sleep(Duration::from_secs(120)).await;
-                                                flag.store(false, Ordering::SeqCst);
-                                                emit_update_state(&state_dir, &ev_tx, false, None);
+                                                let mut prev_stage = None;
+                                                let mut finished = false;
+                                                for _ in 0..180 {
+                                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                                    let prog = crate::control::update::load_progress(
+                                                        &state_dir,
+                                                    );
+                                                    let cur = (prog.stage, prog.detail.clone());
+                                                    if !prog.stage.is_active() {
+                                                        use crate::control::update::UpdateStage;
+                                                        flag.store(false, Ordering::SeqCst);
+                                                        let note = if prog.stage == UpdateStage::Failed {
+                                                            prog.detail.as_deref().map(|d| format!("Update failed: {d}"))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        emit_update_state(
+                                                            &state_dir,
+                                                            &ev_tx,
+                                                            false,
+                                                            note,
+                                                        );
+                                                        finished = true;
+                                                        break;
+                                                    }
+                                                    if prev_stage.as_ref() != Some(&cur) {
+                                                        prev_stage = Some(cur);
+                                                        emit_update_state(
+                                                            &state_dir,
+                                                            &ev_tx,
+                                                            true,
+                                                            None,
+                                                        );
+                                                    }
+                                                }
+                                                if !finished {
+                                                    flag.store(false, Ordering::SeqCst);
+                                                    emit_update_state(
+                                                        &state_dir,
+                                                        &ev_tx,
+                                                        false,
+                                                        None,
+                                                    );
+                                                }
                                             }
                                             Err(err) => {
                                                 flag.store(false, Ordering::SeqCst);

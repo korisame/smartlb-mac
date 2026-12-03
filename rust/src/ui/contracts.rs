@@ -113,6 +113,8 @@ pub struct UpdateBanner {
     pub tag: String,
     pub html_url: String,
     pub installing: bool,
+    pub stage: crate::control::update::UpdateStage,
+    pub progress_label: Option<String>,
 }
 impl IfaceStatus {
     pub fn port(&self) -> &str {

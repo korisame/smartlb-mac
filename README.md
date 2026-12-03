@@ -161,9 +161,9 @@ smartlb-dl https://example.com/file.iso --out ~/Downloads/file.iso
 
 ### Auto-Updates & Notifications
 
-SmartLB checks GitHub Releases (`korisame/smartlb-mac`) once every 24 hours (plus once on Mac wake if overdue, using zero idle polling).
-- When a newer release exists, a crisp **blue/emerald update dot (`•`)** appears on the menu bar icon, an optional macOS notification is delivered once per version tag, and an `Install` pill appears inside the popover.
-- Prefer terminal control? Run `smartlbctl update` (uses Homebrew automatically if installed via `brew`, or downloads and verifies the `checksums-sha256.txt` release archive otherwise).
+SmartLB checks GitHub Releases (`korisame/smartlb-mac`) once every 24 hours using conditional `ETag` (`304 Not Modified`) polling (plus an 8-second settled check on Mac wake and a low-energy 6-hour timer for always-on machines).
+- When a newer release exists, an **update dot (`•`)** appears on the menu bar icon, an optional macOS notification is delivered once per version tag, and an `Install` pill appears inside the popover showing live download, SHA-256 verification, install, and health-check stages.
+- Prefer terminal control? Run `smartlbctl update` (upgrades automatically via Homebrew when managed by `brew`, or streams and verifies `checksums-sha256.txt` releases with pre-flight quarantine clearing, automatic rollback on error, and diagnostics in `~/Library/Logs/smartlb/smartlb-update.log`).
 - Disable daily background checks anytime in `Settings > Check for updates daily` or uninstall cleanly with `uninstall.sh`.
 
 ### Optional Privileged Route Helper

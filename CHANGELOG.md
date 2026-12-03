@@ -2,6 +2,12 @@
 
 All notable changes to SmartLB are documented in this file.
 
+## [4.1.1] - 2026-12-03
+
+### Improved
+- **Hardened GitHub Auto-Updater**: Conditional `ETag` (`If-None-Match` / `304 Not Modified`) polling avoids GitHub API rate-limit consumption during daily and wake checks; streaming archive downloads verify `SHA-256` incrementally in constant memory, pre-flight bundle validation strips Gatekeeper quarantine and verifies binaries before unloading services, failed upgrades roll back automatically to the previous working binaries/app, and post-upgrade `/healthz` checks confirm daemon recovery.
+- **Live UI Progress & Persistent Wake/Daily Scheduling**: Structured stage progress (`Checking`, `Downloading`, `Verifying`, `Installing`, `Starting engine`) streams cleanly from `smartlbctl update` into the AppKit banner via zero-polling `mtime` observation, paired with an 8-second post-wake network settle delay, a low-energy 6-hour periodic timer for always-on Macs, and a size-rotated `~/Library/Logs/smartlb/smartlb-update.log`.
+
 ## [4.1.0] - 2026-12-03
 
 ### Added
