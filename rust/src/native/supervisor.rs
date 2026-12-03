@@ -15,6 +15,7 @@ pub struct Link {
     pub name: String,
     pub epoch: u64,
     pub score: f64,
+    pub ipv4: String,
     pub ipv4_proof_age_ms: i64,
     pub ipv4_health: String,
     pub ipv4_probe_error: String,
@@ -28,29 +29,41 @@ pub struct Snapshot {
     pub pid: u32,
     pub ifaces: Vec<Link>,
 }
+fn has_routable_ipv4(ip: &str) -> bool {
+    ip.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|v4| !v4.is_unspecified() && !v4.is_link_local())
+}
 pub fn route_paths(snapshot: &Snapshot) -> Vec<RoutePath> {
     snapshot
         .ifaces
         .iter()
-        .map(|l| RoutePath {
-            device: l.name.clone(),
-            epoch: l.epoch,
-            score: l.score,
-            tether: l.cellular,
-            verified: l.ipv4_health == "active"
-                && (0..=15000).contains(&l.ipv4_proof_age_ms)
-                && !l.quarantined,
-            provisional_fallback: l.ipv4_health == "active"
-                && (0..=10000).contains(&l.ipv4_proof_age_ms)
-                && !l.quarantined,
-            // One failed authenticated round is a provisional warning,
-            // not quarantine. A verified alternative may be preferred for
-            // new native traffic while this path is independently checked.
-            provisional_failure: l.ipv4_health == "suspect" && !l.ipv4_probe_error.is_empty(),
-            unusable: l.quarantined
-                || ["quarantined", "down", "unavailable", "stale"]
-                    .contains(&l.ipv4_health.as_str())
-                || l.ipv4_proof_age_ms > HEALTH_PROOF_FRESHNESS.as_millis() as i64,
+        .map(|l| {
+            let routable_ipv4 = has_routable_ipv4(&l.ipv4);
+            RoutePath {
+                device: l.name.clone(),
+                epoch: l.epoch,
+                score: l.score,
+                tether: l.cellular,
+                verified: routable_ipv4
+                    && l.ipv4_health == "active"
+                    && (0..=15000).contains(&l.ipv4_proof_age_ms)
+                    && !l.quarantined,
+                provisional_fallback: routable_ipv4
+                    && l.ipv4_health == "active"
+                    && (0..=10000).contains(&l.ipv4_proof_age_ms)
+                    && !l.quarantined,
+                // One failed authenticated round is a provisional warning,
+                // not quarantine. A verified alternative may be preferred for
+                // new native traffic while this path is independently checked.
+                provisional_failure: routable_ipv4
+                    && l.ipv4_health == "suspect"
+                    && !l.ipv4_probe_error.is_empty(),
+                unusable: routable_ipv4
+                    && (l.quarantined
+                        || ["quarantined", "down", "unavailable", "stale"]
+                            .contains(&l.ipv4_health.as_str())
+                        || l.ipv4_proof_age_ms > HEALTH_PROOF_FRESHNESS.as_millis() as i64),
+            }
         })
         .collect()
 }
@@ -65,7 +78,7 @@ fn publish(dir: &std::path::Path, status: RouteGuardStatus) {
         status,
         observed_unix: util::unix_seconds(),
     }) {
-        let _ = util::atomic_write(&dir.join("native-route-status.json"), &data);
+        let _ = util::atomic_write_no_sync(&dir.join("native-route-status.json"), &data);
     }
 }
 async fn fetch_snapshot(client: &reqwest::Client, endpoint: &str) -> io::Result<Snapshot> {
@@ -124,7 +137,7 @@ pub async fn run_with_stop(
     // An explicitly numeric loopback HTTP API never uses TLS. Avoid loading
     // Keychain roots there; HTTPS endpoints retain normal certificate checks.
     if local_http {
-        builder = builder.tls_built_in_native_certs(false);
+        builder = builder.tls_built_in_root_certs(false);
     }
     let client = crate::platform::build_http_client(builder).await?;
     let mut guard = if apply {
@@ -139,6 +152,7 @@ pub async fn run_with_stop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
     let mut next_maintenance = tokio::time::Instant::now();
+    let mut status_failures: u8 = 0;
     loop {
         tokio::select! {_=stop.cancelled()=>break,_=ticker.tick()=>{}}
         // SAFETY: signal zero only checks process existence/permission and
@@ -148,19 +162,25 @@ pub async fn run_with_stop(
         }
         let snapshot = tokio::select! {_=stop.cancelled()=>break,result=fetch_snapshot(&client,endpoint)=>result};
         let snapshot = match snapshot {
-            Ok(s) if admitted(&s, parent) => s,
+            Ok(s) if admitted(&s, parent) => {
+                status_failures = 0;
+                s
+            }
             _ => {
-                if let Some(g) = guard.as_mut() {
-                    let _ = g.close().await;
+                status_failures = status_failures.saturating_add(1);
+                if status_failures >= 3 {
+                    if let Some(g) = guard.as_mut() {
+                        let _ = g.close().await;
+                    }
+                    publish(
+                        &dir,
+                        RouteGuardStatus {
+                            enabled: apply,
+                            reason: "engine_unavailable".into(),
+                            ..Default::default()
+                        },
+                    );
                 }
-                publish(
-                    &dir,
-                    RouteGuardStatus {
-                        enabled: apply,
-                        reason: "engine_unavailable".into(),
-                        ..Default::default()
-                    },
-                );
                 continue;
             }
         };
@@ -209,18 +229,21 @@ mod tests {
             ifaces: vec![
                 Link {
                     name: "wifi".into(),
+                    ipv4: "192.0.2.1".into(),
                     ipv4_health: "active".into(),
                     ipv4_proof_age_ms: 1000,
                     ..Default::default()
                 },
                 Link {
                     name: "stale".into(),
+                    ipv4: "192.0.2.2".into(),
                     ipv4_health: "active".into(),
                     ipv4_proof_age_ms: 21000,
                     ..Default::default()
                 },
                 Link {
                     name: "probing".into(),
+                    ipv4: "192.0.2.3".into(),
                     ipv4_health: "probing".into(),
                     ipv4_proof_age_ms: -1,
                     ..Default::default()
@@ -241,6 +264,7 @@ mod tests {
                 let path = route_paths(&Snapshot {
                     ifaces: vec![Link {
                         name: "wifi".into(),
+                        ipv4: "192.0.2.1".into(),
                         ipv4_health: phase.into(),
                         ipv4_proof_age_ms: age,
                         ..Default::default()
@@ -267,6 +291,7 @@ mod tests {
         for phase in ["quarantined", "down", "unavailable", "stale"] {
             let path = route_paths(&Snapshot {
                 ifaces: vec![Link {
+                    ipv4: "192.0.2.1".into(),
                     ipv4_health: phase.into(),
                     ipv4_proof_age_ms: 1000,
                     ..Default::default()
@@ -279,6 +304,7 @@ mod tests {
         }
         let path = route_paths(&Snapshot {
             ifaces: vec![Link {
+                ipv4: "192.0.2.1".into(),
                 ipv4_health: "active".into(),
                 ipv4_proof_age_ms: 1000,
                 quarantined: true,
@@ -301,6 +327,7 @@ mod tests {
         ] {
             let path = route_paths(&Snapshot {
                 ifaces: vec![Link {
+                    ipv4: "192.0.2.1".into(),
                     ipv4_health: phase.into(),
                     ipv4_probe_error: error.into(),
                     ipv4_proof_age_ms: 1000,
@@ -329,6 +356,7 @@ mod tests {
         ] {
             let path = route_paths(&Snapshot {
                 ifaces: vec![Link {
+                    ipv4: "192.0.2.1".into(),
                     ipv4_health: phase.into(),
                     ipv4_proof_age_ms: age,
                     ..Default::default()
@@ -341,6 +369,27 @@ mod tests {
                 path.provisional_fallback, expected,
                 "phase={phase}, age={age}"
             );
+        }
+    }
+    #[test]
+    fn ipv6_only_or_link_local_nics_are_never_marked_unusable_in_route_plan() {
+        for ipv4 in ["", "0.0.0.0", "169.254.12.34"] {
+            let path = route_paths(&Snapshot {
+                ifaces: vec![Link {
+                    name: "en9".into(),
+                    ipv4: ipv4.into(),
+                    ipv4_health: "unavailable".into(),
+                    ipv4_proof_age_ms: 90000,
+                    quarantined: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .pop()
+            .unwrap();
+            assert!(!path.unusable, "ipv4={ipv4}");
+            assert!(!path.verified, "ipv4={ipv4}");
+            assert!(!path.provisional_failure, "ipv4={ipv4}");
         }
     }
     #[test]
@@ -392,6 +441,82 @@ mod tests {
             .unwrap();
             assert_eq!(status["reason"], "read_only");
             assert_eq!(status["enabled"], false);
+            stop.cancel();
+        };
+        let (result, _) = tokio::join!(task, check);
+        result.unwrap();
+        fixture.abort();
+    }
+    #[tokio::test]
+    async fn three_consecutive_status_failures_required_before_engine_unavailable() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let d = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let reqs = count.clone();
+        let fixture = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let n = reqs.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    if n == 0 {
+                        let body = b"{\"engine\":\"rust\",\"pid\":1,\"ifaces\":[]}";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        let stop = CancellationToken::new();
+        let dir = d.path().to_owned();
+        let endpoint = format!("http://{addr}/status");
+        let task = run_with_stop(&endpoint, dir.clone(), 0, false, stop.clone());
+        let check = async {
+            let status_path = dir.join("native-route-status.json");
+            let wait_for = |target: &str| {
+                let target = target.to_string();
+                let status_path = status_path.clone();
+                async move {
+                    for _ in 0..80 {
+                        if let Ok(bytes) = std::fs::read(&status_path)
+                            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            && val["reason"] == target
+                        {
+                            return val;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    panic!("did not observe reason={target}");
+                }
+            };
+            wait_for("read_only").await;
+            // After tick 2 & tick 3 (2 failures), reason must still be read_only (< 3 failures).
+            while count.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mid: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+            assert_eq!(mid["reason"], "read_only");
+            // On >= 3 consecutive failures, engine_unavailable is published.
+            wait_for("engine_unavailable").await;
             stop.cancel();
         };
         let (result, _) = tokio::join!(task, check);

@@ -152,15 +152,28 @@ fn process_name(pid: i32) -> Option<String> {
     // SAFETY: the buffer is writable and remains live for the call. proc_name
     // copies the process's BSD name and does not retain the pointer.
     let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
-    // proc_name's BSD name is at most 31 bytes; a maximum-length name may be
-    // truncated relative to lsof +c0, so use lsof in that case.
-    if !(1..31).contains(&len) {
-        return None;
-    }
-    let name = std::str::from_utf8(&name[..len as usize])
-        .ok()?
-        .to_lowercase();
-    (!name.starts_with("smartlbd")).then_some(name)
+    let resolved = if (1..31).contains(&len) {
+        std::str::from_utf8(&name[..len as usize])
+            .ok()?
+            .to_lowercase()
+    } else {
+        // proc_name's BSD name is capped at 31 bytes; fall back to proc_pidpath
+        // basename before resorting to external lsof.
+        let mut path_buf = [0u8; 4096];
+        // SAFETY: path_buf owns 4096 writable bytes (`PROC_PIDPATHINFO_MAXSIZE`
+        // on macOS) and does not outlive this synchronous libc call.
+        let path_len =
+            unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
+        if path_len <= 0 {
+            return None;
+        }
+        let full_path = std::str::from_utf8(&path_buf[..path_len as usize]).ok()?;
+        std::path::Path::new(full_path)
+            .file_name()?
+            .to_str()?
+            .to_lowercase()
+    };
+    (!resolved.starts_with("smartlbd")).then_some(resolved)
 }
 
 fn verified(candidates: HashMap<Flow, Candidate>) -> HashMap<Flow, String> {

@@ -4,9 +4,9 @@ L'aggiornamento conserva i tre wrapper nativi già registrati in Launch Services
 
 | Nome macOS | Label launchd | Eseguibile effettivo | Log |
 |---|---|---|---|
-| SmartLB - Motore rete | com.shaun.smartlbd | `bin/smartlbd` (Rust) | `/tmp/smartlbd.err.log` |
+| SmartLB - Motore rete | com.shaun.smartlbd | `bin/smartlbd` (Rust) | `~/Library/Logs/smartlb/smartlbd.err.log` |
 | SmartLB - Protezione connessione | com.shaun.smartlb-guard | `bin/smartlb-guard` | `~/Library/Logs/smartlb/smartlb-guard.log` |
-| SmartLB - Barra menu | com.shaun.smartlb-menubar | `SmartLB.app/Contents/MacOS/SmartLB` | `/tmp/smartlb-menubar.log` |
+| SmartLB - Barra menu | com.shaun.smartlb-menubar | `SmartLB.app/Contents/MacOS/SmartLB` | `~/Library/Logs/smartlb/smartlb-menubar.log` |
 
 Percorso di installazione di esempio: `$HOME/ClaudeCode/smartlb-mac`. I wrapper associati si trovano in `~/Applications/Automazioni/SmartLB - <funzione>.app`. Il supervisor `bin/smartlb-native-supervisor` è un figlio del motore, possiede soltanto la lease di protezione route e condivide il log del motore; non ha un LaunchAgent indipendente. Il preesistente helper privilegiato `com.shaun.smartlb-route-helper` resta invariato.
 

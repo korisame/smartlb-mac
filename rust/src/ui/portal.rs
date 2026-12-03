@@ -248,12 +248,25 @@ impl Portal {
         format!("{:x}", Sha256::digest(s.as_bytes()))
     }
     fn save_attempts(&self) {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(data) = serde_json::to_vec(&self.attempts) {
-            let temp = self.attempt_path.with_extension("json.tmp");
-            if std::fs::write(&temp, data).is_ok() {
-                let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
-                let _ = std::fs::rename(temp, &self.attempt_path);
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(data) = serde_json::to_vec(&self.attempts)
+            && let Some(parent) = self.attempt_path.parent()
+        {
+            let temp = parent.join(format!(".portal-attempts-{}.tmp", uuid::Uuid::new_v4()));
+            let write = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp)?;
+                file.write_all(&data)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temp, &self.attempt_path)
+            })();
+            if write.is_err() {
+                let _ = std::fs::remove_file(&temp);
             }
         }
     }
@@ -601,6 +614,7 @@ impl Portal {
                     return;
                 };
                 let Some(signature) = value.get("actionSignature").and_then(Value::as_str) else {
+                    self.needs_manual("Portale non compatibile: premi Login Wi-Fi");
                     return;
                 };
                 if !self.signatures.insert(signature.into()) {

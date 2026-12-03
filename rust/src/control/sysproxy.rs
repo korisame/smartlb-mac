@@ -1,11 +1,10 @@
 //! macOS primitives are private to the proxy authority; diagnostics are read-only.
 use super::proxyctl::{Applier, ApplyFuture, Operation};
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt;
 const NS: &str = "/usr/sbin/networksetup";
 const ROUTE: &str = "/sbin/route";
-const SCUTIL: &str = "/usr/sbin/scutil";
-const BYPASS: [&str; 7] = [
+const BYPASS: [&str; 8] = [
     "*.local",
     "localhost",
     "10.0.0.0/8",
@@ -13,6 +12,7 @@ const BYPASS: [&str; 7] = [
     "192.168.0.0/16",
     "169.254.0.0/16",
     "127.0.0.0/8",
+    "100.64.0.0/10",
 ];
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 trait Runner: Send + Sync {
@@ -58,6 +58,14 @@ impl Runner for RealRunner {
             };
             // Child::kill awaits process reaping: no physical mutation can
             // survive this return and overlap the authority's next command.
+            let s = match status {
+                Err(e) => {
+                    read_out.abort();
+                    read_err.abort();
+                    return Err(format!("{path} {args:?}: {e}"));
+                }
+                Ok(s) => s,
+            };
             let stdout = read_out
                 .await
                 .map_err(|e| e.to_string())?
@@ -66,13 +74,13 @@ impl Runner for RealRunner {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            match status {
-                Err(e) => Err(format!("{path} {args:?}: {e}")),
-                Ok(s) if !s.success() => Err(format!(
+            if !s.success() {
+                Err(format!(
                     "{path} {args:?}: {s} ({})",
                     String::from_utf8_lossy(&stderr).trim()
-                )),
-                Ok(_) => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+                ))
+            } else {
+                Ok(String::from_utf8_lossy(&stdout).into_owned())
             }
         })
     }
@@ -87,54 +95,73 @@ impl Default for SysApplier {
         }
     }
 }
+fn is_non_physical_service(service: &crate::native::netcfg::Service) -> bool {
+    let dev = &service.device;
+    if dev.is_empty()
+        || [
+            "utun", "ppp", "ipsec", "lo", "gif", "stf", "awdl", "llw", "feth", "vmenet", "vmnet",
+            "vboxnet", "bridge", "pktap", "iptap",
+        ]
+        .iter()
+        .any(|p| dev.starts_with(p))
+    {
+        return true;
+    }
+    let hay = format!("{} {}", service.name, service.port).to_ascii_lowercase();
+    [
+        "tailscale",
+        "speedify",
+        "connectify",
+        "wireguard",
+        "vpn",
+        "ipsec",
+        "l2tp",
+        "ikev2",
+        "ppp",
+        "network-extension",
+    ]
+    .iter()
+    .any(|kw| hay.contains(kw))
+}
+fn parse_physical_services(order_output: &str, active_device: &str) -> Vec<String> {
+    let parsed = crate::native::netcfg::parse_order(order_output);
+    let mut active_name = String::new();
+    let mut services = Vec::new();
+    for s in parsed {
+        if s.disabled || is_non_physical_service(&s) {
+            continue;
+        }
+        if !active_device.is_empty() && s.device == active_device {
+            active_name = s.name.clone();
+        }
+        if !services.iter().any(|existing| existing == &s.name) {
+            services.push(s.name);
+        }
+    }
+    prioritize(&mut services, &active_name);
+    services
+}
 impl SysApplier {
     async fn run(&self, ctx: &Operation, path: &str, args: &[&str]) -> Result<String, String> {
         ctx.check()?;
         self.runner.run(ctx, path, args).await
     }
-    async fn services(&self, ctx: &Operation) -> Result<Vec<String>, String> {
-        Ok(self
-            .run(ctx, NS, &["-listallnetworkservices"])
-            .await?
-            .lines()
-            .skip(1)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('*'))
-            .map(str::to_owned)
-            .collect())
-    }
-    async fn active(&self, ctx: &Operation) -> String {
+    async fn active_device(&self, ctx: &Operation) -> String {
         let Ok(route) = self.run(ctx, ROUTE, &["-n", "get", "default"]).await else {
             return String::new();
         };
-        let Some(device) = route.lines().find_map(|l| {
-            let f: Vec<_> = l.split_whitespace().collect();
-            (f.len() == 2 && f[0] == "interface:").then(|| f[1])
-        }) else {
-            return String::new();
-        };
-        let Ok(order) = self.run(ctx, NS, &["-listnetworkserviceorder"]).await else {
-            return String::new();
-        };
-        let mut service = "";
-        for line in order.lines().map(str::trim) {
-            if line.starts_with('(') && !line.starts_with("(Hardware Port:") {
-                if let Some((_, v)) = line.split_once(") ") {
-                    service = v.trim();
-                }
-                continue;
-            }
-            if !service.is_empty() && line.contains(&format!("Device: {device})")) {
-                return service.trim_start_matches('*').into();
-            }
-        }
-        String::new()
+        route
+            .lines()
+            .find_map(|l| {
+                let f: Vec<_> = l.split_whitespace().collect();
+                (f.len() == 2 && f[0] == "interface:").then(|| f[1].to_owned())
+            })
+            .unwrap_or_default()
     }
     async fn ordered_services(&self, ctx: &Operation) -> Result<Vec<String>, String> {
-        let mut services = self.services(ctx).await?;
-        let active = self.active(ctx).await;
-        prioritize(&mut services, &active);
-        Ok(services)
+        let order = self.run(ctx, NS, &["-listnetworkserviceorder"]).await?;
+        let active = self.active_device(ctx).await;
+        Ok(parse_physical_services(&order, &active))
     }
     async fn settings(&self, ctx: &Operation, getter: &str, svc: &str) -> Option<Settings> {
         parse_settings(&self.run(ctx, NS, &[getter, svc]).await.ok()?)
@@ -200,11 +227,18 @@ impl SysApplier {
         let mut failures = vec![];
         // Restore every SOCKS path before spending budget on accessory cleanup.
         for svc in services {
+            ctx.check()?;
+            if let Some(s) = self.settings(ctx, "-getsocksfirewallproxy", &svc).await
+                && !s.enabled
+            {
+                continue;
+            }
             match self
                 .run(ctx, NS, &["-setsocksfirewallproxystate", &svc, "off"])
                 .await
             {
                 Ok(_) => modified.push(svc),
+                Err(e) if e.contains("is not a recognized network service") => {}
                 Err(e) => failures.push(format!("disable SOCKS on {svc:?}: {e}")),
             }
         }
@@ -237,18 +271,22 @@ impl Applier for SysApplier {
         Box::pin(async move {
             let services = self.disable_socks(ctx).await?;
             for service in &services {
-                for flag in [
-                    "-setftpproxystate",
-                    "-setstreamingproxystate",
-                    "-setgopherproxystate",
-                    "-setautoproxystate",
-                    "-setproxyautodiscovery",
-                ] {
+                for flag in ["-setautoproxystate", "-setproxyautodiscovery"] {
                     let _ = self.run(ctx, NS, &[flag, service, "off"]).await;
                 }
             }
             Ok(services)
         })
+    }
+    fn is_enabled(&self) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            mac_proxy::smartlb_socks_enabled().ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
 }
 #[derive(Debug)]
@@ -321,29 +359,157 @@ fn merge_bypass_domains(raw: &str, required: &[&str]) -> Option<Vec<String>> {
     Some(domains)
 }
 fn bypass_matches(raw: &str, domains: &[String]) -> bool {
+    let trimmed = raw.trim();
     !domains.is_empty()
-        && !raw.trim().is_empty()
-        && raw
+        && !trimmed.is_empty()
+        && trimmed
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .eq(domains.iter().map(String::as_str))
-        && raw.lines().all(|l| l.split_whitespace().count() == 1)
+        && trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .all(|l| l.split_whitespace().count() == 1)
 }
 fn prioritize(services: &mut [String], active: &str) {
     if let Some(i) = services.iter().position(|s| s == active) {
         services[..=i].rotate_right(1);
     }
 }
-pub async fn any_socks_enabled() -> bool {
-    SysApplier::default()
-        .run(
-            &Operation::new(Duration::from_secs(5)),
-            SCUTIL,
-            &["--proxy"],
-        )
-        .await
-        .is_ok_and(|s| s.contains("SOCKSEnable : 1"))
+#[cfg(target_os = "macos")]
+mod mac_proxy {
+    use std::{
+        ffi::{CStr, c_char, c_int, c_void},
+        io, ptr,
+    };
+    type CFTypeRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFTypeID = usize;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_SC_STATUS_OK: c_int = 0;
+    const K_SC_STATUS_NO_KEY: c_int = 1004;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryGetValueIfPresent(
+            the_dict: CFDictionaryRef,
+            key: *const c_void,
+            value: *mut *const c_void,
+        ) -> u8;
+    }
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyProxies(store: CFTypeRef) -> CFDictionaryRef;
+        fn SCError() -> c_int;
+        static kSCPropNetProxiesSOCKSEnable: CFStringRef;
+        static kSCPropNetProxiesSOCKSProxy: CFStringRef;
+        static kSCPropNetProxiesSOCKSPort: CFStringRef;
+    }
+    unsafe fn dict_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
+        let mut raw: *const c_void = ptr::null();
+        if unsafe { CFDictionaryGetValueIfPresent(dict, key, &mut raw) } == 0 || raw.is_null() {
+            return None;
+        }
+        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut value: i32 = 0;
+        if unsafe {
+            CFNumberGetValue(
+                raw,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&mut value as *mut i32).cast::<c_void>(),
+            )
+        } != 0
+        {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    unsafe fn dict_string(dict: CFDictionaryRef, key: CFStringRef) -> Option<String> {
+        let mut raw: *const c_void = ptr::null();
+        if unsafe { CFDictionaryGetValueIfPresent(dict, key, &mut raw) } == 0 || raw.is_null() {
+            return None;
+        }
+        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0i8; 256];
+        if unsafe {
+            CFStringGetCString(
+                raw,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        } != 0
+        {
+            Some(
+                unsafe { CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        }
+    }
+    pub fn smartlb_socks_enabled() -> io::Result<bool> {
+        // SAFETY: NULL creates a temporary SCDynamicStore session and returns a
+        // retained CFDictionaryRef (or NULL with SCError set). Release frees it.
+        let dict = unsafe { SCDynamicStoreCopyProxies(ptr::null()) };
+        if dict.is_null() {
+            let code = unsafe { SCError() };
+            return match code {
+                K_SC_STATUS_OK | K_SC_STATUS_NO_KEY => Ok(false),
+                _ => Err(io::Error::other(format!(
+                    "SCDynamicStoreCopyProxies failed (SCError={code})"
+                ))),
+            };
+        }
+        struct Release(CFTypeRef);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: dict was returned retained by SCDynamicStoreCopyProxies.
+                    unsafe { CFRelease(self.0) };
+                }
+            }
+        }
+        let _guard = Release(dict);
+        if unsafe { dict_i32(dict, kSCPropNetProxiesSOCKSEnable) } != Some(1) {
+            return Ok(false);
+        }
+        let host = unsafe { dict_string(dict, kSCPropNetProxiesSOCKSProxy) };
+        let port = unsafe { dict_i32(dict, kSCPropNetProxiesSOCKSPort) };
+        Ok(host.as_deref() == Some("127.0.0.1") && port == Some(1080))
+    }
+}
+pub async fn any_socks_enabled() -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_proxy::smartlb_socks_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
 }
 pub async fn is_listening(addr: &str) -> bool {
     tokio::time::timeout(
@@ -357,7 +523,7 @@ pub async fn status() -> Result<BTreeMap<String, String>, String> {
     let a = SysApplier::default();
     let ctx = Operation::new(Duration::from_secs(30));
     let mut out = BTreeMap::new();
-    for service in a.services(&ctx).await? {
+    for service in a.ordered_services(&ctx).await? {
         let on = a
             .run(&ctx, NS, &["-getsocksfirewallproxy", &service])
             .await
@@ -403,7 +569,7 @@ mod tests {
                     return Ok(" interface: en7\n".into());
                 }
                 if args.first() == Some(&"-listnetworkserviceorder") {
-                    return Ok("(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) iPhone USB\n(Hardware Port: iPhone USB, Device: en7)\n".into());
+                    return Ok("(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) Ethernet\n(Hardware Port: Ethernet, Device: en8)\n(3) iPhone USB\n(Hardware Port: iPhone USB, Device: en7)\n(4) Tailscale\n(Hardware Port: io.tailscale.ipn.macos.network-extension, Device: )\n(5) Speedify\n(Hardware Port: com.connectify.Speedify, Device: )\n(*) Disabled\n(Hardware Port: USB, Device: en9)\n".into());
                 }
                 if args.first() == Some(&"-getproxybypassdomains") {
                     return Ok(self.bypass_raw.into());
@@ -442,7 +608,7 @@ mod tests {
             fail_service: fail.map(str::to_owned),
             fail_flag: None,
             cancel_at,
-            bypass_raw: "*.local\nlocalhost\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\n127.0.0.0/8\n",
+            bypass_raw: "*.local\nlocalhost\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\n127.0.0.0/8\n100.64.0.0/10\n",
         });
         (SysApplier { runner: f.clone() }, f)
     }
@@ -463,6 +629,10 @@ mod tests {
         }
         let expected: Vec<String> = BYPASS.iter().map(|s| (*s).into()).collect();
         assert!(bypass_matches(&expected.join("\n"), &expected));
+        assert!(bypass_matches(
+            &format!("{}\n\n", expected.join("\n")),
+            &expected
+        ));
         assert!(!bypass_matches("", &expected));
         assert_eq!(
             merge_bypass_domains("custom.example\n*.local\n", &BYPASS),
@@ -475,7 +645,8 @@ mod tests {
                     "172.16.0.0/12",
                     "192.168.0.0/16",
                     "169.254.0.0/16",
-                    "127.0.0.0/8"
+                    "127.0.0.0/8",
+                    "100.64.0.0/10"
                 ]
                 .into_iter()
                 .map(str::to_owned)
@@ -576,6 +747,7 @@ mod tests {
                 "192.168.0.0/16",
                 "169.254.0.0/16",
                 "127.0.0.0/8",
+                "100.64.0.0/10",
             ]
         );
     }
@@ -688,6 +860,32 @@ mod tests {
         let start = Instant::now();
         assert!(RealRunner.run(&ctx, "/bin/sleep", &["5"]).await.is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    #[tokio::test]
+    async fn excludes_vpn_services_and_emergency_disable_omits_removed_flags() {
+        let (a, f) = fixture(false, None, None);
+        let svcs = a
+            .ordered_services(&Operation::new(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(svcs, vec!["iPhone USB", "Wi-Fi", "Ethernet"]);
+        assert!(!svcs.iter().any(|s| s == "Tailscale" || s == "Speedify"));
+        a.emergency_disable(&Operation::new(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        {
+            let calls = f.calls.lock().unwrap();
+            for deprecated in [
+                "-setftpproxystate",
+                "-setstreamingproxystate",
+                "-setgopherproxystate",
+            ] {
+                assert!(!calls.iter().any(|c| c[0] == deprecated), "{deprecated}");
+            }
+            assert!(calls.iter().any(|c| c[0] == "-setautoproxystate"));
+            assert!(calls.iter().any(|c| c[0] == "-setproxyautodiscovery"));
+        }
+        assert!(any_socks_enabled().await.is_ok());
     }
     use std::time::Instant;
 }

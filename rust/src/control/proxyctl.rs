@@ -25,6 +25,9 @@ pub trait Applier: Send + Sync {
     fn emergency_disable<'a>(&'a self, ctx: &'a Operation) -> ApplyFuture<'a> {
         self.disable(ctx)
     }
+    fn is_enabled(&self) -> Option<bool> {
+        None
+    }
 }
 #[derive(Clone)]
 pub struct Operation {
@@ -243,28 +246,38 @@ impl Drop for FileLock {
         }
     }
 }
-fn lock_try(path: &Path) -> Result<Option<FileLock>, Error> {
+fn open_lock_file(path: &Path) -> Result<File, Error> {
     ensure_dir(path.parent().unwrap_or(Path::new("."))).map_err(failure)?;
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
         .open(path)
-        .map_err(failure)?;
+        .map_err(failure)
+}
+fn try_flock(file: &File) -> Result<bool, Error> {
     // SAFETY: File owns a live descriptor for the complete call. This
     // nonblocking advisory operation neither transfers nor closes ownership.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        Ok(Some(FileLock(file)))
+        Ok(true)
     } else {
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::WouldBlock {
-            Ok(None)
+            Ok(false)
         } else {
             Err(failure(err))
         }
+    }
+}
+fn lock_try(path: &Path) -> Result<Option<FileLock>, Error> {
+    let file = open_lock_file(path)?;
+    if try_flock(&file)? {
+        Ok(Some(FileLock(file)))
+    } else {
+        Ok(None)
     }
 }
 pub fn acquire_singleton(dir: &Path, name: &str) -> Result<FileLock, Error> {
@@ -276,10 +289,11 @@ pub fn acquire_singleton(dir: &Path, name: &str) -> Result<FileLock, Error> {
     })
 }
 async fn acquire_lock(path: &Path, timeout: Duration) -> Result<FileLock, Error> {
+    let file = open_lock_file(path)?;
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(lock) = lock_try(path)? {
-            return Ok(lock);
+        if try_flock(&file)? {
+            return Ok(FileLock(file));
         }
         if Instant::now() >= deadline {
             return Err(Error::new(
@@ -366,10 +380,12 @@ impl Controller {
         result
     }
     fn rearms(&self, s: &State) -> Vec<i64> {
+        let now = self.now();
+        let window = self.opts.rearm_window.as_secs() as i64;
         s.rearms_unix
             .iter()
             .copied()
-            .filter(|ts| *ts >= self.now() - self.opts.rearm_window.as_secs() as i64)
+            .filter(|ts| *ts <= now && *ts >= now.saturating_sub(window))
             .collect()
     }
     fn delay(&self, s: &State) -> f64 {
@@ -383,7 +399,8 @@ impl Controller {
         if s.last_safety_shutdown_unix == 0 || s.proxy == "on" {
             0.
         } else {
-            (self.delay(s) - (self.now() - s.last_safety_shutdown_unix) as f64).max(0.)
+            let elapsed = (self.now() - s.last_safety_shutdown_unix).max(0) as f64;
+            (self.delay(s) - elapsed).max(0.)
         }
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -476,6 +493,15 @@ impl Controller {
                 "proxyctl: cooldown di sicurezza attivo",
             ));
         }
+        if s.proxy == "on"
+            && (req.kind != Kind::Manual || s.preference == "on")
+            && self.opts.applier.is_enabled() == Some(true)
+        {
+            let mut r = Self::receipt(&s);
+            r.applied = true;
+            r.overridden = overridden;
+            return Ok(r);
+        }
         let mut pending = s.clone();
         pending.pending = "enable".into();
         pending.last_reason = req.reason.clone();
@@ -557,7 +583,7 @@ impl Controller {
             }
             self.save(&done)?;
             let mut r = Self::receipt(&done);
-            r.applied = true;
+            r.applied = false;
             r.note = "safety_preempt".into();
             return Err(Error::new(
                 ErrorKind::PreemptedBySafety,
@@ -576,8 +602,11 @@ impl Controller {
             done.preference = "on".into();
         }
         done.rearms_unix = self.rearms(&s);
-        if s.last_safety_shutdown_unix > 0
-            && self.now() - s.last_safety_shutdown_unix < self.opts.rearm_window.as_secs() as i64
+        if s.proxy == "off"
+            && s.last_safety_shutdown_unix > 0
+            && s.last_safety_shutdown_unix >= s.last_transition_unix
+            && (self.now() - s.last_safety_shutdown_unix).max(0)
+                < self.opts.rearm_window.as_secs() as i64
         {
             done.rearms_unix.push(self.now());
         }
@@ -614,17 +643,23 @@ impl Controller {
         self.disable_inner(req, true).await
     }
     async fn disable_inner(&self, req: Request, emergency: bool) -> Result<Transition, Error> {
+        struct IntentCleanup(Option<PathBuf>);
+        impl Drop for IntentCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
         let own_intent = if req.kind == Kind::Safety {
             self.write_intent(&req.reason, req.expect_generation)
         } else {
             None
         };
         let _lock = self.lock().await?;
+        let _own_intent_guard = IntentCleanup(own_intent);
         let (s, consistent) = self.load();
         if req.expect_generation != 0 && consistent && req.expect_generation != s.generation {
-            if let Some(p) = own_intent {
-                let _ = fs::remove_file(p);
-            }
             return Err(
                 Error::new(ErrorKind::StaleGeneration, "proxyctl: decisione stantia")
                     .with_result(Self::receipt(&s)),
@@ -659,20 +694,15 @@ impl Controller {
         };
         if let Err(save_err) = saved {
             return match applied {
-                Ok(services) => {
-                    if let Some(path) = own_intent {
-                        let _ = fs::remove_file(path);
-                    }
-                    Err(failure(format!(
-                        "proxy spento ma stato non registrabile: {save_err}"
-                    ))
-                    .with_result(Transition {
-                        proxy: "off".into(),
-                        generation: s.generation,
-                        services,
-                        ..Transition::default()
-                    }))
-                }
+                Ok(services) => Err(failure(format!(
+                    "proxy spento ma stato non registrabile: {save_err}"
+                ))
+                .with_result(Transition {
+                    proxy: "off".into(),
+                    generation: s.generation,
+                    services,
+                    ..Transition::default()
+                })),
                 Err(e) => Err(failure(format!("{save_err}; {e}")).with_result(Self::receipt(&s))),
             };
         }
@@ -1365,5 +1395,47 @@ mod tests {
         assert_eq!(app.peak.load(Ordering::SeqCst), 1);
         assert_eq!(ctl.snapshot().proxy, "off");
         assert!(ctl.intent_paths().is_empty());
+    }
+    #[tokio::test]
+    async fn backward_clock_future_rearms_normal_re_enable_and_idempotent_enable() {
+        struct IdempotentFake(Fake);
+        impl Applier for IdempotentFake {
+            fn enable<'a>(&'a self, ctx: &'a Operation, h: &'a str, p: u16) -> ApplyFuture<'a> {
+                self.0.enable(ctx, h, p)
+            }
+            fn disable<'a>(&'a self, ctx: &'a Operation) -> ApplyFuture<'a> {
+                self.0.disable(ctx)
+            }
+            fn is_enabled(&self) -> Option<bool> {
+                Some(self.0.on.load(Ordering::SeqCst))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(IdempotentFake(Fake::default()));
+        let now = Arc::new(AtomicI64::new(1_700_000_100));
+        let now_fn = now.clone();
+        let c = Controller::new(Options {
+            dir: dir.path().into(),
+            applier: app.clone(),
+            now: Arc::new(move || now_fn.load(Ordering::SeqCst)),
+            ..Options::default()
+        });
+        c.disable(req(Kind::Safety)).await.unwrap();
+        // Clock jumps backward: retry_after_s must clamp cleanly, never exceed 30s.
+        now.store(1_699_999_000, Ordering::SeqCst);
+        assert_eq!(c.snapshot().seconds_since_safety, 0.);
+        assert_eq!(c.snapshot().retry_after_s, 30.);
+        now.store(1_700_000_140, Ordering::SeqCst);
+        c.enable(req(Kind::Manual)).await.unwrap();
+        assert_eq!(c.snapshot().rearms_in_window, 1);
+        // Idempotent enable while already on and matching OS skips applier.
+        let r = c.enable(req(Kind::Manual)).await.unwrap();
+        assert!(r.applied);
+        assert_eq!(app.0.enables.load(Ordering::SeqCst), 1);
+        // Normal manual off -> on after delay does NOT count as a second safety rearm.
+        now.store(1_700_000_300, Ordering::SeqCst);
+        c.disable(req(Kind::Manual)).await.unwrap();
+        c.enable(req(Kind::Manual)).await.unwrap();
+        assert_eq!(c.snapshot().rearms_in_window, 1);
     }
 }

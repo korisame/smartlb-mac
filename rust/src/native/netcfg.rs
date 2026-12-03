@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,27 +61,6 @@ pub fn parse_order(output: &str) -> Vec<Service> {
     }
     services
 }
-pub fn non_tether_first(services: &[Service]) -> Option<Vec<String>> {
-    let mut normal = Vec::new();
-    let mut tether = Vec::new();
-    let mut misplaced = false;
-    let mut seen = false;
-    for s in services {
-        if s.tether() {
-            seen = true;
-            tether.push(s.name.clone());
-        } else {
-            misplaced |= seen;
-            normal.push(s.name.clone());
-        }
-    }
-    if !misplaced || normal.is_empty() {
-        None
-    } else {
-        normal.extend(tether);
-        Some(normal)
-    }
-}
 pub async fn list() -> io::Result<Vec<Service>> {
     Ok(parse_order(
         &util::command(
@@ -92,18 +71,26 @@ pub async fn list() -> io::Result<Vec<Service>> {
         .await?,
     ))
 }
-pub async fn ensure_non_tether_first() -> io::Result<Option<Vec<String>>> {
-    let order = non_tether_first(&list().await?);
-    if let Some(names) = &order {
-        let args = std::iter::once("-ordernetworkservices")
-            .chain(names.iter().map(String::as_str))
-            .collect::<Vec<_>>();
-        util::command("/usr/sbin/networksetup", &args, Duration::from_secs(3)).await?;
+fn is_iphone_tether(service: &Service, addrs: &[util::Address]) -> bool {
+    let hay = format!("{} {}", service.name, service.port).to_ascii_lowercase();
+    if hay.contains("iphone") {
+        return true;
     }
-    Ok(order)
+    addrs.iter().any(|a| {
+        a.name == service.device
+            && matches!(a.ip, IpAddr::V4(ip) if ip.octets()[0..3] == [172, 20, 10])
+    })
+}
+fn tether_resolvers_for(service: &Service, addrs: &[util::Address]) -> &'static [&'static str] {
+    if is_iphone_tether(service, addrs) {
+        &["1.1.1.1", "8.8.8.8", "172.20.10.1"]
+    } else {
+        &["1.1.1.1", "8.8.8.8"]
+    }
 }
 pub async fn ensure_tether_resolvers() -> io::Result<Vec<String>> {
     let mut changed = Vec::new();
+    let addrs = util::addresses().unwrap_or_default();
     for service in list().await? {
         if !service.tether() || service.disabled {
             continue;
@@ -115,27 +102,18 @@ pub async fn ensure_tether_resolvers() -> io::Result<Vec<String>> {
         )
         .await
             && out.contains("aren't any DNS Servers")
-            && util::command(
-                "/usr/sbin/networksetup",
-                &[
-                    "-setdnsservers",
-                    &service.name,
-                    "1.1.1.1",
-                    "8.8.8.8",
-                    "172.20.10.1",
-                ],
-                Duration::from_secs(3),
-            )
-            .await
-            .is_ok()
         {
-            changed.push(service.name);
+            let mut args = vec!["-setdnsservers", service.name.as_str()];
+            args.extend_from_slice(tether_resolvers_for(&service, &addrs));
+            if util::command("/usr/sbin/networksetup", &args, Duration::from_secs(3))
+                .await
+                .is_ok()
+            {
+                changed.push(service.name);
+            }
         }
     }
     Ok(changed)
-}
-pub async fn default_route_iface() -> String {
-    default_route_iface_with_timeout(Duration::from_secs(3)).await
 }
 pub async fn default_route_iface_with_timeout(limit: Duration) -> String {
     util::command("/sbin/route", &["-n", "get", "default"], limit)
@@ -149,26 +127,6 @@ pub async fn default_route_iface_with_timeout(limit: Duration) -> String {
             })
         })
         .unwrap_or_default()
-}
-pub async fn system_resolvers() -> Vec<String> {
-    let Ok(out) = util::command("/usr/sbin/scutil", &["--dns"], Duration::from_secs(3)).await
-    else {
-        return Vec::new();
-    };
-    let mut servers = Vec::new();
-    for line in out
-        .lines()
-        .map(str::trim)
-        .filter(|s| s.starts_with("nameserver["))
-    {
-        if let Some((_, addr)) = line.split_once(':') {
-            let addr = addr.trim();
-            if !addr.is_empty() && !servers.iter().any(|s| s == addr) {
-                servers.push(addr.into());
-            }
-        }
-    }
-    servers
 }
 
 #[derive(Clone, Debug, Default)]
@@ -266,7 +224,8 @@ pub fn has_default_tunnel(out: &str) -> bool {
         let f = line.split_whitespace().collect::<Vec<_>>();
         f.len() >= 4
             && [
-                "default", "0/1", "128.0/1", "0/2", "64.0/2", "128.0/2", "192.0/2",
+                "default", "0/1", "128.0/1", "0/2", "64.0/2", "128.0/2", "192.0/2", "::/1",
+                "8000::/1", "::/2", "4000::/2", "8000::/2", "c000::/2",
             ]
             .contains(&f[0])
             && !f[2].contains('I')
@@ -278,6 +237,7 @@ pub fn has_default_tunnel(out: &str) -> bool {
 /// installed root helper. Callers serialize steps through &mut self.
 #[allow(async_fn_in_trait)]
 pub trait Backend {
+    fn sync_topology(&mut self, _native: &str, _paths: &[RoutePath]) {}
     async fn list(&mut self) -> io::Result<Vec<Service>>;
     async fn read(&mut self, service: &str) -> io::Result<Vec<Ipv4Route>>;
     async fn apply(&mut self, service: &str, routes: &[Ipv4Route]) -> io::Result<()>;
@@ -286,11 +246,41 @@ pub trait Backend {
     /// None disables rank migration for controlled compatibility fixtures.
     async fn ranks(&mut self, plan: Plan) -> Option<io::Result<()>>;
 }
-#[derive(Default)]
-pub struct SystemBackend;
+#[derive(Clone, Debug)]
+struct ListCache {
+    fetched: Instant,
+    topology_key: Option<(String, Vec<(String, u64)>)>,
+    services: Vec<Service>,
+}
+#[derive(Clone, Default)]
+pub struct SystemBackend {
+    topology: Option<(String, Vec<(String, u64)>)>,
+    cache: Option<ListCache>,
+}
 impl Backend for SystemBackend {
+    fn sync_topology(&mut self, native: &str, paths: &[RoutePath]) {
+        let mut active: Vec<_> = paths.iter().map(|p| (p.device.clone(), p.epoch)).collect();
+        active.sort();
+        let key = (native.to_owned(), active);
+        if self.topology.as_ref() != Some(&key) {
+            self.cache = None;
+            self.topology = Some(key);
+        }
+    }
     async fn list(&mut self) -> io::Result<Vec<Service>> {
-        list().await
+        if let Some(cached) = &self.cache
+            && cached.fetched.elapsed() < Duration::from_secs(15)
+            && cached.topology_key == self.topology
+        {
+            return Ok(cached.services.clone());
+        }
+        let services = list().await?;
+        self.cache = Some(ListCache {
+            fetched: Instant::now(),
+            topology_key: self.topology.clone(),
+            services: services.clone(),
+        });
+        Ok(services)
     }
     async fn read(&mut self, s: &str) -> io::Result<Vec<Ipv4Route>> {
         parse_routes(
@@ -347,14 +337,24 @@ impl Backend for SystemBackend {
         Ok(gateway)
     }
     async fn tunnel(&mut self) -> io::Result<bool> {
-        Ok(has_default_tunnel(
-            &util::command(
-                "/usr/sbin/netstat",
-                &["-rn", "-f", "inet"],
-                Duration::from_secs(3),
-            )
-            .await?,
-        ))
+        let out = util::command("/usr/sbin/netstat", &["-rn"], Duration::from_secs(3)).await?;
+        if has_default_tunnel(&out) {
+            return Ok(true);
+        }
+        if let Ok(v6) = util::command(
+            "/sbin/route",
+            &["-n", "get", "-inet6", "default"],
+            Duration::from_secs(2),
+        )
+        .await
+            && v6
+                .lines()
+                .find_map(|s| s.trim().strip_prefix("interface:").map(str::trim))
+                .is_some_and(is_tunnel)
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
     async fn ranks(&mut self, p: Plan) -> Option<io::Result<()>> {
         Some(routeassert::client(p).await)
@@ -376,7 +376,7 @@ pub struct RouteGuard<B: Backend = SystemBackend> {
 }
 impl RouteGuard<SystemBackend> {
     pub fn new(path: impl Into<PathBuf>) -> io::Result<Self> {
-        Self::with_backend(path, SystemBackend)
+        Self::with_backend(path, SystemBackend::default())
     }
 }
 impl<B: Backend> RouteGuard<B> {
@@ -457,18 +457,27 @@ impl<B: Backend> RouteGuard<B> {
         self.clear()
     }
     pub async fn close(&mut self) -> io::Result<()> {
+        let mut rank_err = None;
         if self.rank_active {
-            if let Some(result) = self.backend.ranks(Plan::default()).await {
-                result?;
+            if let Some(Err(e)) = self.backend.ranks(Plan::default()).await {
+                rank_err = Some(e);
+            } else {
+                self.rank_active = false;
+                self.rank_plan = None;
+                self.rank_epochs.clear();
+                self.rank_provisional.clear();
             }
-            self.rank_active = false;
-            self.rank_plan = None;
-            self.rank_epochs.clear();
-            self.rank_provisional.clear();
         }
-        self.release().await
+        let release_res = self.release().await;
+        match (rank_err, release_res) {
+            (None, Ok(())) => Ok(()),
+            (Some(e), Ok(())) => Err(e),
+            (None, Err(e)) => Err(e),
+            (Some(e1), Err(e2)) => Err(io::Error::other(format!("{e1}; {e2}"))),
+        }
     }
     pub async fn step(&mut self, paths: &[RoutePath], native: &str) -> io::Result<()> {
+        self.backend.sync_topology(native, paths);
         if let Some(result) = self.step_ranks(paths, native).await {
             return result;
         }
@@ -485,8 +494,33 @@ impl<B: Backend> RouteGuard<B> {
         self.status = st;
         result
     }
+    async fn renew_active_ranks(
+        &mut self,
+        native: &str,
+        context: &str,
+        err: io::Error,
+    ) -> io::Result<()> {
+        if let Some(plan) = self.rank_plan.clone()
+            && let Some(Err(re)) = self.backend.ranks(plan).await
+        {
+            self.status.native_iface = native.into();
+            self.status.error = format!("{context}: {err}; renew: {re}");
+            return Err(re);
+        }
+        self.status.native_iface = native.into();
+        self.status.error = format!("{context}: {err}");
+        Ok(())
+    }
     async fn step_ranks(&mut self, paths: &[RoutePath], native: &str) -> Option<io::Result<()>> {
-        let services = self.backend.list().await.ok()?;
+        let services = match self.backend.list().await {
+            Ok(s) => s,
+            Err(e) => {
+                if self.rank_active {
+                    return Some(self.renew_active_ranks(native, "transient list", e).await);
+                }
+                return None;
+            }
+        };
         let by = paths
             .iter()
             .map(|p| (p.device.clone(), p))
@@ -495,13 +529,15 @@ impl<B: Backend> RouteGuard<B> {
         let mut candidates = Vec::new();
         let mut uncertain = Vec::new();
         let mut provisional = Vec::new();
+        let mut order_devices = Vec::new();
         for s in services {
-            let Some(p) = by.get(&s.device) else {
-                continue;
-            };
             if s.disabled || is_tunnel(&s.device) {
                 continue;
             }
+            order_devices.push(s.device.clone());
+            let Some(p) = by.get(&s.device) else {
+                continue;
+            };
             if p.verified && !p.unusable {
                 candidates.push(s);
             } else if p.unusable {
@@ -515,13 +551,46 @@ impl<B: Backend> RouteGuard<B> {
         }
         candidates
             .sort_by(|a, b| score(by[&b.device].score).total_cmp(&score(by[&a.device].score)));
-        let tunnel = self.backend.tunnel().await.ok()?;
+        let tunnel = match self.backend.tunnel().await {
+            Ok(t) => t,
+            Err(e) => {
+                if self.rank_active {
+                    return Some(
+                        self.renew_active_ranks(native, "transient tunnel check", e)
+                            .await,
+                    );
+                }
+                return None;
+            }
+        };
+        let native_pos = order_devices.iter().position(|d| d == native);
+        let failed_precedes_native = native_pos.is_some_and(|npos| {
+            order_devices[..npos]
+                .iter()
+                .any(|d| failed.iter().any(|f| f == d))
+        });
+        let native_healthy_gw = !tunnel
+            && !is_tunnel(native)
+            && by
+                .get(native)
+                .is_some_and(|p| p.verified && !p.unusable && !p.provisional_failure)
+            && self.backend.gateway(native).await.is_ok();
+        if !self.rank_active && native_healthy_gw && native_pos.is_some() && !failed_precedes_native
+        {
+            return None;
+        }
         let mut verified_fallback = None;
         let mut provisional_fallback = None;
         let needs_fallback = !failed.is_empty()
             || self.rank_active
             || provisional.iter().any(|device| device == native);
         if needs_fallback && !tunnel && !is_tunnel(native) {
+            if failed_precedes_native && native_healthy_gw {
+                verified_fallback = Some(native.to_owned());
+                if by.get(native).is_some_and(|p| p.provisional_fallback) {
+                    provisional_fallback = Some(native.to_owned());
+                }
+            }
             for service in candidates {
                 if self.backend.gateway(&service.device).await.is_ok() {
                     if by[&service.device].provisional_fallback && provisional_fallback.is_none() {
@@ -620,7 +689,12 @@ impl<B: Backend> RouteGuard<B> {
             return None;
         }
         let result = self.backend.ranks(plan.clone()).await?;
-        if result.is_err() {
+        if let Err(err) = result {
+            if plan.fallback.is_empty() && self.rank_active {
+                self.status.native_iface = native.into();
+                self.status.error = format!("rank release retry: {err}");
+                return Some(Err(err));
+            }
             self.rank_active = false;
             self.rank_plan = None;
             self.rank_epochs.clear();
@@ -693,6 +767,14 @@ impl<B: Backend> RouteGuard<B> {
         }
         if self.journal.is_none() && by.get(native).is_none_or(|p| !p.unusable) {
             return Ok(());
+        }
+        if let Some(j) = &self.journal {
+            st.active = j.applied;
+            st.fallback_iface = j.fallback.clone();
+            st.failed_iface = j.failed.clone();
+            if j.applied {
+                st.reason = "protected".into();
+            }
         }
         let tunnel = self.backend.tunnel().await?;
         if let Some(mut j) = self.journal.clone() {
@@ -895,6 +977,8 @@ mod tests {
         lease: Option<Plan>,
         ranks: bool,
         rank_fail: bool,
+        list_fail: bool,
+        tunnel_fail: bool,
         tunnel: bool,
         gateway_missing: Vec<String>,
         apply_fail: bool,
@@ -903,6 +987,9 @@ mod tests {
     }
     impl Backend for Fake {
         async fn list(&mut self) -> io::Result<Vec<Service>> {
+            if self.list_fail {
+                return Err(io::Error::other("transient list error"));
+            }
             Ok(self.services.clone())
         }
         async fn read(&mut self, s: &str) -> io::Result<Vec<Ipv4Route>> {
@@ -926,6 +1013,9 @@ mod tests {
             }
         }
         async fn tunnel(&mut self) -> io::Result<bool> {
+            if self.tunnel_fail {
+                return Err(io::Error::other("transient tunnel error"));
+            }
             Ok(self.tunnel)
         }
         async fn ranks(&mut self, p: Plan) -> Option<io::Result<()>> {
@@ -1484,7 +1574,9 @@ mod tests {
             vec![]
         );
         assert!(!has_default_tunnel("default link#24 UCSIg utun4"));
+        assert!(!has_default_tunnel("default fe80::%utun4 UGcIg utun4"));
         assert!(has_default_tunnel("0/1 link#24 UGSc utun4"));
+        assert!(has_default_tunnel("::/1 link#24 UGSc utun4"));
         let services = parse_order(
             "(1) iPhone\n(Hardware Port: iPhone USB, Device: en7)\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(*) Off\n(Hardware Port: USB Ethernet, Device: en8)\n",
         );
@@ -1492,9 +1584,114 @@ mod tests {
         assert_eq!(services[0].device, "en7");
         assert!(services[0].tether());
         assert!(services[2].disabled);
+        let android_tether = Service {
+            name: "Cellular USB".into(),
+            device: "en9".into(),
+            port: "Cellular Modem".into(),
+            disabled: false,
+        };
         assert_eq!(
-            non_tether_first(&services).unwrap(),
-            vec!["Wi-Fi", "Off", "iPhone"]
+            tether_resolvers_for(&services[0], &[]),
+            &["1.1.1.1", "8.8.8.8", "172.20.10.1"]
         );
+        assert_eq!(
+            tether_resolvers_for(&android_tether, &[]),
+            &["1.1.1.1", "8.8.8.8"]
+        );
+    }
+    #[tokio::test]
+    async fn active_ranks_survive_transient_discovery_retry_failed_release_and_close_releases_legacy()
+     {
+        let (_, mut g) = fixture();
+        g.backend.ranks = true;
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.rank_active);
+        let before = g.backend.plans.len();
+
+        // Transient list() or tunnel() error while rank_active renews active plan
+        // instead of dropping into legacy mode.
+        g.backend.list_fail = true;
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.rank_active);
+        assert_eq!(g.backend.writes, 0);
+        assert_eq!(g.backend.plans.len(), before + 1);
+        assert_eq!(g.backend.plans.last().unwrap().failed, vec!["en7"]);
+        g.backend.list_fail = false;
+
+        g.backend.tunnel_fail = true;
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.rank_active);
+        assert_eq!(g.backend.writes, 0);
+        g.backend.tunnel_fail = false;
+
+        // If Plan::default() release fails transiently, rank_active must stay true so next tick retries!
+        let mut recovered = paths();
+        recovered[0].unusable = false;
+        recovered[0].verified = true;
+        g.backend.rank_fail = true;
+        assert!(g.step(&recovered, "en0").await.is_err());
+        assert!(g.rank_active);
+        assert!(g.rank_plan.is_some());
+        g.backend.rank_fail = false;
+        g.step(&recovered, "en0").await.unwrap();
+        assert!(!g.rank_active);
+        assert_eq!(g.backend.plans.last(), Some(&Plan::default()));
+
+        // Close must still release owned legacy routes even when rank release fails!
+        g.backend.ranks = false;
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.journal.is_some());
+        g.backend.ranks = true;
+        g.rank_active = true;
+        g.backend.rank_fail = true;
+        assert!(g.close().await.is_err());
+        assert!(g.journal.is_none());
+        assert!(g.backend.routes["Wi-Fi"].is_empty());
+    }
+    #[tokio::test]
+    async fn non_default_failed_nic_leaves_healthy_native_untouched_or_prefers_native() {
+        // Case 1: failed secondary LAN comes AFTER healthy native Wi-Fi -> do not assert ranks.
+        let (_, mut g) = fixture();
+        g.backend.services = [("Wi-Fi", "en0"), ("iPhone", "en7"), ("LAN", "en8")]
+            .iter()
+            .map(|(n, d)| Service {
+                name: (*n).into(),
+                device: (*d).into(),
+                ..Default::default()
+            })
+            .collect();
+        g.backend.ranks = true;
+        let mut p = paths();
+        p[0].unusable = false;
+        p[0].verified = true;
+        p[2].verified = false;
+        p[2].unusable = true;
+        g.step(&p, "en0").await.unwrap();
+        assert!(g.backend.plans.is_empty());
+        assert!(!g.status().active);
+
+        // Case 2: failed NIC precedes healthy native Wi-Fi -> prefer native Wi-Fi, never hijack to high-score LAN!
+        let (_, mut g2) = fixture();
+        g2.backend.ranks = true;
+        let mut p2 = paths();
+        p2[2].score = 10.0; // LAN has highest score, but Wi-Fi (en0) is healthy native default!
+        g2.step(&p2, "en0").await.unwrap();
+        assert_eq!(
+            g2.backend.plans.last(),
+            Some(&Plan {
+                fallback: "en0".into(),
+                failed: vec!["en7".into()],
+            })
+        );
+    }
+    #[tokio::test]
+    async fn step_legacy_preserves_active_status_when_tunnel_query_times_out() {
+        let (_, mut g) = fixture();
+        g.step(&paths(), "en7").await.unwrap();
+        assert!(g.status().active);
+        g.backend.tunnel_fail = true;
+        assert!(g.step(&paths(), "en7").await.is_err());
+        assert!(g.status().active);
+        assert_eq!(g.status().fallback_iface, "en0");
     }
 }

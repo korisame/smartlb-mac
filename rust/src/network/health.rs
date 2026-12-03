@@ -310,31 +310,55 @@ impl FamilyHealth {
             Some(_) => {}
         }
     }
-    pub fn rtt(&self) -> f64 {
-        let values: Vec<_> = self
+    fn recent_ok_rtts(&self) -> Vec<f64> {
+        let mut values: Vec<f64> = self
             .samples
             .iter()
+            .rev()
             .filter(|(ok, _)| *ok)
+            .take(10)
             .map(|(_, rtt)| *rtt)
             .collect();
+        values.reverse();
+        values
+    }
+    pub fn rtt(&self) -> f64 {
+        let mut values = self.recent_ok_rtts();
         if values.is_empty() {
-            0.0
-        } else {
-            values.iter().sum::<f64>() / values.len() as f64
+            return 0.0;
         }
+        values.sort_by(f64::total_cmp);
+        let len = values.len();
+        let slice = if len >= 5 {
+            // Trimmed mean over the middle 80% drops isolated outlier spikes.
+            let trim = (len / 5).max(1);
+            &values[trim..len - trim]
+        } else if len >= 3 {
+            // Median for 3-4 samples ignores a single spike cleanly.
+            let mid = len / 2;
+            if len % 2 == 1 {
+                &values[mid..=mid]
+            } else {
+                &values[mid - 1..=mid]
+            }
+        } else {
+            &values[..]
+        };
+        slice.iter().sum::<f64>() / slice.len() as f64
     }
     pub fn jitter(&self) -> f64 {
-        let mut previous = None;
-        let mut sum = 0.0;
-        let mut n = 0;
-        for (_, rtt) in self.samples.iter().filter(|(ok, _)| *ok) {
-            if let Some(prev) = previous {
-                sum += f64::abs(*rtt - prev);
-                n += 1;
-            }
-            previous = Some(*rtt);
+        let values = self.recent_ok_rtts();
+        if values.len() < 2 {
+            return 0.0;
         }
-        if n > 0 { sum / n as f64 } else { 0.0 }
+        let mut deltas: Vec<f64> = values.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+        deltas.sort_by(f64::total_cmp);
+        let mid = deltas.len() / 2;
+        if deltas.len() % 2 == 1 {
+            deltas[mid]
+        } else {
+            (deltas[mid - 1] + deltas[mid]) / 2.0
+        }
     }
     pub fn loss(&self) -> f64 {
         if self.samples.is_empty() {
@@ -634,5 +658,28 @@ mod tests {
         assert!(h.usable(t + Duration::from_secs(19), false));
         h.observe(8, 1, 1, 20.0, t + Duration::from_secs(25));
         assert!(h.usable(t + Duration::from_secs(25), false));
+    }
+    #[test]
+    fn robust_rtt_and_jitter_ignore_isolated_latency_spikes() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, true, t);
+        for (i, rtt) in [20.0, 22.0, 21.0, 1500.0, 19.0, 20.0, 21.0]
+            .into_iter()
+            .enumerate()
+        {
+            h.observe(
+                (i + 1) as u64,
+                1,
+                1,
+                rtt,
+                t + Duration::from_secs(i as u64 + 1),
+            );
+        }
+        assert!(h.rtt() < 30.0, "spike distorted trimmed rtt: {}", h.rtt());
+        assert!(
+            h.jitter() < 10.0,
+            "spike distorted median jitter: {}",
+            h.jitter()
+        );
     }
 }

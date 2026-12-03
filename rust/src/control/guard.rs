@@ -24,6 +24,7 @@ pub enum Heartbeat {
 pub fn classify_heartbeat(raw: Result<&str, ()>, now: i64) -> Heartbeat {
     match raw.ok().and_then(|s| s.trim().parse::<i64>().ok()) {
         None => Heartbeat::Invalid,
+        Some(ts) if ts > now.saturating_add(5) => Heartbeat::Invalid,
         Some(ts) if now.saturating_sub(ts) <= 6 => Heartbeat::Fresh,
         _ => Heartbeat::Stale,
     }
@@ -31,6 +32,26 @@ pub fn classify_heartbeat(raw: Result<&str, ()>, now: i64) -> Heartbeat {
 fn heartbeat(dir: &Path) -> Heartbeat {
     let raw = fs::read_to_string(dir.join("app-heartbeat"));
     classify_heartbeat(raw.as_deref().map_err(|_| ()), proxyctl::unix_now())
+}
+fn app_lock_held(dir: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("app.lock"))
+    else {
+        return false;
+    };
+    // SAFETY: file owns an open descriptor for this nonblocking flock probe.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
 }
 #[derive(Default)]
 pub struct L1Debounce {
@@ -40,7 +61,7 @@ impl L1Debounce {
     pub fn reset(&mut self) {
         self.stale_since = None;
     }
-    fn confirmed(&mut self, now: Instant, state: Heartbeat) -> bool {
+    fn confirmed(&mut self, now: Instant, state: Heartbeat, lock_held: bool) -> bool {
         match state {
             Heartbeat::Fresh => {
                 self.reset();
@@ -51,6 +72,10 @@ impl L1Debounce {
                 true
             }
             Heartbeat::Stale => {
+                if !lock_held {
+                    self.reset();
+                    return true;
+                }
                 let since = self.stale_since.get_or_insert(now);
                 now.saturating_duration_since(*since) >= Duration::from_secs(2)
             }
@@ -63,7 +88,17 @@ impl L1Debounce {
         app_alive: impl FnOnce() -> bool,
         daemon_alive: bool,
     ) -> Option<&'static str> {
-        if self.confirmed(now, state) {
+        self.evaluate_with_lock(now, state, app_alive, true, daemon_alive)
+    }
+    pub fn evaluate_with_lock(
+        &mut self,
+        now: Instant,
+        state: Heartbeat,
+        app_alive: impl FnOnce() -> bool,
+        lock_held: bool,
+        daemon_alive: bool,
+    ) -> Option<&'static str> {
+        if self.confirmed(now, state, lock_held) {
             if !app_alive() {
                 return Some("l1_app_down");
             }
@@ -74,6 +109,38 @@ impl L1Debounce {
         }
         None
     }
+}
+#[derive(Default)]
+pub struct L2Debounce {
+    failures: usize,
+}
+impl L2Debounce {
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+    pub fn record(&mut self, alive: bool) -> bool {
+        if alive {
+            self.failures = 0;
+            false
+        } else {
+            self.failures += 1;
+            self.failures >= 2
+        }
+    }
+}
+pub fn should_reconcile_unknown(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
+}
+async fn daemon_alive(client: &reqwest::Client) -> bool {
+    if client
+        .get("http://127.0.0.1:8473/healthz")
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+    {
+        return true;
+    }
+    sysproxy::is_listening(DAEMON).await
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdict {
@@ -157,21 +224,33 @@ struct Observation {
     via_proxy: bool,
     direct: bool,
     proxy_by_ip: bool,
+    probe_err: String,
 }
 async fn outage(generation: u64, cancel: CancellationToken) -> Observation {
-    let via_proxy = connectivity::check(true, cancel.clone()).await.reachable;
+    let socks = connectivity::check(true, cancel.clone()).await;
+    let via_proxy = socks.reachable;
+    let mut errs = Vec::new();
+    if !via_proxy && !socks.failures.is_empty() {
+        errs.push(format!("socks={}", socks.failures.join("|")));
+    }
     let mut out = Observation {
         generation,
         via_proxy,
         direct: false,
         proxy_by_ip: false,
+        probe_err: String::new(),
     };
     if !via_proxy && !cancel.is_cancelled() {
-        out.direct = connectivity::check(false, cancel.clone()).await.reachable;
+        let direct = connectivity::check(false, cancel.clone()).await;
+        out.direct = direct.reachable;
+        if !out.direct && !direct.failures.is_empty() {
+            errs.push(format!("direct={}", direct.failures.join("|")));
+        }
         if !out.direct && !cancel.is_cancelled() {
             out.proxy_by_ip = by_ip(cancel).await;
         }
     }
+    out.probe_err = errs.join("; ");
     out
 }
 async fn by_ip(cancel: CancellationToken) -> bool {
@@ -329,6 +408,11 @@ impl Reports {
     }
 }
 pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String> {
+    let dir = proxyctl::default_dir();
+    let _singleton = proxyctl::acquire_singleton(&dir, "guard").map_err(|e| {
+        eprintln!("guard start_refused: {e}");
+        e.to_string()
+    })?;
     let output: Box<dyn Write + Send> = if !config.log.as_os_str().is_empty() {
         match logfile::Writer::open(&config.log, config.log_max) {
             Ok(w) => Box::new(w),
@@ -338,11 +422,12 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
         Box::new(std::io::stderr())
     };
     let events = Logger::new(output, "guard");
-    let dir = proxyctl::default_dir();
-    let _singleton = proxyctl::acquire_singleton(&dir, "guard").map_err(|e| {
-        events.event("start_refused", &[("err", e.to_string())]);
-        e.to_string()
-    })?;
+    let health_client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .timeout(Duration::from_millis(500))
+        .build()
+        .map_err(|e| e.to_string())?;
     let ctl = Controller::default();
     events.event(
         "start",
@@ -358,6 +443,8 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
     let mut failures = 0;
     let mut l3_generation = 0;
     let mut l1 = L1Debounce::default();
+    let mut l2 = L2Debounce::default();
+    let mut unknown_since: Option<Instant> = None;
     let mut pending: Option<(CancellationToken, tokio::task::JoinHandle<Observation>)> = None;
     let mut interval = tokio::time::interval(config.every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -366,23 +453,34 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
         tokio::select! {_ = cancel.cancelled()=>break,_ = interval.tick()=>{}}
         tick = tick.wrapping_add(1);
         report.summary(&events);
-        if !sysproxy::any_socks_enabled().await {
-            l1.reset();
-            if let Some((c, t)) = pending.take() {
-                c.cancel();
-                t.abort();
+        match sysproxy::any_socks_enabled().await {
+            Ok(false) => {
+                l1.reset();
+                l2.reset();
+                unknown_since = None;
+                if let Some((c, t)) = pending.take() {
+                    c.cancel();
+                    t.abort();
+                }
+                failures = 0;
+                report.report(&events, "proxy_off", vec![]);
+                continue;
             }
-            failures = 0;
-            report.report(&events, "proxy_off", vec![]);
-            continue;
+            Err(e) => {
+                report.report(&events, "sysproxy_check_err", vec![("err", e.to_string())]);
+                continue;
+            }
+            Ok(true) => {}
         }
         let state = heartbeat(&dir);
-        let daemon_alive = sysproxy::is_listening(DAEMON).await;
-        let reason = l1.evaluate(
+        let lock_held = app_lock_held(&dir);
+        let l2_alive = !l2.record(daemon_alive(&health_client).await);
+        let reason = l1.evaluate_with_lock(
             Instant::now(),
             state,
             || heartbeat(&dir) == Heartbeat::Fresh,
-            daemon_alive,
+            lock_held,
+            l2_alive,
         );
         if let Some(reason) = reason {
             if let Some((c, t)) = pending.take() {
@@ -391,9 +489,14 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
             }
             failures = 0;
             let o = safety_off(&ctl, reason).await;
+            let key = if o.action != "proxy_off" {
+                format!("{reason}:{}", o.action)
+            } else {
+                reason.into()
+            };
             report.report(
                 &events,
-                reason,
+                &key,
                 vec![("action", o.action.into()), ("err", o.error)],
             );
             continue;
@@ -404,6 +507,35 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
             token.cancel();
             if let Ok(observed) = result {
                 let current = ctl.snapshot();
+                if observed.generation == 0 {
+                    let verdict =
+                        classify_outage(observed.via_proxy, observed.direct, observed.proxy_by_ip);
+                    if verdict.disable {
+                        let o = safety_off(&ctl, "l3_unknown_reconcile").await;
+                        let key = if o.action != "proxy_off" {
+                            format!("l3_unknown_reconcile:{}", o.action)
+                        } else {
+                            "l3_unknown_reconcile".into()
+                        };
+                        report.report(
+                            &events,
+                            &key,
+                            vec![
+                                ("action", o.action.into()),
+                                ("via_proxy", observed.via_proxy.to_string()),
+                                ("direct", observed.direct.to_string()),
+                                ("err", o.error),
+                            ],
+                        );
+                    } else {
+                        report.report(
+                            &events,
+                            "l3_unknown_checked",
+                            vec![("via_proxy", observed.via_proxy.to_string())],
+                        );
+                    }
+                    continue;
+                }
                 if !current.consistent
                     || current.generation != observed.generation
                     || current.proxy != "on"
@@ -426,37 +558,39 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
                     let (next, confirmed) = confirm_l3(failures, verdict);
                     failures = next;
                     if !confirmed {
-                        report.report(
-                            &events,
-                            "l3_suspect",
-                            vec![
-                                ("action", "attesa".into()),
-                                ("failures", failures.to_string()),
-                            ],
-                        );
+                        let mut fields = vec![
+                            ("action", "attesa".into()),
+                            ("failures", failures.to_string()),
+                        ];
+                        if !observed.probe_err.is_empty() {
+                            fields.push(("probe_err", observed.probe_err.clone()));
+                        }
+                        report.report(&events, "l3_suspect", fields);
                         continue;
                     }
                 }
-                failures = 0;
                 let o = apply_verdict(&ctl, verdict, observed.generation).await;
+                if !verdict.disable || o.action == "proxy_off" {
+                    failures = 0;
+                }
                 let state = if !matches!(o.action, "nessuna" | "proxy_off") {
                     format!("{}:{}", verdict.state, o.action)
                 } else {
                     verdict.state.into()
                 };
-                report.report(
-                    &events,
-                    &state,
-                    vec![
-                        ("action", o.action.into()),
-                        ("generation", observed.generation.to_string()),
-                        ("via_proxy", observed.via_proxy.to_string()),
-                        ("direct", observed.direct.to_string()),
-                        ("by_ip", observed.proxy_by_ip.to_string()),
-                        ("err", o.error),
-                        ("msg", verdict.msg.into()),
-                    ],
-                );
+                let mut fields = vec![
+                    ("action", o.action.into()),
+                    ("generation", observed.generation.to_string()),
+                    ("via_proxy", observed.via_proxy.to_string()),
+                    ("direct", observed.direct.to_string()),
+                    ("by_ip", observed.proxy_by_ip.to_string()),
+                    ("err", o.error),
+                    ("msg", verdict.msg.into()),
+                ];
+                if !observed.probe_err.is_empty() {
+                    fields.push(("probe_err", observed.probe_err));
+                }
+                report.report(&events, &state, fields);
             } else {
                 failures = 0;
             }
@@ -464,9 +598,16 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), String
         if pending.is_none() && tick.is_multiple_of(config.health_every) {
             let s = ctl.snapshot();
             if !s.consistent || s.proxy != "on" {
-                report.report(&events, "l3_unknown", vec![("action", "nessuna".into())]);
+                let since = *unknown_since.get_or_insert_with(Instant::now);
+                if should_reconcile_unknown(Some(since), Instant::now()) {
+                    let token = cancel.child_token();
+                    pending = Some((token.clone(), tokio::spawn(outage(0, token))));
+                } else {
+                    report.report(&events, "l3_unknown", vec![("action", "nessuna".into())]);
+                }
                 continue;
             }
+            unknown_since = None;
             let token = cancel.child_token();
             pending = Some((token.clone(), tokio::spawn(outage(s.generation, token))));
         }
@@ -510,6 +651,8 @@ mod tests {
     #[test]
     fn heartbeat_boundaries_and_numeric_staleness() {
         for (raw, want) in [
+            (Ok("1005"), Heartbeat::Fresh),
+            (Ok("1006"), Heartbeat::Invalid),
             (Ok("994\n"), Heartbeat::Fresh),
             (Ok("993"), Heartbeat::Stale),
             (Err(()), Heartbeat::Invalid),
@@ -631,5 +774,26 @@ mod tests {
         }
         assert!(!task.is_finished());
         task.abort();
+    }
+    #[test]
+    fn l1_unlocked_l2_two_ticks_and_l3_unknown_grace() {
+        let t = Instant::now();
+        let mut l1 = L1Debounce::default();
+        assert_eq!(
+            l1.evaluate_with_lock(t, Heartbeat::Stale, || false, false, true),
+            Some("l1_app_down")
+        );
+        let mut l2 = L2Debounce::default();
+        assert!(!l2.record(false));
+        assert!(l2.record(false));
+        assert!(!l2.record(true));
+        assert!(!should_reconcile_unknown(
+            Some(t),
+            t + Duration::from_secs(14)
+        ));
+        assert!(should_reconcile_unknown(
+            Some(t),
+            t + Duration::from_secs(15)
+        ));
     }
 }

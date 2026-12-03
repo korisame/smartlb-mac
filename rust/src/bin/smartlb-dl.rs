@@ -72,14 +72,9 @@ async fn run(args: Args) -> Result<(), String> {
     if !(1..=16).contains(&streams) {
         return Err("streams must be between 1 and 16 (or 0 for automatic)".into());
     }
-    let output = args.output.unwrap_or_else(|| {
-        let filename = parsed
-            .path_segments()
-            .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
-            .filter(|s| *s != "." && *s != "..")
-            .unwrap_or("download.bin");
-        PathBuf::from(filename)
-    });
+    let output = args
+        .output
+        .unwrap_or_else(|| sanitize_output_filename(&parsed));
     let output = if output.is_absolute() {
         output
     } else {
@@ -107,7 +102,7 @@ async fn run(args: Args) -> Result<(), String> {
         .no_proxy()
         // This client is restricted above to literal loopback HTTP with no
         // redirects; it never fetches the HTTPS artifact itself.
-        .tls_built_in_native_certs(false)
+        .tls_built_in_root_certs(false)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
@@ -148,6 +143,8 @@ async fn run(args: Args) -> Result<(), String> {
         .join(&format!("downloads/{}/cancel", job.id))
         .map_err(|_| "invalid daemon job identifier")?;
     let mut interrupt = Box::pin(tokio::signal::ctrl_c());
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| "cannot install termination signal handler")?;
     let mut cancelling = false;
     loop {
         if args.json {
@@ -189,6 +186,11 @@ async fn run(args: Args) -> Result<(), String> {
                 let response = client.post(cancel_url.clone()).bearer_auth(token).send().await.map_err(|_| format!("cancellation delivery uncertain; inspect job {} in SmartLB", job.id))?;
                 if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND { return Err(api_error(response).await); }
             }
+            _ = term.recv(), if !cancelling => {
+                cancelling = true;
+                let response = client.post(cancel_url.clone()).bearer_auth(token).send().await.map_err(|_| format!("cancellation delivery uncertain; inspect job {} in SmartLB", job.id))?;
+                if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND { return Err(api_error(response).await); }
+            }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
         let response = client
@@ -205,6 +207,52 @@ async fn run(args: Args) -> Result<(), String> {
             .await
             .map_err(|_| "daemon returned an invalid job status")?;
     }
+}
+
+fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+fn sanitize_output_filename(parsed: &Url) -> PathBuf {
+    let raw = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
+        .unwrap_or("");
+    let decoded = percent_decode_lossy(raw);
+    let base = decoded.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0') && !c.is_control())
+        .collect();
+    let name = if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        "download.bin".to_string()
+    } else {
+        cleaned
+    };
+    PathBuf::from(name)
 }
 
 async fn api_error(response: reqwest::Response) -> String {
@@ -224,4 +272,30 @@ async fn api_error(response: reqwest::Response) -> String {
                 .map(str::to_owned)
         });
     message.unwrap_or_else(|| format!("daemon API returned HTTP {status}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fallback_filename_decodes_and_rejects_traversal_and_special_names() {
+        assert_eq!(
+            sanitize_output_filename(
+                &Url::parse("https://example.test/files/my%20archive.zip").unwrap()
+            ),
+            PathBuf::from("my archive.zip")
+        );
+        assert_eq!(
+            sanitize_output_filename(&Url::parse("https://example.test/files/..").unwrap()),
+            PathBuf::from("download.bin")
+        );
+        assert_eq!(
+            sanitize_output_filename(&Url::parse("https://example.test/files/.%2F..").unwrap()),
+            PathBuf::from("download.bin")
+        );
+        assert_eq!(
+            sanitize_output_filename(&Url::parse("https://example.test/").unwrap()),
+            PathBuf::from("download.bin")
+        );
+    }
 }

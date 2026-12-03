@@ -34,20 +34,39 @@ fn valid_strategy(s: &str) -> bool {
 }
 impl RuleSet {
     pub fn load(dir: &Path) -> Self {
-        let mut user: Self = std::fs::read(dir.join("rules.json"))
+        Self::load_with_mtime(dir).0
+    }
+    pub fn rules_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(dir.join("rules.json"))
+            .ok()
+            .and_then(|m| m.modified().ok())
+    }
+    pub fn load_with_mtime(dir: &Path) -> (Self, Option<std::time::SystemTime>) {
+        let path = dir.join("rules.json");
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let mut user: Self = std::fs::read(&path)
             .ok()
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or_default();
         user.rules.retain(|r| valid_strategy(&r.strategy));
-        if !valid_strategy(&user.default) {
+        for rule in &mut user.rules {
+            rule.app = rule.app.to_lowercase();
+            rule.host = rule.host.to_lowercase();
+            rule.strategy = rule.strategy.to_lowercase();
+        }
+        if valid_strategy(&user.default) {
+            user.default = user.default.to_lowercase();
+        } else {
             user.default.clear();
         }
         let mut add = |app: &str, host: &str, port, strategy: &str| {
             user.rules.push(Rule {
-                app: app.into(),
-                host: host.into(),
+                app: app.to_lowercase(),
+                host: host.to_lowercase(),
                 port,
-                strategy: strategy.into(),
+                strategy: strategy.to_owned(),
             })
         };
         for h in [
@@ -98,7 +117,7 @@ impl RuleSet {
         for h in ["icloud", "push.apple", "bank"] {
             add("", h, 0, "stability");
         }
-        user
+        (user, mtime)
     }
     /// Missing rule/default preserves the live profile's base strategy.
     pub fn select(&self, app: &str, host: &str, port: u16, base: &str) -> String {
@@ -107,8 +126,8 @@ impl RuleSet {
         self.rules
             .iter()
             .find(|r| {
-                (r.app.is_empty() || app.contains(&r.app.to_lowercase()))
-                    && (r.host.is_empty() || host.contains(&r.host.to_lowercase()))
+                (r.app.is_empty() || app.contains(&r.app))
+                    && (r.host.is_empty() || host.contains(&r.host))
                     && (r.port == 0 || r.port == port)
             })
             .map(|r| r.strategy.as_str())
@@ -275,11 +294,13 @@ impl Classifier {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if expired || s.flows.len() >= 4096 {
             *s = ClassState {
-                at: Some(Instant::now()),
+                at: (!flows.is_empty()).then(Instant::now),
                 flows,
             };
-        } else {
+        } else if !flows.is_empty() {
+            s.flows.retain(|(_, dst), _| *dst != listener);
             s.flows.extend(flows);
+            s.at = Some(Instant::now());
         }
         answer
     }

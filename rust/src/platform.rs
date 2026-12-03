@@ -144,12 +144,10 @@ pub async fn connect_bound(
     bind_socket(socket.as_raw_fd(), iface.index, addr.is_ipv6())?;
     let source = if addr.is_ipv4() {
         iface.ipv4.parse::<IpAddr>().ok()
+    } else if let IpAddr::V6(dst_v6) = addr.ip() {
+        select_ipv6_source(&iface.ipv6, dst_v6)
     } else {
-        iface
-            .ipv6
-            .iter()
-            .filter_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
-            .find(|ip| matches!(ip, IpAddr::V6(v6) if !v6.is_unicast_link_local()))
+        None
     };
     if let Some(source) = source {
         socket.bind(SocketAddr::new(source, 0))?;
@@ -163,6 +161,44 @@ pub async fn connect_bound(
     timeout(deadline, socket.connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bound connect timeout"))?
+}
+
+fn select_ipv6_source(candidates: &[String], dst: Ipv6Addr) -> Option<IpAddr> {
+    let parsed: Vec<Ipv6Addr> = candidates
+        .iter()
+        .filter_map(|s| s.split('%').next()?.parse::<Ipv6Addr>().ok())
+        .collect();
+    if dst.is_unicast_link_local() {
+        return parsed
+            .iter()
+            .copied()
+            .find(|ip| ip.is_unicast_link_local())
+            .or_else(|| parsed.first().copied())
+            .map(IpAddr::V6);
+    }
+    if dst.is_unique_local() {
+        return parsed
+            .iter()
+            .copied()
+            .find(|ip| ip.is_unique_local())
+            .or_else(|| {
+                parsed.iter().copied().find(|ip| {
+                    !ip.is_unicast_link_local() && !ip.is_loopback() && !ip.is_unspecified()
+                })
+            })
+            .map(IpAddr::V6);
+    }
+    parsed
+        .iter()
+        .copied()
+        .find(|ip| {
+            !ip.is_unicast_link_local()
+                && !ip.is_unique_local()
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+        })
+        .or_else(|| parsed.iter().copied().find(|ip| ip.is_unique_local()))
+        .map(IpAddr::V6)
 }
 
 #[derive(Default)]
@@ -190,6 +226,7 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
         let i = unsafe { &*cur };
         if !i.ifa_addr.is_null()
             && i.ifa_flags & libc::IFF_UP as u32 != 0
+            && i.ifa_flags & libc::IFF_RUNNING as u32 != 0
             && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
         {
             // SAFETY: each getifaddrs node supplies a valid NUL-terminated
@@ -202,7 +239,7 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
             let index = unsafe { libc::if_nametoindex(i.ifa_name) };
             let entry = out.entry(name).or_default();
             entry.index = index;
-            entry.flags = i.ifa_flags & (libc::IFF_RUNNING | libc::IFF_UP) as u32;
+            entry.flags |= i.ifa_flags & (libc::IFF_RUNNING | libc::IFF_UP) as u32;
             // SAFETY: ifa_addr was checked non-null and points to libc-owned,
             // aligned sockaddr storage live for the whole list traversal.
             let family = unsafe { (*i.ifa_addr).sa_family as i32 };
@@ -255,8 +292,8 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
     for a in out.values_mut() {
         a.masks.sort();
         a.masks.dedup();
-        a.v4.sort();
-        a.v4.dedup();
+        let mut seen_v4 = std::collections::HashSet::new();
+        a.v4.retain(|ip| seen_v4.insert(*ip));
         a.v6.sort();
         a.v6.dedup();
     }
@@ -333,13 +370,18 @@ fn hardware_ports(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut port = "";
     for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("VLAN Configurations") {
+            port = "";
+            continue;
+        }
         if let Some(p) = line.strip_prefix("Hardware Port:") {
             port = p.trim();
-        }
-        if let Some(name) = line.strip_prefix("Device:")
-            && !port.is_empty()
-        {
-            out.insert(name.trim().to_owned(), port.to_owned());
+        } else if let Some(name) = line.strip_prefix("Device:") {
+            let dev = name.trim();
+            if !port.is_empty() && !dev.is_empty() && dev != "(null)" {
+                out.insert(dev.to_owned(), port.to_owned());
+            }
+            port = "";
         }
     }
     out
@@ -351,23 +393,36 @@ fn hardware_ports(text: &str) -> BTreeMap<String, String> {
 fn scoped_dns(text: &str) -> BTreeMap<u32, Vec<String>> {
     let mut out: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut index = None;
+    let mut skip_block = false;
     let mut servers = Vec::new();
-    let flush =
-        |index: Option<u32>, servers: &mut Vec<String>, out: &mut BTreeMap<u32, Vec<String>>| {
-            if let Some(index) = index {
-                out.entry(index).or_default().append(servers);
-            } else {
-                servers.clear();
-            }
-        };
+    let flush = |index: Option<u32>,
+                 skip_block: bool,
+                 servers: &mut Vec<String>,
+                 out: &mut BTreeMap<u32, Vec<String>>| {
+        if let Some(index) = index
+            && !skip_block
+        {
+            out.entry(index).or_default().append(servers);
+        } else {
+            servers.clear();
+        }
+    };
     for line in text
         .lines()
         .map(str::trim)
         .chain(std::iter::once("resolver #end"))
     {
         if line.starts_with("resolver #") || line.starts_with("DNS configuration") {
-            flush(index, &mut servers, &mut out);
+            flush(index, skip_block, &mut servers, &mut out);
             index = None;
+            skip_block = false;
+        } else if line.contains("mdns")
+            || line.starts_with("domain:")
+            || line.contains("Not Reachable")
+        {
+            if line.contains("mdns") {
+                skip_block = true;
+            }
         } else if line.starts_with("if_index") {
             index = line
                 .split(':')
@@ -376,6 +431,7 @@ fn scoped_dns(text: &str) -> BTreeMap<u32, Vec<String>> {
                 .and_then(|s| s.parse().ok());
         } else if line.starts_with("nameserver[")
             && let Some(value) = line.split_once(':').map(|(_, s)| s.trim())
+            && !value.is_empty()
             && value
                 .split('%')
                 .next()
@@ -385,17 +441,34 @@ fn scoped_dns(text: &str) -> BTreeMap<u32, Vec<String>> {
         }
     }
     for servers in out.values_mut() {
-        servers.sort();
-        servers.dedup();
+        let mut seen = std::collections::HashSet::new();
+        servers.retain(|s| seen.insert(s.clone()));
     }
     out
 }
 
-fn gateway(text: &str) -> String {
-    text.lines()
+fn gateway_for(text: &str, expected_iface: Option<&str>) -> String {
+    if let Some(expected) = expected_iface
+        && let Some(actual) = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("interface:").map(str::trim))
+        && actual != expected
+    {
+        return String::new();
+    }
+    let candidate = text
+        .lines()
         .find_map(|l| l.trim().strip_prefix("gateway:").map(str::trim))
-        .unwrap_or("")
-        .to_owned()
+        .unwrap_or("");
+    if candidate
+        .split('%')
+        .next()
+        .is_some_and(|ip| ip.parse::<IpAddr>().is_ok())
+    {
+        candidate.to_owned()
+    } else {
+        String::new()
+    }
 }
 fn network_summary(text: &str) -> String {
     // Address/DHCP changes, BSSID and SSID matter even when the IP is reused.
@@ -407,13 +480,70 @@ fn network_summary(text: &str) -> String {
                 "BSSID :",
                 "Router :",
                 "ServerIdentifier :",
+                "server_identifier (ip):",
+                "LeaseStartTime :",
+                "domain_name_server (ip_mult):",
                 "NetworkID :",
+                "ConnectionID :",
             ]
             .iter()
             .any(|key| l.starts_with(key))
+                && !l.contains("<redacted>")
         })
         .collect::<Vec<_>>()
         .join(";")
+}
+
+fn summary_hints_tether_or_expensive(text: &str) -> bool {
+    text.lines().map(str::trim).any(|l| {
+        (l.starts_with("IsTethered") || l.starts_with("IsExpensive"))
+            && l.split_once(':')
+                .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn cached_hardware_ports(
+    addrs: &BTreeMap<String, Addresses>,
+) -> io::Result<BTreeMap<String, String>> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    type PortsCache = (Instant, Vec<(String, u32)>, BTreeMap<String, String>);
+    static CACHE: OnceLock<Mutex<Option<PortsCache>>> = OnceLock::new();
+    let topo: Vec<(String, u32)> = addrs.iter().map(|(n, a)| (n.clone(), a.index)).collect();
+    if let Some((at, cached_topo, map)) = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && *cached_topo == topo
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return Ok(map.clone());
+    }
+    let output = read_command("/usr/sbin/networksetup", &["-listallhardwareports"]).await?;
+    let map = hardware_ports(&output);
+    *CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), topo, map.clone()));
+    Ok(map)
+}
+
+#[cfg(target_os = "macos")]
+async fn optional_nic_metadata(
+    iface: &str,
+    cmd: &str,
+    result: io::Result<String>,
+) -> io::Result<String> {
+    match optional_command_output(result) {
+        Ok(value) => Ok(value),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            eprintln!("smartlbd-rust ev=discovery_metadata_timeout iface={iface} cmd={cmd}");
+            Ok(String::new())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn discover() -> io::Result<Vec<Interface>> {
@@ -421,10 +551,10 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
     #[cfg(target_os = "macos")]
     {
         let (ports, dns) = tokio::join!(
-            read_command("/usr/sbin/networksetup", &["-listallhardwareports"]),
+            cached_hardware_ports(&addrs),
             read_command("/usr/sbin/scutil", &["--dns"])
         );
-        let ports = hardware_ports(&ports?);
+        let ports = ports?;
         let dns = scoped_dns(&dns?);
         let mut tasks = tokio::task::JoinSet::new();
         for (name, a) in addrs {
@@ -447,20 +577,28 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
                     read_command("/sbin/route", &v6_args),
                     read_command("/usr/sbin/ipconfig", &summary_args)
                 );
-                let v4 = gateway(&optional_command_output(v4)?);
-                let v6 = gateway(&optional_command_output(v6)?);
-                let summary = optional_command_output(summary)?;
+                let v4 = gateway_for(
+                    &optional_nic_metadata(&name, "route_v4", v4).await?,
+                    Some(&name),
+                );
+                let v6 = gateway_for(
+                    &optional_nic_metadata(&name, "route_v6", v6).await?,
+                    Some(&name),
+                );
+                let summary = optional_nic_metadata(&name, "ipconfig_getsummary", summary).await?;
                 let gateway = match (v4.is_empty(), v6.is_empty()) {
                     (false, false) => format!("v4={v4};v6={v6}"),
                     (false, true) => v4,
                     _ => v6,
                 };
-                let cellular = port.to_lowercase().contains("iphone")
-                    || port.to_lowercase().contains("cellular")
-                    || port.to_lowercase().contains("android")
-                    || port.to_lowercase().contains("ipad")
-                    || port.to_lowercase().contains("bluetooth pan")
-                    || port.to_lowercase().contains("modem");
+                let port_lower = port.to_lowercase();
+                let cellular = port_lower.contains("iphone")
+                    || port_lower.contains("cellular")
+                    || port_lower.contains("android")
+                    || port_lower.contains("ipad")
+                    || port_lower.contains("bluetooth pan")
+                    || port_lower.contains("modem")
+                    || summary_hints_tether_or_expensive(&summary);
                 let extra_v4 =
                     a.v4.iter()
                         .map(ToString::to_string)
@@ -733,5 +871,55 @@ mod tests {
         replacement.await.unwrap().unwrap();
         assert_eq!(before_release, 4);
         assert_eq!(started.load(Ordering::SeqCst), 5);
+    }
+    #[test]
+    fn parsers_preserve_dns_order_skip_redacted_and_isolate_vlan_blocks() {
+        let ports = hardware_ports(
+            "Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: aa:bb\n\nVLAN Configurations\nVLAN Configuration\nDevice: vlan0\n",
+        );
+        assert_eq!(ports.get("en0").map(String::as_str), Some("Wi-Fi"));
+        assert!(!ports.contains_key("vlan0"));
+
+        let dns = scoped_dns(
+            "resolver #1\n if_index : 4 (en0)\n nameserver[0] : 9.9.9.9\n nameserver[1] : 1.1.1.1\n nameserver[2] : Not Reachable\nresolver #2\n if_index : 4 (en0)\n options : mdns\n nameserver[0] : 224.0.0.251\n",
+        );
+        assert_eq!(dns[&4], vec!["9.9.9.9", "1.1.1.1"]);
+
+        assert_eq!(
+            gateway_for("interface: en9\n gateway: 192.168.1.1\n", Some("en0")),
+            ""
+        );
+        assert_eq!(
+            gateway_for("interface: en0\n gateway: link#4\n", Some("en0")),
+            ""
+        );
+        assert_eq!(
+            gateway_for("interface: en0\n gateway: fe80::1%en0\n", Some("en0")),
+            "fe80::1%en0"
+        );
+
+        let summary = network_summary(
+            "SSID : <redacted>\nRouter : 192.168.1.1\nserver_identifier (ip): 192.168.1.1\nConnectionID : 42\nIsTethered : TRUE\n",
+        );
+        assert!(!summary.contains("<redacted>"));
+        assert!(summary.contains("server_identifier (ip): 192.168.1.1"));
+        assert!(summary.contains("ConnectionID : 42"));
+        assert!(summary_hints_tether_or_expensive("IsTethered : TRUE\n"));
+
+        let ula = "fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap();
+        let glob = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
+        let srcs = vec![
+            "fe80::1%en0".into(),
+            "fd12:3456:789a::9".into(),
+            "2001:db8::9".into(),
+        ];
+        assert_eq!(
+            select_ipv6_source(&srcs, ula),
+            Some(IpAddr::V6("fd12:3456:789a::9".parse().unwrap()))
+        );
+        assert_eq!(
+            select_ipv6_source(&srcs, glob),
+            Some(IpAddr::V6("2001:db8::9".parse().unwrap()))
+        );
     }
 }

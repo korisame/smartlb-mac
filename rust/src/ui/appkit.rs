@@ -7,7 +7,7 @@ use super::{
 use block2::RcBlock;
 use objc2::{
     AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send,
-    rc::Retained,
+    rc::{Retained, autoreleasepool},
     runtime::{AnyObject, Bool, ProtocolObject},
     sel,
 };
@@ -15,6 +15,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     fs::{File, OpenOptions},
     os::{
         fd::AsRawFd,
@@ -185,8 +186,11 @@ impl Drop for MonitorActivity {
 /// No worker writes the heartbeat, so a blocked main thread remains detectable.
 pub fn main_timer(interval: f64, callback: impl Fn() + 'static) -> Retained<NSTimer> {
     assert!(MainThreadMarker::new().is_some());
-    let block = RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| callback());
+    let block = RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
+        autoreleasepool(|_| callback());
+    });
     let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(interval, true, &block) };
+    timer.setTolerance(interval * 0.25);
     let loop_ = NSRunLoop::mainRunLoop();
     unsafe {
         for mode in [
@@ -219,7 +223,7 @@ fn lock(paths: &Paths) -> Option<File> {
         }
         Err(e) => {
             eprintln!("SmartLB instance lock unavailable: {e}");
-            Some(File::open("/dev/null").unwrap())
+            None
         }
     }
 }
@@ -263,6 +267,7 @@ struct Ui {
     menu: Retained<NSMenu>,
     downloads: Option<DownloadWindow>,
     jobs: Vec<DownloadJob>,
+    rendered_job_ids: Vec<String>,
     activity: MonitorActivity,
     timers: Vec<Retained<NSTimer>>,
     evaluating: bool,
@@ -275,6 +280,10 @@ struct Ui {
     last_eval: Instant,
     last_download: Instant,
     last_portal: Instant,
+    last_portal_render: (bool, String),
+    rendered_status_key: Option<(String, usize, usize, &'static str)>,
+    status_icons: HashMap<(usize, usize, &'static str), Retained<NSImage>>,
+    panel_dirty: bool,
     _lock: File,
 }
 impl Ui {
@@ -293,6 +302,7 @@ impl Ui {
             menu: NSMenu::new(mtm),
             downloads: None,
             jobs: vec![],
+            rendered_job_ids: vec![],
             activity: MonitorActivity::new(),
             timers: vec![],
             evaluating: false,
@@ -305,6 +315,10 @@ impl Ui {
             last_eval: Instant::now() - Duration::from_secs(10),
             last_download: Instant::now(),
             last_portal: Instant::now(),
+            last_portal_render: (true, String::new()),
+            rendered_status_key: None,
+            status_icons: HashMap::new(),
+            panel_dirty: true,
             _lock: lock,
         }
     }
@@ -438,7 +452,12 @@ impl Ui {
                                 .unwrap_or_else(|s| s.as_str()),
                         ));
                         alert.addButtonWithTitle(ns_string!("Chiudi SmartLB"));
-                        if let Some(window) = self.downloads.as_ref().map(|d| &*d.window) {
+                        if let Some(window) = self
+                            .downloads
+                            .as_ref()
+                            .filter(|d| d.window.isVisible())
+                            .map(|d| &*d.window)
+                        {
                             let block =
                                 RcBlock::new(move |_: NSModalResponse| schedule_terminate(pending));
                             alert.beginSheetModalForWindow_completionHandler(window, Some(&block));
@@ -459,9 +478,18 @@ impl Ui {
         if self.last_portal.elapsed() >= Duration::from_secs(2) {
             self.last_portal = Instant::now();
             portal::with_portal(|p| p.tick());
-            changed = true;
+            let portal_state = PORTAL.with(|p| {
+                p.borrow()
+                    .as_ref()
+                    .map(|p| (p.enabled, p.status.clone()))
+                    .unwrap_or((true, String::new()))
+            });
+            if portal_state != self.last_portal_render {
+                self.last_portal_render = portal_state;
+                changed = true;
+            }
         }
-        if !self.quitting && self.last_eval.elapsed() >= Duration::from_secs(2) {
+        if !self.quitting && self.last_eval.elapsed() >= Duration::from_secs(5) {
             self.evaluate();
         }
         if !self.quitting
@@ -480,13 +508,77 @@ impl Ui {
             self.render(delegate);
         }
     }
-    fn render(&self, delegate: &Delegate) {
+    fn render(&mut self, delegate: &Delegate) {
+        self.render_status_item();
+        self.panel_dirty = true;
+        if self.popover.isShown() {
+            self.render_panel(delegate);
+        }
+    }
+    fn render_status_item(&mut self) {
+        let Some(item) = self.status_item.as_ref() else {
+            return;
+        };
+        let Some(button) = item.button(self.mtm) else {
+            return;
+        };
+        let healthy = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(Status::healthy)
+            .unwrap_or(0);
+        let total = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.active().len())
+            .unwrap_or(0);
+        let active_bars = if self.snapshot.mode == "offline" {
+            0
+        } else {
+            healthy
+        };
+        let tint_tag = tint_key(&self.snapshot);
+        let key = (self.snapshot.mode.clone(), healthy, total, tint_tag);
+        if self.rendered_status_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.rendered_status_key = Some(key);
+        let label = match self.snapshot.mode.as_str() {
+            "direct" => "1".into(),
+            "fallback" => "!".into(),
+            "captive" => "log".into(),
+            "offline" => "off".into(),
+            _ => healthy.to_string(),
+        };
+        button.setTitle(&NSString::from_str(&label));
+        button.setFont(Some(&NSFont::systemFontOfSize_weight(11., unsafe {
+            NSFontWeightSemibold
+        })));
+        let icon = self
+            .status_icons
+            .entry((active_bars, total, tint_tag))
+            .or_insert_with(|| signal_image(self.mtm, active_bars, total, &tint(&self.snapshot)));
+        button.setImage(Some(icon));
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+        item.setLength(NSVariableStatusItemLength);
+    }
+    fn render_panel(&mut self, delegate: &Delegate) {
+        self.panel_dirty = false;
+        let prior_scroll = self
+            .controller
+            .view()
+            .downcast::<NSScrollView>()
+            .ok()
+            .map(|scroll| scroll.contentView().bounds().origin);
         let (enabled, status) = PORTAL.with(|p| {
             p.borrow()
                 .as_ref()
                 .map(|p| (p.enabled, p.status.clone()))
                 .unwrap_or((true, String::new()))
         });
+        self.last_portal_render = (enabled, status.clone());
         let view = panel_view(
             self.mtm,
             &self.snapshot,
@@ -512,49 +604,15 @@ impl Ui {
         scroll.setHasVerticalScroller(height > max_height);
         scroll.setDrawsBackground(false);
         scroll.setDocumentView(Some(&view));
+        if let Some(origin) = prior_scroll {
+            let max_y = (height - height.min(max_height)).max(0.);
+            let restored = NSPoint::new(origin.x, origin.y.clamp(0., max_y));
+            scroll.contentView().scrollToPoint(restored);
+            scroll.reflectScrolledClipView(&scroll.contentView());
+        }
         self.controller.setView(&scroll);
         self.controller
             .setPreferredContentSize(NSSize::new(372., height.min(max_height)));
-        if let Some(item) = self.status_item.as_ref()
-            && let Some(button) = item.button(self.mtm)
-        {
-            let healthy = self
-                .snapshot
-                .status
-                .as_ref()
-                .map(Status::healthy)
-                .unwrap_or(0);
-            let total = self
-                .snapshot
-                .status
-                .as_ref()
-                .map(|s| s.active().len())
-                .unwrap_or(0);
-            let label = match self.snapshot.mode.as_str() {
-                "direct" => "1".into(),
-                "fallback" => "!".into(),
-                "captive" => "log".into(),
-                "offline" => "off".into(),
-                _ => healthy.max(1).to_string(),
-            };
-            button.setTitle(&NSString::from_str(&label));
-            button.setFont(Some(&NSFont::systemFontOfSize_weight(11., unsafe {
-                NSFontWeightSemibold
-            })));
-            button.setImage(Some(&signal_image(
-                self.mtm,
-                if self.snapshot.mode == "offline" {
-                    0
-                } else {
-                    healthy.max(1)
-                },
-                total,
-                &tint(&self.snapshot),
-            )));
-            button.setImagePosition(NSCellImagePosition::ImageLeading);
-            item.setLength(NSVariableStatusItemLength);
-        }
-        self.render_menu(delegate);
     }
     fn render_menu(&self, delegate: &Delegate) {
         self.menu.removeAllItems();
@@ -600,6 +658,7 @@ impl Ui {
         for (title, tag, key) in [
             ("Riprova reti", 32, "r"),
             ("Login Wi-Fi", 30, "l"),
+            ("Download paralleli", 10, "w"),
             ("Apri dashboard", 40, "d"),
             ("Esci (torna a internet default)", 50, "q"),
         ] {
@@ -614,6 +673,7 @@ impl Ui {
             .currentEvent()
             .is_some_and(|e| e.r#type() == NSEventType::RightMouseUp);
         if right {
+            self.render_menu(delegate);
             let item = self.status_item.as_ref().unwrap();
             item.setMenu(Some(&self.menu));
             unsafe {
@@ -626,7 +686,9 @@ impl Ui {
             unsafe { self.popover.performClose(None) };
         } else {
             self.evaluate();
-            self.render(delegate);
+            if self.panel_dirty || self.controller.view().downcast::<NSScrollView>().is_err() {
+                self.render_panel(delegate);
+            }
             self.popover.showRelativeToRect_ofView_preferredEdge(
                 button.bounds(),
                 &button,
@@ -686,7 +748,9 @@ impl Ui {
             }
             tag if tag >= 10000 => {
                 let index = (tag - 10000) as usize;
-                if let Some(job) = self.jobs.get(index) {
+                if let Some(id) = self.rendered_job_ids.get(index)
+                    && let Some(job) = self.jobs.iter().find(|job| &job.id == id)
+                {
                     if job.state == "completed" {
                         let url = NSURL::fileURLWithPath(&NSString::from_str(&job.output));
                         NSWorkspace::sharedWorkspace()
@@ -774,7 +838,8 @@ impl Ui {
         };
         self.send(request);
     }
-    fn render_jobs(&self, delegate: &Delegate) {
+    fn render_jobs(&mut self, delegate: &Delegate) {
+        self.rendered_job_ids = self.jobs.iter().map(|job| job.id.clone()).collect();
         if let Some(downloads) = self.downloads.as_ref() {
             network_chips(&downloads.network, self.snapshot.status.as_ref());
             let width = downloads.jobs_scroll.contentSize().width.max(1.);
@@ -846,6 +911,14 @@ fn menu_item(
         item.setTarget(Some(delegate));
     }
     menu.addItem(&item);
+}
+fn tint_key(snapshot: &Snapshot) -> &'static str {
+    match snapshot.mode.as_str() {
+        "balanced" | "proxy-on" => "proxy",
+        "direct" | "fallback" | "manual-off" => "direct",
+        "offline" => "offline",
+        _ => "warn",
+    }
 }
 fn tint(snapshot: &Snapshot) -> Retained<NSColor> {
     match snapshot.mode.as_str() {
@@ -1135,6 +1208,20 @@ fn compact_label(
     secondary: bool,
 ) {
     let height = compact_height(view, text, width, size, bold);
+    compact_label_with_height(view, text, x, y, width, height, size, bold, secondary);
+}
+#[allow(clippy::too_many_arguments)]
+fn compact_label_with_height(
+    view: &NSView,
+    text: &str,
+    x: f64,
+    y: &mut f64,
+    width: f64,
+    height: f64,
+    size: f64,
+    bold: bool,
+    secondary: bool,
+) {
     let field = label(
         view.mtm(),
         text,
@@ -1338,7 +1425,11 @@ pub fn panel_view(
     let bars = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(22., 22., 18., 16.));
     bars.setImage(Some(&signal_image(
         mtm,
-        healthy.max(1),
+        if snapshot.mode == "offline" {
+            0
+        } else {
+            healthy
+        },
         links.len(),
         &mode_color,
     )));
@@ -1619,13 +1710,14 @@ pub fn panel_view(
         if let Some(problem) = link.probe_error() {
             rows.push(problem);
         }
-        let height = 7.
-            + 17.
-            + rows
-                .iter()
-                .map(|text| compact_height(&view, text, 320., 9.5, false) + 3.)
-                .sum::<f64>()
-            + 11.;
+        let row_heights: Vec<(String, f64)> = rows
+            .into_iter()
+            .map(|text| {
+                let h = compact_height(&view, &text, 320., 9.5, false);
+                (text, h)
+            })
+            .collect();
+        let height = 7. + 17. + row_heights.iter().map(|(_, h)| h + 3.).sum::<f64>() + 11.;
         box_(&view, rect(16., top, 340., height));
         let dot = if link.quarantined {
             danger_color()
@@ -1678,8 +1770,8 @@ pub fn panel_view(
         detail_field.setAlignment(NSTextAlignment::Right);
         detail_field.setToolTip(Some(&NSString::from_str(&detail)));
         let mut row_y = top + 24.;
-        for text in rows {
-            compact_label(&view, &text, 26., &mut row_y, 320., 9.5, false, true);
+        for (text, h) in row_heights {
+            compact_label_with_height(&view, &text, 26., &mut row_y, 320., h, 9.5, false, true);
         }
         quality_bar(
             &view,
@@ -1744,7 +1836,7 @@ pub fn panel_view(
         &view,
         "Dashboard",
         "chart.line.uptrend.xyaxis",
-        rect(16., y, 105., 28.),
+        rect(16., y, 95., 28.),
         40,
         target,
         link_color(),
@@ -1754,9 +1846,21 @@ pub fn panel_view(
     );
     tinted_button(
         &view,
+        "Download",
+        "arrow.down.circle",
+        rect(117., y, 92., 28.),
+        10,
+        target,
+        link_color(),
+        false,
+        true,
+        false,
+    );
+    tinted_button(
+        &view,
         "Panic",
         "exclamationmark.octagon.fill",
-        rect(128., y, 77., 28.),
+        rect(215., y, 77., 28.),
         20,
         target,
         danger_color(),
@@ -2040,19 +2144,23 @@ pub fn run() -> i32 {
     let mtm = MainThreadMarker::new().expect("SmartLB starts on main thread");
     let paths = Paths::discover();
     let Some(lock) = lock(&paths) else {
-        eprintln!("SmartLB è già in esecuzione: esco senza toccare il proxy.");
+        eprintln!(
+            "SmartLB è già in esecuzione (o lock non disponibile): esco senza toccare il proxy."
+        );
         return 0;
     };
-    portal::warmup();
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let delegate = Delegate::new(mtm);
-    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    PORTAL.with(|p| *p.borrow_mut() = Some(Portal::new(paths.clone(), mtm)));
-    UI.with(|s| *s.borrow_mut() = Some(Ui::new(mtm, paths, lock)));
-    app.run();
-    UI.with(|s| *s.borrow_mut() = None);
-    PORTAL.with(|s| *s.borrow_mut() = None);
+    autoreleasepool(|_| {
+        portal::warmup();
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let delegate = Delegate::new(mtm);
+        app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        PORTAL.with(|p| *p.borrow_mut() = Some(Portal::new(paths.clone(), mtm)));
+        UI.with(|s| *s.borrow_mut() = Some(Ui::new(mtm, paths, lock)));
+        app.run();
+        UI.with(|s| *s.borrow_mut() = None);
+        PORTAL.with(|s| *s.borrow_mut() = None);
+    });
     0
 }
 

@@ -275,6 +275,114 @@ fn network() -> Result<(), String> {
             == Transition::Enable,
         "manual on captive second route",
     )?;
+    // Single captive path with SOCKS active must fail open even if direct is not proven yet.
+    for (pref, proxy_ok) in [
+        (Preference::Automatic, false),
+        (Preference::Automatic, true),
+        (Preference::On, true),
+    ] {
+        let d = decide_network(
+            &Signals {
+                paths: 1,
+                daemon: true,
+                proxy_ok,
+                direct_ok: false,
+                by_ip: false,
+                captive: true,
+            },
+            &DecisionInput {
+                proxy_enabled: true,
+                preference: pref,
+                ..input.clone()
+            },
+        );
+        check(
+            &mut n,
+            d.action == Transition::Disable && d.mode == "captive",
+            "single captive path fails open",
+        )?;
+    }
+    // Dwell net_state reflects unknown when direct_ok is false.
+    let dwell = decide_network(
+        &base,
+        &DecisionInput {
+            since_switch: 2.,
+            ..input.clone()
+        },
+    );
+    check(
+        &mut n,
+        dwell.action == Transition::Keep && dwell.net_state == "unknown",
+        "dwell preserves unknown direct state",
+    )?;
+    // Preference::On captive recovery advances from healthy_rounds=0 -> 1 -> 2 -> Enable.
+    check(
+        &mut n,
+        decide_network(
+            &Signals {
+                captive: true,
+                ..base.clone()
+            },
+            &DecisionInput {
+                preference: Preference::On,
+                healthy_rounds: 0,
+                ..input.clone()
+            },
+        )
+        .action
+            == Transition::Keep,
+        "manual on captive requires two healthy rounds",
+    )?;
+    check(
+        &mut n,
+        decide_network(
+            &Signals {
+                captive: true,
+                ..base.clone()
+            },
+            &DecisionInput {
+                preference: Preference::On,
+                healthy_rounds: 2,
+                ..input.clone()
+            },
+        )
+        .action
+            == Transition::Enable,
+        "manual on captive recovers after two healthy rounds",
+    )?;
+    // Coordinator availability gates automatic proxy mutations (never sends --generation 0).
+    let enable_decision = decide_network(&base, &input);
+    let coord_ok = CoordinatorState {
+        available: true,
+        generation: 4,
+        ..Default::default()
+    };
+    check(
+        &mut n,
+        !should_apply_auto_decision(&enable_decision, &CoordinatorState::default())
+            && should_apply_auto_decision(&enable_decision, &coord_ok),
+        "unavailable coordinator blocks automatic proxy mutation",
+    )?;
+    // Non-Wi-Fi captive detected via raw_direct == "captive" feeds captive signal.
+    let wired_captive = decide_network(
+        &Signals {
+            paths: 1,
+            daemon: true,
+            proxy_ok: false,
+            direct_ok: false,
+            captive: true,
+            ..Default::default()
+        },
+        &DecisionInput {
+            proxy_enabled: true,
+            ..input.clone()
+        },
+    );
+    check(
+        &mut n,
+        wired_captive.action == Transition::Disable && wired_captive.mode == "captive",
+        "non-wifi captive fails open cleanly",
+    )?;
     for proxy in [false, true] {
         let d = decide_network(
             &Signals {

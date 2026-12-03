@@ -57,7 +57,7 @@ impl Server {
         stop: CancellationToken,
     ) -> io::Result<()> {
         let cancellation = stop.child_token();
-        let slots = Arc::new(Semaphore::new(32));
+        let slots = Arc::new(Semaphore::new(64));
         let mut tasks = JoinSet::new();
         let result = loop {
             tokio::select! {
@@ -109,6 +109,7 @@ impl Server {
         }
     }
     async fn handle(&self, mut conn: TcpStream) {
+        configure_tcp_keepalive(&conn);
         let handshake = timeout(Duration::from_secs(5), async {
             self.authenticate(&mut conn).await?;
             match read_request(&mut conn).await {
@@ -128,11 +129,43 @@ impl Server {
             reply(&mut conn, 4).await;
             return;
         };
+        configure_tcp_keepalive(&upstream);
         reply(&mut conn, 0).await;
         let (mut cr, mut cw) = conn.split();
         let (mut ur, mut uw) = upstream.split();
-        tokio::select! {_=copy_idle(&mut cr,&mut uw,self.idle_timeout)=>{},_=copy_idle(&mut ur,&mut cw,self.idle_timeout)=>{}}
+        let drain = self.idle_timeout.min(Duration::from_secs(15));
+        let upload = copy_idle(&mut cr, &mut uw, self.idle_timeout);
+        let download = copy_idle(&mut ur, &mut cw, self.idle_timeout);
+        tokio::pin!(upload);
+        tokio::pin!(download);
+        let first_upload = tokio::select! {
+            res = &mut upload => {
+                if res.is_err() {
+                    return;
+                }
+                true
+            }
+            res = &mut download => {
+                if res.is_err() {
+                    return;
+                }
+                false
+            }
+        };
+        let _ = if first_upload {
+            timeout(drain, download).await
+        } else {
+            timeout(drain, upload).await
+        };
     }
+}
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
 }
 fn constant_equal(a: &[u8], b: &[u8]) -> bool {
     let mut different = a.len() ^ b.len();
@@ -159,6 +192,7 @@ async fn copy_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "portal idle timeout"))??;
         if n == 0 {
+            let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
             return Ok(());
         }
         timeout(idle, writer.write_all(&buf[..n]))
@@ -644,6 +678,7 @@ fn dns_answer(data: &[u8], host: &str, id: u16) -> io::Result<(Vec<IpAddr>, Opti
     }
     let mut target = host.to_ascii_lowercase();
     let mut alias = None;
+    let mut seen_aliases = std::collections::BTreeSet::from([target.clone()]);
     for _ in 0..8 {
         let ips = records
             .iter()
@@ -658,6 +693,9 @@ fn dns_answer(data: &[u8], host: &str, id: u16) -> io::Result<(Vec<IpAddr>, Opti
             .find(|(owner, _, c)| owner == &target && c.is_some())
             .and_then(|(_, _, c)| c.clone())
         {
+            if !seen_aliases.insert(next.clone()) {
+                return Err(io::Error::other("DNS CNAME cycle"));
+            }
             target = next.clone();
             alias = Some(next);
         } else {
@@ -1030,5 +1068,62 @@ mod tests {
         assert!(dns_answer(&data, "portal.example", id + 1).is_err());
         let mut offset = 0;
         assert!(dns_name(&[0xc0, 0], &mut offset).is_err());
+
+        // CNAME cycle must reject immediately instead of spinning all alias steps.
+        let mut cname_loop = dns_query("a.example", id).unwrap();
+        cname_loop[2] = 0x81;
+        cname_loop[3] = 0x80;
+        cname_loop[7] = 1;
+        cname_loop.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 12]);
+        assert!(dns_answer(&cname_loop, "a.example", id).is_err());
+    }
+    #[tokio::test]
+    async fn client_half_close_still_receives_full_portal_response() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let dial: Dial = Arc::new(move |_, _| Box::pin(TcpStream::connect(upstream_addr)));
+        let server = Arc::new(Server::new(dial).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let run = tokio::spawn(server.clone().serve(listener, stop.clone()));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        let mut pair = [0; 2];
+        client.read_exact(&mut pair).await.unwrap();
+        let mut auth = vec![1, server.endpoint.username.len() as u8];
+        auth.extend_from_slice(server.endpoint.username.as_bytes());
+        auth.push(server.endpoint.password.len() as u8);
+        auth.extend_from_slice(server.endpoint.password.as_bytes());
+        client.write_all(&auth).await.unwrap();
+        client.read_exact(&mut pair).await.unwrap();
+        client
+            .write_all(&[
+                5, 1, 0, 3, 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 80,
+            ])
+            .await
+            .unwrap();
+        let (mut remote, _) = upstream.accept().await.unwrap();
+        let mut reply_buf = [0; 10];
+        client.read_exact(&mut reply_buf).await.unwrap();
+        client
+            .write_all(b"POST /login HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut req = Vec::new();
+        remote.read_to_end(&mut req).await.unwrap();
+        assert_eq!(&req, b"POST /login HTTP/1.0\r\n\r\n");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        remote
+            .write_all(b"HTTP/1.0 200 OK\r\n\r\nSuccess")
+            .await
+            .unwrap();
+        remote.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"HTTP/1.0 200 OK\r\n\r\nSuccess");
+        stop.cancel();
+        let _ = timeout(Duration::from_secs(1), run).await;
     }
 }

@@ -42,19 +42,32 @@ impl Writer {
     }
     fn rotate(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        let backup = self.path.with_file_name(format!(
-            "{}.1",
-            self.path.file_name().unwrap().to_string_lossy()
-        ));
-        let _ = fs::remove_file(&backup);
-        fs::rename(&self.path, backup)?;
-        self.file = OpenOptions::new()
+        let Some(name) = self.path.file_name() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "log path has no file name",
+            ));
+        };
+        let backup = self
+            .path
+            .with_file_name(format!("{}.1", name.to_string_lossy()));
+        fs::rename(&self.path, &backup)?;
+        match OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o644)
-            .open(&self.path)?;
-        self.size = 0;
-        Ok(())
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.file = file;
+                self.size = 0;
+                Ok(())
+            }
+            Err(open_err) => {
+                let _ = fs::rename(&backup, &self.path);
+                Err(open_err)
+            }
+        }
     }
 }
 impl Write for Writer {

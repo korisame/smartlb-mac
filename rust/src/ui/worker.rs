@@ -57,7 +57,11 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn line(&self) -> &str {
         match self.mode.as_str() {
-            "manual-off" => "Proxy spento da te, internet diretto",
+            "manual-off" => match self.net_state.as_str() {
+                "captive" => "Proxy spento da te, login rete richiesto",
+                "offline" => "Proxy spento da te, nessuna connessione",
+                _ => "Proxy spento da te, internet diretto",
+            },
             "dns-fallback" => "DNS di sistema rotto, risolve SmartLB",
             "direct" => "Internet diretto verificato",
             "fallback" => "Proxy in pausa, internet diretto",
@@ -133,11 +137,27 @@ struct History {
     snapshot: Snapshot,
     last_note: String,
     last_log: Option<Instant>,
+    last_socks_err: Option<(String, Instant)>,
+    last_direct_err: Option<(String, Instant)>,
+    last_captive_probe: Option<Instant>,
+    last_captive_key: String,
+    last_captive_state: String,
 }
 #[derive(Debug)]
 pub struct CommandResult {
     pub status: i32,
     pub output: String,
+    pub stderr: String,
+}
+impl CommandResult {
+    pub fn error_text(&self) -> &str {
+        let err = self.stderr.trim();
+        if !err.is_empty() {
+            err
+        } else {
+            self.output.trim()
+        }
+    }
 }
 async fn command(
     path: impl AsRef<std::ffi::OsStr>,
@@ -149,19 +169,18 @@ async fn command(
     match tokio::time::timeout(Duration::from_secs(timeout), child.output()).await {
         Ok(Ok(out)) => CommandResult {
             status: out.status.code().unwrap_or(-1),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
+            output: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         },
         Ok(Err(e)) => CommandResult {
             status: -1,
-            output: e.to_string(),
+            output: String::new(),
+            stderr: e.to_string(),
         },
         Err(_) => CommandResult {
             status: -1,
-            output: "Tempo di attesa del comando scaduto".into(),
+            output: String::new(),
+            stderr: "Tempo di attesa del comando scaduto".into(),
         },
     }
 }
@@ -181,13 +200,39 @@ async fn ctl(paths: &Paths, args: &[&str]) -> CommandResult {
     )
     .await
 }
-async fn shell(path: &str, args: &[&str]) -> String {
-    command(path, &strings(args), 8).await.output.trim().into()
-}
 async fn socks_enabled() -> bool {
-    shell("/usr/sbin/scutil", &["--proxy"])
-        .await
-        .contains("SOCKSEnable : 1")
+    crate::control::any_socks_enabled().await.unwrap_or(false)
+}
+fn coordinator_state_from_paths(paths: &Paths) -> CoordinatorState {
+    let opts = crate::control::proxyctl::Options {
+        dir: paths.state.clone(),
+        ..Default::default()
+    };
+    let snap = crate::control::proxyctl::Controller::new(opts).snapshot();
+    CoordinatorState {
+        generation: snap.generation,
+        proxy: snap.proxy,
+        preference: match snap.preference.as_str() {
+            "on" => Preference::On,
+            "off" => Preference::Off,
+            _ => Preference::Automatic,
+        },
+        consistent: snap.consistent,
+        seconds_since_safety: if snap.seconds_since_safety < 1e8 {
+            snap.seconds_since_safety
+        } else {
+            f64::INFINITY
+        },
+        retry_after_s: snap.retry_after_s,
+        rearms_in_window: snap.rearms_in_window,
+        max_rearms: if snap.max_rearms == 0 {
+            3
+        } else {
+            snap.max_rearms
+        },
+        safety_window_s: snap.safety_window_s,
+        available: true,
+    }
 }
 async fn listening() -> bool {
     tokio::time::timeout(
@@ -197,129 +242,324 @@ async fn listening() -> bool {
     .await
     .is_ok_and(|r| r.is_ok())
 }
-async fn connectivity(_paths: &Paths, route: &str) -> bool {
-    let r = crate::control::connectivity::check(
+async fn connectivity_raw(route: &str) -> crate::control::connectivity::ConnectivityResult {
+    crate::control::connectivity::check(
         route == "socks",
         tokio_util::sync::CancellationToken::new(),
     )
-    .await;
-    r.reachable && !r.target.is_empty()
+    .await
 }
-async fn apple(device: Option<&str>) -> String {
-    let mut args = vec![
-        "--noproxy",
-        "*",
-        "-s",
-        "--connect-timeout",
-        "1",
-        "--max-time",
-        "2",
-        "--max-filesize",
-        "16384",
-        "-w",
-        "\n%{http_code}",
-        "http://captive.apple.com/hotspot-detect.html",
-    ];
-    if let Some(device) = device {
-        args.splice(0..0, ["--interface", device]);
-    }
-    captive_response(&shell("/usr/bin/curl", &args).await).into()
-}
-async fn wifi(status: Option<&Status>, old: &Snapshot) -> (String, String, String, bool) {
-    let mut device = status
-        .and_then(|s| {
-            s.ifaces
-                .iter()
-                .find(|i| i.active() && i.hardware_port == "Wi-Fi")
-        })
-        .map(|i| i.name.clone())
-        .unwrap_or_default();
-    if device.is_empty() {
-        let ports = shell("/usr/sbin/networksetup", &["-listallhardwareports"]).await;
-        let mut lines = ports.lines();
-        while let Some(line) = lines.next() {
-            if line == "Hardware Port: Wi-Fi" {
-                device = lines
-                    .next()
-                    .and_then(|s| s.strip_prefix("Device: "))
-                    .unwrap_or("")
-                    .into();
-                break;
-            }
+async fn connectivity(h: &mut History, route: &str) -> bool {
+    let r = connectivity_raw(route).await;
+    let ok = r.reachable && !r.target.is_empty();
+    let slot = if route == "socks" {
+        &mut h.last_socks_err
+    } else {
+        &mut h.last_direct_err
+    };
+    if ok {
+        *slot = None;
+    } else {
+        let summary = if r.failures.is_empty() {
+            "unreachable".to_string()
+        } else {
+            r.failures.join("; ")
+        };
+        let should_log = match slot {
+            Some((prev, at)) => prev != &summary || at.elapsed() >= Duration::from_secs(60),
+            None => true,
+        };
+        if should_log {
+            eprintln!(
+                "{} app ev=connectivity_fail route={} err={}",
+                chrono::Local::now().to_rfc3339(),
+                route,
+                summary
+            );
+            *slot = Some((summary, Instant::now()));
         }
     }
-    if device.is_empty() {
-        return (String::new(), device, "offline".into(), false);
-    }
-    let address = shell("/usr/sbin/ipconfig", &["getifaddr", &device]).await;
-    if address.parse::<std::net::Ipv4Addr>().is_err() {
-        return (String::new(), device, "offline".into(), false);
-    }
-    let router = shell("/usr/sbin/ipconfig", &["getoption", &device, "router"]).await;
-    let key = format!("{device}:{address}:{router}");
-    let state = apple(Some(&device)).await;
-    let pending = keep_captive(key == old.wifi_key && old.wifi_pending, &state);
-    (key, device, state, pending)
+    ok
 }
-async fn evaluate(paths: &Paths, client: &reqwest::Client, h: &mut History) -> Snapshot {
-    let raw = ctl(paths, &["proxy-state"]).await;
-    let coord = if raw.status == 0 {
-        coordinator_state(&raw.output).unwrap_or_default()
-    } else {
-        CoordinatorState::default()
-    };
-    let daemon = listening().await;
-    let status = match client
-        .get("http://127.0.0.1:8473/status")
-        .timeout(Duration::from_secs(1))
+struct ProbeClients {
+    api: reqwest::Client,
+    captive_direct: reqwest::Client,
+    by_ip_socks: Option<reqwest::Client>,
+}
+impl ProbeClients {
+    fn new() -> Self {
+        let api = reqwest::Client::builder()
+            .no_proxy()
+            .tls_built_in_root_certs(false)
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("UI network client");
+        let captive_direct = reqwest::Client::builder()
+            .no_proxy()
+            .tls_built_in_root_certs(false)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("UI captive client");
+        let by_ip_socks = reqwest::Proxy::all("socks5h://127.0.0.1:1080")
+            .ok()
+            .and_then(|proxy| {
+                reqwest::Client::builder()
+                    .proxy(proxy)
+                    .tls_built_in_root_certs(false)
+                    .tls_built_in_webpki_certs(true)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(1))
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .ok()
+            });
+        Self {
+            api,
+            captive_direct,
+            by_ip_socks,
+        }
+    }
+}
+fn parse_http_captive_response(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))?;
+    let status_line = head.lines().next()?;
+    let code = status_line.split_whitespace().nth(1)?;
+    if code.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(format!("{}\n{code}", body.trim()))
+}
+async fn read_http_captive_bound(iface: &crate::model::Interface) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addrs = crate::dns::resolve_on_interface_family(
+        iface,
+        "captive.apple.com",
+        80,
+        Duration::from_millis(900),
+        false,
+    )
+    .await
+    .ok()?;
+    for addr in addrs {
+        let Ok(mut stream) =
+            crate::platform::connect_bound(iface, addr, Duration::from_secs(1)).await
+        else {
+            continue;
+        };
+        let req = b"GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\nConnection: close\r\n\r\n";
+        if stream.write_all(req).await.is_err() {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(2048);
+        if tokio::time::timeout(
+            Duration::from_secs(2),
+            stream.take(16384).read_to_end(&mut buf),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+            && let Some(formatted) = parse_http_captive_response(&buf)
+        {
+            return Some(formatted);
+        }
+    }
+    None
+}
+async fn apple(clients: &ProbeClients, iface: Option<&crate::model::Interface>) -> String {
+    if let Some(iface) = iface {
+        let raw = read_http_captive_bound(iface).await.unwrap_or_default();
+        return captive_response(&raw).into();
+    }
+    let raw = match clients
+        .captive_direct
+        .get("http://captive.apple.com/hotspot-detect.html")
         .send()
         .await
     {
-        Ok(r) if r.status().is_success() => r.json::<Status>().await.ok(),
-        _ => None,
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            let mut body = Vec::new();
+            while body.len() < 16384
+                && let Ok(Some(chunk)) = resp.chunk().await
+            {
+                let remaining = 16384 - body.len();
+                let take = chunk.len().min(remaining);
+                body.extend_from_slice(&chunk[..take]);
+            }
+            format!("{}\n{code}", String::from_utf8_lossy(&body).trim())
+        }
+        Err(_) => String::new(),
     };
+    captive_response(&raw).into()
+}
+struct WifiCandidate {
+    key: String,
+    device: String,
+    iface: Option<crate::model::Interface>,
+}
+async fn find_wifi(status: Option<&Status>) -> Option<WifiCandidate> {
+    if let Some(iface) = status.and_then(|s| {
+        s.ifaces
+            .iter()
+            .find(|i| i.active() && i.hardware_port == "Wi-Fi")
+    }) {
+        if iface.ipv4.parse::<std::net::Ipv4Addr>().is_ok() {
+            let key = format!("{}:{}:{}", iface.name, iface.ipv4, iface.gateway);
+            let model_iface = crate::model::Interface {
+                name: iface.name.clone(),
+                hardware_port: iface.hardware_port.clone(),
+                index: iface.index.unwrap_or(0),
+                ipv4: iface.ipv4.clone(),
+                ipv6: vec![],
+                gateway: iface.gateway.clone(),
+                dns: iface.dns.clone(),
+                network: iface.network.clone(),
+                epoch: 0,
+                cellular: false,
+            };
+            return Some(WifiCandidate {
+                key,
+                device: iface.name.clone(),
+                iface: (model_iface.index > 0).then_some(model_iface),
+            });
+        }
+        return None;
+    }
+    let discovered = crate::platform::discover().await.ok()?;
+    let iface = discovered
+        .into_iter()
+        .find(|i| i.index > 0 && i.hardware_port == "Wi-Fi")?;
+    if iface.ipv4.parse::<std::net::Ipv4Addr>().is_err() {
+        return None;
+    }
+    let key = format!("{}:{}:{}", iface.name, iface.ipv4, iface.gateway);
+    let device = iface.name.clone();
+    Some(WifiCandidate {
+        key,
+        device,
+        iface: Some(iface),
+    })
+}
+async fn wifi(
+    clients: &ProbeClients,
+    status: Option<&Status>,
+    h: &mut History,
+) -> (String, String, String, bool) {
+    let Some(candidate) = find_wifi(status).await else {
+        h.last_captive_key.clear();
+        h.last_captive_state.clear();
+        h.last_captive_probe = None;
+        return (String::new(), String::new(), "offline".into(), false);
+    };
+    let probe_due = candidate.key != h.last_captive_key
+        || h.last_captive_state != "open"
+        || h.last_captive_probe
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(25));
+    let state = if probe_due {
+        let probed = apple(clients, candidate.iface.as_ref()).await;
+        h.last_captive_key = candidate.key.clone();
+        h.last_captive_state = probed.clone();
+        h.last_captive_probe = Some(Instant::now());
+        probed
+    } else {
+        h.last_captive_state.clone()
+    };
+    let pending = keep_captive(
+        candidate.key == h.snapshot.wifi_key && h.snapshot.wifi_pending,
+        &state,
+    );
+    (candidate.key, candidate.device, state, pending)
+}
+async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Snapshot {
+    let coord_paths = paths.clone();
+    let (coord, daemon, status, mut proxy) = tokio::join!(
+        async move {
+            tokio::task::spawn_blocking(move || coordinator_state_from_paths(&coord_paths))
+                .await
+                .unwrap_or_default()
+        },
+        listening(),
+        async {
+            match clients
+                .api
+                .get("http://127.0.0.1:8473/status")
+                .timeout(Duration::from_secs(1))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r.json::<Status>().await.ok(),
+                _ => None,
+            }
+        },
+        socks_enabled()
+    );
     let paths_count = status
         .as_ref()
         .map(|s| s.ifaces.iter().filter(|i| i.usable()).count())
         .unwrap_or(0);
-    let mut proxy = socks_enabled().await;
-    let (key, device, wifi_state, captive) = wifi(status.as_ref(), &h.snapshot).await;
-    let proxy_ok = daemon && connectivity(paths, "socks").await;
+    let ((key, device, wifi_state, wifi_captive), proxy_conn_ok) =
+        tokio::join!(wifi(clients, status.as_ref(), h), async {
+            if daemon {
+                let r = connectivity_raw("socks").await;
+                Some(r)
+            } else {
+                None
+            }
+        });
+    let proxy_ok = if let Some(r) = proxy_conn_ok {
+        let ok = r.reachable && !r.target.is_empty();
+        if ok {
+            h.last_socks_err = None;
+        } else {
+            let summary = if r.failures.is_empty() {
+                "unreachable".to_string()
+            } else {
+                r.failures.join("; ")
+            };
+            let should_log = match &h.last_socks_err {
+                Some((prev, at)) => prev != &summary || at.elapsed() >= Duration::from_secs(60),
+                None => true,
+            };
+            if should_log {
+                eprintln!(
+                    "{} app ev=connectivity_fail route=socks err={}",
+                    chrono::Local::now().to_rfc3339(),
+                    summary
+                );
+                h.last_socks_err = Some((summary, Instant::now()));
+            }
+        }
+        ok
+    } else {
+        false
+    };
     let mut raw_direct = "unknown".to_string();
-    if !proxy_ok || !proxy || captive || coord.preference == Preference::Off || paths_count < 2 {
-        raw_direct = if connectivity(paths, "direct").await {
+    if !proxy_ok || !proxy || wifi_captive || coord.preference == Preference::Off || paths_count < 2
+    {
+        raw_direct = if connectivity(h, "direct").await {
             "open".into()
         } else {
-            let a = apple(None).await;
+            let a = apple(clients, None).await;
             if a == "captive" { a } else { "offline".into() }
         };
     }
+    let captive = wifi_captive || raw_direct == "captive";
     let direct_ok = raw_direct == "open";
-    let by_ip = if daemon && !proxy_ok && !direct_ok {
-        let code = shell(
-            "/usr/bin/curl",
-            &[
-                "--socks5-hostname",
-                "127.0.0.1:1080",
-                "-s",
-                "--connect-timeout",
-                "1",
-                "--max-time",
-                "2",
-                "-o",
-                "/dev/null",
-                "-w",
-                "%{http_code}",
-                "https://1.1.1.1/",
-            ],
-        )
-        .await;
-        !code.is_empty() && code != "000"
+    let by_ip = if daemon
+        && !proxy_ok
+        && !direct_ok
+        && let Some(socks_client) = clients.by_ip_socks.as_ref()
+    {
+        socks_client.get("https://1.1.1.1/").send().await.is_ok()
     } else {
         false
     };
     let same = coord.available && h.generation == coord.generation;
-    h.healthy = if proxy_ok && !captive {
+    h.healthy = if proxy_ok && (!captive || coord.preference == Preference::On) {
         if same { h.healthy + 1 } else { 1 }
     } else {
         0
@@ -353,7 +593,7 @@ async fn evaluate(paths: &Paths, client: &reqwest::Client, h: &mut History) -> S
             preference: coord.preference,
         },
     );
-    if decision.action != Transition::Keep {
+    if should_apply_auto_decision(&decision, &coord) {
         let enable = decision.action == Transition::Enable;
         let generation = coord.generation.to_string();
         let reason = format!("app_{}", decision.mode);
@@ -386,9 +626,11 @@ async fn evaluate(paths: &Paths, client: &reqwest::Client, h: &mut History) -> S
         if result.status != 0 {
             eprintln!(
                 "SmartLB app proxy command refused: {}",
-                first_line(&result.output)
+                first_line(result.error_text())
             );
         }
+    } else if decision.action != Transition::Keep {
+        h.last_note = "coord_unavailable".into();
     }
     if h.snapshot.mode != decision.mode
         || h.last_log
@@ -480,161 +722,198 @@ pub fn start(paths: Paths) -> Worker {
                 .build()
                 .expect("UI network runtime");
             runtime.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .tls_built_in_native_certs(false)
-                    .timeout(Duration::from_secs(8))
-                    .build()
-                    .expect("UI network client");
+                let clients = ProbeClients::new();
+                let client = &clients.api;
                 let mut history = History::default();
-                while let Ok(request) = requests.recv() {
-                    match request {
-                        Request::RecheckNetworks => {
-                            let result =
-                                api_request(&paths, &client, "/networks/recheck", Some(json!({})))
-                                    .await;
-                            history.snapshot.message = match result {
-                                Ok(_) => None,
-                                Err(error) => Some(format!("Verifica non avviata: {error}")),
-                            };
-                            let snapshot = evaluate(&paths, &client, &mut history).await;
-                            history.snapshot = snapshot.clone();
-                            let _ = events.send(Event::Snapshot {
-                                snapshot: Box::new(snapshot),
-                                manual: true,
-                            });
+                while let Ok(first) = requests.recv() {
+                    let mut batch = vec![first];
+                    while let Ok(more) = requests.try_recv() {
+                        batch.push(more);
+                    }
+                    // Coalesce stale background Evaluate polls and serve Quit/Panic immediately.
+                    if let Some(quit_req) = batch
+                        .iter()
+                        .position(|r| matches!(r, Request::Quit | Request::Panic))
+                        .map(|idx| batch.swap_remove(idx))
+                    {
+                        let r = if matches!(quit_req, Request::Panic) {
+                            ctl(&paths, &["panic"]).await
+                        } else {
+                            ctl(
+                                &paths,
+                                &["sysproxy-off", "--mode", "auto", "--reason", "app_quit"],
+                            )
+                            .await
+                        };
+                        let result = if r.status == 0 {
+                            Ok(r.output)
+                        } else {
+                            Err(r.output)
+                        };
+                        let _ = events.send(Event::Quit(result));
+                        break;
+                    }
+                    let mut seen_evaluate = false;
+                    let mut filtered = Vec::with_capacity(batch.len());
+                    for req in batch.into_iter().rev() {
+                        if matches!(req, Request::Evaluate) {
+                            if seen_evaluate {
+                                continue;
+                            }
+                            seen_evaluate = true;
                         }
-                        Request::Evaluate => {
-                            let snapshot = evaluate(&paths, &client, &mut history).await;
-                            history.snapshot = snapshot.clone();
-                            let _ = events.send(Event::Snapshot {
-                                snapshot: Box::new(snapshot),
-                                manual: false,
-                            });
-                        }
-                        Request::Toggle { enable, retry_now } => {
-                            let mut message = None;
-                            let note;
-                            if enable {
-                                let result =
-                                    manual_enable(&mut LiveManualControl(&paths), retry_now).await;
-                                message = result.message;
-                                note = result.note;
-                            } else {
-                                let r = ctl(
+                        filtered.push(req);
+                    }
+                    filtered.reverse();
+                    for request in filtered {
+                        match request {
+                            Request::RecheckNetworks => {
+                                let result = api_request(
                                     &paths,
-                                    &["sysproxy-off", "--mode", "manual", "--reason", "app_toggle"],
-                                )
-                                .await;
-                                note = format!("off:{}", r.status);
-                                if r.status != 0 {
-                                    message = Some(format!(
-                                        "Non sono riuscito a spegnere il proxy: {}",
-                                        first_line(&r.output)
-                                    ));
-                                }
-                            }
-                            let actual = socks_enabled().await;
-                            if actual != enable && message.is_none() {
-                                message = Some(
-                                    if enable {
-                                        "Il proxy è rimasto spento: riprova tra poco."
-                                    } else {
-                                        "Non sono riuscito a spegnere il proxy: riprova."
-                                    }
-                                    .into(),
-                                );
-                            }
-                            println!(
-                                "{} app ev=proxy_manual requested={} actual={} esito={}",
-                                chrono::Local::now().to_rfc3339(),
-                                enable,
-                                actual,
-                                note
-                            );
-                            history.last_switch = Some(Instant::now());
-                            history.healthy = 0;
-                            history.snapshot.message = message;
-                            let snapshot = evaluate(&paths, &client, &mut history).await;
-                            history.snapshot = snapshot.clone();
-                            let _ = events.send(Event::Snapshot {
-                                snapshot: Box::new(snapshot),
-                                manual: true,
-                            });
-                        }
-                        Request::Downloads => {
-                            let _ = events.send(Event::Downloads(jobs(&paths, &client).await));
-                        }
-                        Request::Start { url, output, hash } => {
-                            let result = async {
-                                let parsed = url::Url::parse(url.trim()).map_err(|_| {
-                                    "Inserisci il collegamento HTTPS diretto al file.".to_string()
-                                })?;
-                                if parsed.scheme() != "https" || parsed.host_str().is_none() {
-                                    return Err(
-                                        "Inserisci il collegamento HTTPS diretto al file.".into()
-                                    );
-                                }
-                                if output.is_empty() {
-                                    return Err("Scegli dove salvare il file.".into());
-                                }
-                                if std::path::Path::new(&output).exists() {
-                                    return Err(
-                                        "Il file esiste già. Scegli un nome nuovo per conservarlo."
-                                            .into(),
-                                    );
-                                }
-                                let mut payload =
-                                    json!({"url":url.trim(),"output":output,"streams":8});
-                                if !hash.trim().is_empty() {
-                                    payload["sha256"] = json!(hash.trim());
-                                }
-                                api_request(&paths, &client, "/downloads", Some(payload)).await?;
-                                jobs(&paths, &client).await
-                            }
-                            .await;
-                            let _ = events.send(Event::Downloads(result));
-                        }
-                        Request::Cancel(id) => {
-                            let result = async {
-                                api_request(
-                                    &paths,
-                                    &client,
-                                    &format!("/downloads/{id}/cancel"),
+                                    client,
+                                    "/networks/recheck",
                                     Some(json!({})),
                                 )
-                                .await?;
-                                jobs(&paths, &client).await
+                                .await;
+                                history.snapshot.message = match result {
+                                    Ok(_) => None,
+                                    Err(error) => Some(format!("Verifica non avviata: {error}")),
+                                };
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
                             }
-                            .await;
-                            let _ = events.send(Event::Downloads(result));
-                        }
-                        Request::MigratePreference(legacy) => {
-                            let ok = if let Some(value) = legacy.filter(|v| v == "on" || v == "off")
-                            {
-                                ctl(&paths, &["proxy-pref", &value]).await.status == 0
-                            } else {
-                                true
-                            };
-                            let _ = events.send(Event::Migration(ok));
-                        }
-                        Request::Quit | Request::Panic => {
-                            let r = if matches!(request, Request::Panic) {
-                                ctl(&paths, &["panic"]).await
-                            } else {
-                                ctl(
-                                    &paths,
-                                    &["sysproxy-off", "--mode", "auto", "--reason", "app_quit"],
-                                )
-                                .await
-                            };
-                            let result = if r.status == 0 {
-                                Ok(r.output)
-                            } else {
-                                Err(r.output)
-                            };
-                            let _ = events.send(Event::Quit(result));
-                            break;
+                            Request::Evaluate => {
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: false,
+                                });
+                            }
+                            Request::Toggle { enable, retry_now } => {
+                                let mut message = None;
+                                let note;
+                                if enable {
+                                    let result =
+                                        manual_enable(&mut LiveManualControl(&paths), retry_now)
+                                            .await;
+                                    message = result.message;
+                                    note = result.note;
+                                } else {
+                                    let r = ctl(
+                                        &paths,
+                                        &[
+                                            "sysproxy-off",
+                                            "--mode",
+                                            "manual",
+                                            "--reason",
+                                            "app_toggle",
+                                        ],
+                                    )
+                                    .await;
+                                    note = format!("off:{}", r.status);
+                                    if r.status != 0 {
+                                        message = Some(format!(
+                                            "Non sono riuscito a spegnere il proxy: {}",
+                                            first_line(r.error_text())
+                                        ));
+                                    }
+                                }
+                                let actual = socks_enabled().await;
+                                if actual != enable && message.is_none() {
+                                    message = Some(
+                                        if enable {
+                                            "Il proxy è rimasto spento: riprova tra poco."
+                                        } else {
+                                            "Non sono riuscito a spegnere il proxy: riprova."
+                                        }
+                                        .into(),
+                                    );
+                                }
+                                println!(
+                                    "{} app ev=proxy_manual requested={} actual={} esito={}",
+                                    chrono::Local::now().to_rfc3339(),
+                                    enable,
+                                    actual,
+                                    note
+                                );
+                                history.last_switch = Some(Instant::now());
+                                history.healthy = 0;
+                                history.snapshot.message = message;
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::Downloads => {
+                                let _ = events.send(Event::Downloads(jobs(&paths, client).await));
+                            }
+                            Request::Start { url, output, hash } => {
+                                let result = async {
+                                    let parsed = url::Url::parse(url.trim()).map_err(|_| {
+                                        "Inserisci il collegamento HTTPS diretto al file."
+                                            .to_string()
+                                    })?;
+                                    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                                        return Err(
+                                            "Inserisci il collegamento HTTPS diretto al file."
+                                                .into(),
+                                        );
+                                    }
+                                    if output.is_empty() {
+                                        return Err("Scegli dove salvare il file.".into());
+                                    }
+                                    if std::path::Path::new(&output).exists() {
+                                        return Err(
+                                            "Il file esiste già. Scegli un nome nuovo per conservarlo."
+                                                .into(),
+                                        );
+                                    }
+                                    let mut payload =
+                                        json!({"url":url.trim(),"output":output,"streams":8});
+                                    if !hash.trim().is_empty() {
+                                        payload["sha256"] = json!(hash.trim());
+                                    }
+                                    api_request(&paths, client, "/downloads", Some(payload)).await?;
+                                    jobs(&paths, client).await
+                                }
+                                .await;
+                                let _ = events.send(Event::Downloads(result));
+                            }
+                            Request::Cancel(id) => {
+                                let result = async {
+                                    api_request(
+                                        &paths,
+                                        client,
+                                        &format!("/downloads/{id}/cancel"),
+                                        Some(json!({})),
+                                    )
+                                    .await?;
+                                    jobs(&paths, client).await
+                                }
+                                .await;
+                                let _ = events.send(Event::Downloads(result));
+                            }
+                            Request::MigratePreference(legacy) => {
+                                let ok =
+                                    if let Some(value) = legacy.filter(|v| v == "on" || v == "off")
+                                    {
+                                        ctl(&paths, &["proxy-pref", &value]).await.status == 0
+                                    } else {
+                                        true
+                                    };
+                                let _ = events.send(Event::Migration(ok));
+                            }
+                            Request::Quit | Request::Panic => unreachable!(),
                         }
                     }
                 }
@@ -663,7 +942,21 @@ impl ManualControl for LiveManualControl<'_> {
         command(self.0.ctl(), &arguments, timeout).await
     }
     async fn healthy(&mut self) -> bool {
-        listening().await && connectivity(self.0, "socks").await
+        if !listening().await {
+            return false;
+        }
+        let r = connectivity_raw("socks").await;
+        if !(r.reachable && !r.target.is_empty()) {
+            if !r.failures.is_empty() {
+                eprintln!(
+                    "{} app ev=connectivity_fail route=socks_manual err={}",
+                    chrono::Local::now().to_rfc3339(),
+                    r.failures.join("; ")
+                );
+            }
+            return false;
+        }
+        true
     }
 }
 async fn manual_enable(control: &mut impl ManualControl, retry_now: bool) -> ManualEnableResult {
@@ -672,7 +965,7 @@ async fn manual_enable(control: &mut impl ManualControl, retry_now: bool) -> Man
         return ManualEnableResult {
             message: Some(format!(
                 "Non riesco a salvare la richiesta: {}",
-                first_line(&preference.output)
+                first_line(preference.error_text())
             )),
             note: "preferenza_fallita".into(),
         };
@@ -728,7 +1021,7 @@ async fn manual_enable(control: &mut impl ManualControl, retry_now: bool) -> Man
             } else {
                 "Non sono riuscito ad accendere il proxy."
             },
-            first_line(&result.output)
+            first_line(result.error_text())
         ))
     };
     ManualEnableResult {
@@ -755,6 +1048,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
             self.replies.pop_front().unwrap_or(CommandResult {
                 status: 0,
                 output: String::new(),
+                stderr: String::new(),
             })
         }
         async fn healthy(&mut self) -> bool {
@@ -770,6 +1064,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
                 .map(|(status, output)| CommandResult {
                     status,
                     output: output.into(),
+                    stderr: String::new(),
                 })
                 .collect(),
             healthy,
@@ -833,6 +1128,20 @@ pub fn manual_contract_self_test() -> Result<(), String> {
                     "retry rejects untrusted coordinator before proof",
                 )?;
             }
+            let mut snap = Snapshot {
+                mode: "manual-off".into(),
+                net_state: "captive".into(),
+                ..Default::default()
+            };
+            require(
+                snap.line().contains("login rete"),
+                "manual-off captive line",
+            )?;
+            snap.net_state = "offline".into();
+            require(
+                snap.line().contains("nessuna connessione"),
+                "manual-off offline line",
+            )?;
             Ok(())
         })
 }

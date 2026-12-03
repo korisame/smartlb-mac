@@ -112,8 +112,13 @@ fn xml(value: &str) -> String {
 
 fn write_file(path: &Path, value: &str) -> Result<()> {
     use std::io::Write;
-    fs::create_dir_all(path.parent().ok_or("missing file parent")?)?;
-    let temporary = path.with_extension(format!("{}.stage", uuid::Uuid::new_v4()));
+    let parent = path.parent().ok_or("missing file parent")?;
+    fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("smartlb");
+    let temporary = parent.join(format!(".{name}-{}.stage", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -183,6 +188,13 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
     if !base.is_absolute() || !applications.is_absolute() || !agents.is_absolute() {
         return Err("service preparation requires absolute paths".into());
     }
+    let logs_dir = agents.parent().unwrap_or(agents).join("Logs/smartlb");
+    fs::create_dir_all(&logs_dir)?;
+    fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700))?;
+    let smartlbd_out = logs_dir.join("smartlbd.out.log").display().to_string();
+    let smartlbd_err = logs_dir.join("smartlbd.err.log").display().to_string();
+    let guard_log = logs_dir.join("smartlb-guard.log").display().to_string();
+    let menubar_log = logs_dir.join("smartlb-menubar.log").display().to_string();
     let services = [
         (
             "com.shaun.smartlbd",
@@ -196,16 +208,16 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
                     .display()
                     .to_string(),
             ],
-            "/tmp/smartlbd.out.log",
-            "/tmp/smartlbd.err.log",
+            smartlbd_out,
+            smartlbd_err,
             true,
         ),
         (
             "com.shaun.smartlb-guard",
             "SmartLB - Protezione connessione",
             vec![base.join("bin/smartlb-guard").display().to_string()],
-            "/tmp/smartlb-guard.log",
-            "/tmp/smartlb-guard.log",
+            guard_log.clone(),
+            guard_log,
             true,
         ),
         (
@@ -216,8 +228,8 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
                     .display()
                     .to_string(),
             ],
-            "/tmp/smartlb-menubar.log",
-            "/tmp/smartlb-menubar.log",
+            menubar_log.clone(),
+            menubar_log,
             false,
         ),
     ];
@@ -230,9 +242,7 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
             0o755,
         )?;
         let icon = app.join("Contents/Resources/AppIcon.icns");
-        if !icon.is_file() {
-            atomic_copy(&base.join("menubar/SmartLB.icns"), &icon, 0o644)?;
-        }
+        atomic_copy(&base.join("menubar/SmartLB.icns"), &icon, 0o644)?;
         let name_xml = xml(name);
         write_file(
             &app.join("Contents/Info.plist"),
@@ -266,9 +276,12 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
         } else {
             "<dict><key>SuccessfulExit</key><false/></dict>"
         };
-        // The guard completes an already-owned proxy rollback before exiting:
-        // lock 8s + mutation 30s + probe/runtime teardown and a small margin.
-        let exit_timeout = if label == "com.shaun.smartlb-guard" {
+        // Both guard and menubar may run an emergency/quit proxy rollback on exit:
+        // lock 8s + mutation 30s + teardown margin.
+        let exit_timeout = if matches!(
+            label,
+            "com.shaun.smartlb-guard" | "com.shaun.smartlb-menubar"
+        ) {
             45
         } else {
             20
@@ -276,7 +289,9 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
         write_file(
             &agents.join(format!("{label}.plist")),
             &format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>AssociatedBundleIdentifiers</key><array><string>{label}.named</string></array><key>ProgramArguments</key><array>{arguments_xml}</array><key>RunAtLoad</key><true/><key>KeepAlive</key>{keep}<key>ThrottleInterval</key><integer>5</integer><key>ExitTimeOut</key><integer>{exit_timeout}</integer><key>StandardOutPath</key><string>{stdout}</string><key>StandardErrorPath</key><string>{stderr}</string></dict></plist>\n"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>AssociatedBundleIdentifiers</key><array><string>{label}.named</string></array><key>ProgramArguments</key><array>{arguments_xml}</array><key>RunAtLoad</key><true/><key>KeepAlive</key>{keep}<key>ThrottleInterval</key><integer>5</integer><key>ExitTimeOut</key><integer>{exit_timeout}</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
+                xml(&stdout),
+                xml(&stderr),
             ),
         )?;
     }
@@ -522,15 +537,155 @@ fn install_route_helper(source: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
+fn check_codesign_valid(path: &Path) -> bool {
+    Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn check_daemon_healthz(addr: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let Ok(sock) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_secs(1)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let reply = String::from_utf8_lossy(&buf[..n]);
+    reply.contains("200") && reply.contains("\"ok\":true")
+}
+
+fn plist_exit_timeout(contents: &str) -> Option<u32> {
+    let key = "<key>ExitTimeOut</key>";
+    let (_, after) = contents.split_once(key)?;
+    let (_, num_start) = after.split_once("<integer>")?;
+    let (num, _) = num_start.split_once("</integer>")?;
+    num.trim().parse().ok()
+}
+
+fn doctor() -> Result<()> {
+    let base = root();
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME unavailable")?;
+    let mut issues = Vec::new();
+    for (_, destination) in BINARIES {
+        let p = base.join("bin").join(destination);
+        if !p.is_file() {
+            issues.push(format!("missing binary: {}", p.display()));
+        } else {
+            println!("ok binary {}", p.display());
+        }
+    }
+    let app = base.join("SmartLB.app");
+    if !app.is_dir() || !check_codesign_valid(&app) {
+        issues.push(format!(
+            "invalid or missing SmartLB.app signature: {}",
+            app.display()
+        ));
+    } else {
+        println!("ok codesign {}", app.display());
+    }
+    let agents = home.join("Library/LaunchAgents");
+    for label in [
+        "com.shaun.smartlbd",
+        "com.shaun.smartlb-guard",
+        "com.shaun.smartlb-menubar",
+    ] {
+        let plist = agents.join(format!("{label}.plist"));
+        match fs::read_to_string(&plist) {
+            Ok(raw) => {
+                let timeout = plist_exit_timeout(&raw);
+                if matches!(
+                    label,
+                    "com.shaun.smartlb-guard" | "com.shaun.smartlb-menubar"
+                ) && timeout.is_none_or(|t| t < 45)
+                {
+                    issues.push(format!(
+                        "{}: ExitTimeOut={timeout:?} (<45s)",
+                        plist.display()
+                    ));
+                } else {
+                    println!("ok plist {} ExitTimeOut={timeout:?}", plist.display());
+                }
+            }
+            Err(e) => issues.push(format!("missing plist {}: {e}", plist.display())),
+        }
+    }
+    // SAFETY: getuid reads current user ID with no side effects.
+    let uid = unsafe { libc::getuid() };
+    let helper_bin = Path::new("/Library/PrivilegedHelperTools/com.shaun.smartlb-route-helper");
+    let helper_plist = Path::new("/Library/LaunchDaemons/com.shaun.smartlb-route-helper.plist");
+    let helper_sock = PathBuf::from(format!("/var/run/com.shaun.smartlb-route-{uid}.sock"));
+    if helper_bin.is_file() && helper_plist.is_file() && helper_sock.exists() {
+        let sock_mode = fs::metadata(&helper_sock)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        println!(
+            "ok route-helper socket={} mode={sock_mode:03o}",
+            helper_sock.display()
+        );
+    } else {
+        println!(
+            "warn route-helper not active (bin={}, plist={}, sock={})",
+            helper_bin.is_file(),
+            helper_plist.is_file(),
+            helper_sock.exists()
+        );
+    }
+    let logs = home.join("Library/Logs/smartlb");
+    if logs.is_dir() {
+        let mode = fs::metadata(&logs)?.permissions().mode() & 0o777;
+        let entries = fs::read_dir(&logs)?;
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        println!(
+            "ok logs {} mode={mode:03o} total_bytes={total}",
+            logs.display()
+        );
+    } else {
+        println!("warn logs dir missing: {}", logs.display());
+    }
+    if check_daemon_healthz("127.0.0.1:8473") {
+        println!("ok daemon /healthz reachable on 127.0.0.1:8473");
+    } else {
+        println!("warn daemon /healthz not reachable on 127.0.0.1:8473");
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues.join("; ").into())
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("bundle") if args.len() == 1 => bundle(),
         Some("verify") if args.len() == 1 => verify(),
         Some("icon") if args.len() == 1 => icon(),
+        Some("doctor") if args.len() == 1 => doctor(),
         Some("prepare-services") if args.len() == 4 => prepare_services(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3])),
         Some("install-route-helper") if args.len() == 3 => args[2].parse::<u32>().map_err(Into::into).and_then(|uid| install_route_helper(Path::new(&args[1]), uid)),
-        _ => Err("usage: smartlb-maintenance bundle | verify | icon | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root)".into()),
+        _ => Err("usage: smartlb-maintenance bundle | verify | icon | doctor | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root)".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -630,5 +785,25 @@ mod tests {
             0o755
         );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+    }
+    #[test]
+    fn write_file_uses_hidden_stage_name_and_parses_plist_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("com.shaun.test.plist");
+        write_file(
+            &target,
+            "<dict><key>ExitTimeOut</key><integer>45</integer></dict>",
+        )
+        .unwrap();
+        assert_eq!(
+            plist_exit_timeout(&fs::read_to_string(&target).unwrap()),
+            Some(45)
+        );
+        let visible_files: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert_eq!(visible_files.len(), 1);
     }
 }

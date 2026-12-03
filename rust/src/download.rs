@@ -27,6 +27,8 @@ const EARLY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_JOBS: usize = 128;
+const MAX_FINISHED_HISTORY: usize = 50;
+const TAIL_HEDGE_DELAY: Duration = Duration::from_secs(2);
 const MAX_CLIENTS: usize = 32;
 const CLIENT_TTL: Duration = Duration::from_secs(30);
 const PATH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -347,7 +349,22 @@ impl DownloadManager {
         prepared.cleanup = false;
         let status = job.snapshot();
         let manager = self.clone();
+        struct TaskPartGuard {
+            path: PathBuf,
+            disarm: bool,
+        }
+        impl Drop for TaskPartGuard {
+            fn drop(&mut self) {
+                if !self.disarm {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
         tokio::spawn(async move {
+            let mut part_guard = TaskPartGuard {
+                path: part.clone(),
+                disarm: false,
+            };
             {
                 let mut status = job.status.lock().unwrap();
                 if !job.cancel.is_cancelled() {
@@ -358,7 +375,10 @@ impl DownloadManager {
                 .execute(&job, &request, &url, Arc::new(file), &part, &output)
                 .await;
             job.clients.lock().await.clear();
-            if result.is_err() {
+            if result.is_ok() {
+                part_guard.disarm = true;
+            } else {
+                part_guard.disarm = true;
                 let cleanup = part.clone();
                 let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(cleanup)).await;
             }
@@ -381,6 +401,10 @@ impl DownloadManager {
                     }
                 }
                 *job.ended.lock().unwrap() = Some(Instant::now());
+            }
+            {
+                let mut jobs = manager.jobs.lock().unwrap();
+                prune_finished_jobs(&mut jobs.jobs, MAX_FINISHED_HISTORY);
             }
             let network = manager.network.clone();
             let _ = tokio::task::spawn_blocking(move || network.persist()).await;
@@ -713,9 +737,22 @@ impl DownloadManager {
         metadata: &Metadata,
         file: Arc<File>,
     ) -> Result<(), String> {
+        use std::collections::BTreeSet;
+        struct ChunkPlan {
+            next: u64,
+            total: u64,
+            active: BTreeMap<u64, (u64, Instant, String)>,
+            done: BTreeSet<u64>,
+        }
         let total = metadata.total.ok_or("missing range object size")?;
-        // A cursor is a bounded dynamic queue: O(worker_count) state even for huge files.
-        let cursor = Arc::new(Mutex::new(0u64));
+        // A cursor + bounded active-tail map keeps O(worker_count) state while allowing
+        // idle workers on alternate healthy interfaces to hedge a stalled slow tail chunk.
+        let plan = Arc::new(Mutex::new(ChunkPlan {
+            next: 0,
+            total,
+            active: BTreeMap::new(),
+            done: BTreeSet::new(),
+        }));
         let chunks = total.div_ceil(CHUNK_BYTES);
         let worker_count = request
             .streams
@@ -739,7 +776,7 @@ impl DownloadManager {
         let abort = CancellationToken::new();
         let mut workers = FuturesUnordered::new();
         for lease in initial {
-            let cursor = cursor.clone();
+            let plan = plan.clone();
             let file = file.clone();
             let abort = abort.clone();
             workers.push(async move {
@@ -749,22 +786,33 @@ impl DownloadManager {
                         return Ok(());
                     }
                     check_cancel(job)?;
-                    let probe_backlog = {
-                        let next = cursor.lock().unwrap();
-                        if *next >= total {
-                            return Ok(());
-                        }
-                        let remaining = total.saturating_sub(*next);
-                        (remaining >= CHUNK_BYTES * (worker_count as u64 + 1)).then_some(remaining)
+                    let (probe_backlog, tail_hedge) = {
+                        let p = plan.lock().unwrap();
+                        let remaining = p.total.saturating_sub(p.next);
+                        let backlog = (remaining >= CHUNK_BYTES * (worker_count as u64 + 1))
+                            .then_some(remaining);
+                        let hedge = (p.next >= p.total)
+                            .then(|| {
+                                p.active
+                                    .iter()
+                                    .find(|(s, (_, started, _))| {
+                                        !p.done.contains(s) && started.elapsed() >= TAIL_HEDGE_DELAY
+                                    })
+                                    .map(|(s, (e, _, iface))| (*s, *e, iface.clone()))
+                            })
+                            .flatten();
+                        (backlog, hedge)
                     };
                     let mut excluded = Vec::new();
-                    // Acquire immediately when possible, but reserve a normal
-                    // range before waiting for admission. Otherwise another
-                    // worker could finish the remaining work while this one
-                    // waits unnecessarily for a path that is no longer needed.
+                    if let Some((_, _, ref slow_iface)) = tail_hedge {
+                        excluded.push(slow_iface.clone());
+                    }
                     let lease = initial
                         .take()
-                        .filter(|l| self.network.validate(&l.iface, true))
+                        .filter(|l| {
+                            self.network.validate(&l.iface, true)
+                                && !excluded.contains(&l.iface.name)
+                        })
                         .or_else(|| self.choose(&mut excluded, 0, probe_backlog));
                     let chunk_bytes = if lease.as_ref().is_some_and(|lease| lease.early_bulk_probe)
                     {
@@ -772,23 +820,42 @@ impl DownloadManager {
                     } else {
                         CHUNK_BYTES
                     };
-                    let start = {
-                        let mut next = cursor.lock().unwrap();
-                        if *next >= total {
+                    let (start, end, is_hedge) = {
+                        let mut p = plan.lock().unwrap();
+                        if p.next < p.total {
+                            let start = p.next;
+                            p.next = p.next.saturating_add(chunk_bytes).min(p.total);
+                            let end = start.saturating_add(chunk_bytes - 1).min(p.total - 1);
+                            let iface_name = lease
+                                .as_ref()
+                                .map(|l| l.iface.name.clone())
+                                .unwrap_or_default();
+                            p.active.insert(start, (end, Instant::now(), iface_name));
+                            (start, end, false)
+                        } else if let Some((h_start, h_end, _)) = p
+                            .active
+                            .iter()
+                            .find(|(s, (_, started, _))| {
+                                !p.done.contains(s) && started.elapsed() >= TAIL_HEDGE_DELAY
+                            })
+                            .map(|(s, (e, _, iface))| (*s, *e, iface.clone()))
+                        {
+                            if lease.is_none() {
+                                return Ok(());
+                            }
+                            (h_start, h_end, true)
+                        } else {
                             return Ok(());
                         }
-                        let start = *next;
-                        *next = (*next).saturating_add(chunk_bytes).min(total);
-                        start
                     };
-                    let end = start.saturating_add(chunk_bytes - 1).min(total - 1);
                     let mut last = "no admitted healthy interface".to_string();
                     let mut pending_lease = lease;
                     let mut success = false;
                     for attempt in 0..ATTEMPTS {
                         check_cancel(job)?;
-                        if abort.is_cancelled() {
-                            return Ok(());
+                        if abort.is_cancelled() || plan.lock().unwrap().done.contains(&start) {
+                            success = true;
+                            break;
                         }
                         let lease = pending_lease
                             .take()
@@ -848,6 +915,14 @@ impl DownloadManager {
                                 return Err("interface epoch changed".into());
                             }
                             let length = body.len() as u64;
+                            let claimed = {
+                                let mut p = plan.lock().unwrap();
+                                p.active.remove(&start);
+                                p.done.insert(start)
+                            };
+                            if !claimed {
+                                return Ok::<(), String>(());
+                            }
                             let destination = file.clone();
                             tokio::task::spawn_blocking(move || {
                                 write_all_at(&destination, &body, start)
@@ -874,6 +949,10 @@ impl DownloadManager {
                                 break;
                             }
                             Err(error) => {
+                                if plan.lock().unwrap().done.contains(&start) {
+                                    success = true;
+                                    break;
+                                }
                                 job.invalidate_client(iface).await;
                                 job.retried(
                                     iface,
@@ -898,6 +977,15 @@ impl DownloadManager {
                         }
                     }
                     if !success {
+                        let mut p = plan.lock().unwrap();
+                        if !is_hedge {
+                            p.active.remove(&start);
+                        } else if p.active.contains_key(&start) {
+                            return Ok(());
+                        }
+                        if p.done.contains(&start) {
+                            continue;
+                        }
                         return Err(last);
                     }
                 }
@@ -1182,6 +1270,8 @@ impl DownloadManager {
             .http1_only()
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(10))
+            .tls_built_in_native_certs(false)
+            .tls_built_in_webpki_certs(true)
             .user_agent("SmartLB/3 artifact-client");
         #[cfg(test)]
         if self.network.allow_loopback_tests()
@@ -1207,7 +1297,7 @@ impl DownloadManager {
         }
         crate::platform::build_http_client(builder)
             .await
-            .map_err(|_| "cannot build bound HTTPS client".into())
+            .map_err(|error| format!("tls: cannot build bound HTTPS client: {error}"))
     }
     async fn send(
         &self,
@@ -1226,8 +1316,14 @@ impl DownloadManager {
             biased;
             _ = job.cancel.cancelled() => return Err("download cancelled".into()),
             result = tokio::time::timeout(IO_TIMEOUT, builder.send()) => {
-                result.map_err(|_| "transport: artifact response headers stalled")?
-                    .map_err(|_| "transport: bound artifact request failed")?
+                result.map_err(|_| "transport: artifact response headers stalled".to_string())?
+                    .map_err(|error| {
+                        if is_tls_reqwest_error(&error) {
+                            format!("tls: bound artifact TLS verification failed: {error}")
+                        } else {
+                            format!("transport: bound artifact request failed: {error}")
+                        }
+                    })?
             }
         };
         bound_interface_name(iface, self.network.allow_loopback_tests())?;
@@ -1335,9 +1431,7 @@ fn is_strong_etag(value: &str) -> bool {
 }
 impl Identity {
     fn from_response(response: &Response) -> Self {
-        if let Some(etag) = header_text(response, header::ETAG)
-            .filter(|v| v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
-        {
+        if let Some(etag) = header_text(response, header::ETAG).filter(|v| is_strong_etag(v)) {
             Self::Strong(etag.into())
         } else if let Some(modified) = header_text(response, header::LAST_MODIFIED) {
             Self::Modified(modified.into())
@@ -1373,6 +1467,22 @@ struct Metadata {
     identity: Identity,
     ranges: bool,
 }
+fn prune_finished_jobs(jobs: &mut BTreeMap<String, Arc<Job>>, max_finished: usize) {
+    let mut finished: Vec<(Instant, String)> = jobs
+        .iter()
+        .filter(|(_, job)| job.ended.lock().unwrap().is_some())
+        .map(|(id, job)| (job.started, id.clone()))
+        .collect();
+    if finished.len() <= max_finished {
+        return;
+    }
+    finished.sort_by_key(|(started, _)| *started);
+    let excess = finished.len() - max_finished;
+    for (_, id) in finished.into_iter().take(excess) {
+        jobs.remove(&id);
+    }
+}
+
 fn check_cancel(job: &Job) -> Result<(), String> {
     if job.cancel.is_cancelled() {
         Err("download cancelled".into())
@@ -1574,6 +1684,23 @@ fn bound_interface_name(iface: &Interface, fixture: bool) -> Result<String, Stri
     Ok(unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
         .to_string_lossy()
         .into())
+}
+fn is_tls_reqwest_error(error: &reqwest::Error) -> bool {
+    if error.is_builder() {
+        return true;
+    }
+    let mut parts = vec![error.to_string()];
+    let mut source = std::error::Error::source(error);
+    while let Some(part) = source {
+        parts.push(part.to_string());
+        source = part.source();
+    }
+    parts.into_iter().any(|part| {
+        let lower = part.to_ascii_lowercase();
+        ["certificate", "tls", "ssl", "handshake", "issuer"]
+            .iter()
+            .any(|word| lower.contains(word))
+    })
 }
 
 #[cfg(test)]
@@ -2572,5 +2699,95 @@ mod tests {
             .unwrap();
         assert_eq!(addresses, vec!["[::1]:443".parse::<SocketAddr>().unwrap()]);
         server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn tls_verification_error_preserves_cause_and_does_not_penalize_healthy_iface() {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let server_cert = cert.cert.der().clone();
+        let key = tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
+            cert.signing_key.serialize_der(),
+        );
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![server_cert], key.into())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let server = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut iface = loopback();
+        iface.ipv4 = "127.0.0.1".into();
+        iface.ipv6.clear();
+        let mut cfg = NetworkConfig::new(dir.path().into());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![iface]);
+        let network = Network::new(cfg).unwrap();
+        let manager = DownloadManager::new(network.clone());
+        let output = dir.path().join("untrusted.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url: format!("https://127.0.0.1:{port}/file.bin"),
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: None,
+                expected_representation: None,
+            })
+            .await
+            .unwrap();
+        let final_status = wait_terminal(&manager, &job.id).await;
+        assert_eq!(final_status.state, "failed");
+        let err = final_status.error.unwrap_or_default();
+        assert!(err.starts_with("tls:"), "unexpected error: {err}");
+        let snap = network.snapshot();
+        assert!(!snap[0].quarantined);
+        assert_eq!(snap[0].health, "active");
+        server.abort();
+    }
+    #[test]
+    fn strong_etag_validation_and_finished_history_cap() {
+        assert!(is_strong_etag("\"abc-123\""));
+        assert!(!is_strong_etag("W/\"weak\""));
+        assert!(!is_strong_etag("\"bad etag space\""));
+
+        let now = Instant::now();
+        let mut jobs = BTreeMap::new();
+        for i in 0..(MAX_FINISHED_HISTORY + 5) {
+            let id = format!("job-{i:03}");
+            let job = Arc::new(Job {
+                status: Mutex::new(JobStatus {
+                    id: id.clone(),
+                    url_host: "example.test".into(),
+                    output: "/tmp/out".into(),
+                    state: "completed".into(),
+                    total_bytes: 0,
+                    completed_bytes: 0,
+                    network_bytes: 0,
+                    retry_bytes: 0,
+                    speed_mbps: 0.0,
+                    per_interface: BTreeMap::new(),
+                    error: None,
+                    sha256: None,
+                    transfer_mode: "single".into(),
+                }),
+                started: now + Duration::from_secs(i as u64),
+                ended: Mutex::new(Some(now)),
+                cancel: CancellationToken::new(),
+                clients: tokio::sync::Mutex::new(BTreeMap::new()),
+                publication: Mutex::new(Publication::Finished),
+            });
+            jobs.insert(id, job);
+        }
+        prune_finished_jobs(&mut jobs, MAX_FINISHED_HISTORY);
+        assert_eq!(jobs.len(), MAX_FINISHED_HISTORY);
+        assert!(!jobs.contains_key("job-000"));
+        assert!(jobs.contains_key(&format!("job-{:03}", MAX_FINISHED_HISTORY + 4)));
     }
 }

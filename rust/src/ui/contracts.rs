@@ -15,6 +15,12 @@ pub struct IfaceStatus {
     pub index: Option<u32>,
     pub hardware_port: String,
     pub ipv4: String,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub gateway: String,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub network: String,
+    #[serde(default)]
+    pub dns: Vec<String>,
     pub rtt_ms: f64,
     pub loss: f64,
     pub samples: u64,
@@ -61,6 +67,7 @@ impl IfaceStatus {
     pub fn usable(&self) -> bool {
         self.active()
             && !self.quarantined
+            && (self.health.is_empty() || self.health == "active")
             && self
                 .automatic_eligible
                 .or(self.bulk_eligible)
@@ -71,10 +78,7 @@ impl IfaceStatus {
                 })
     }
     pub fn healthy(&self) -> bool {
-        self.loss < 0.5
-            && self.samples >= 3
-            && !self.quarantined
-            && (self.health.is_empty() || self.health == "active")
+        self.usable()
     }
     pub fn quality(&self) -> f64 {
         let latency = if self.rtt_ms <= 0. {
@@ -359,6 +363,7 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
         if i.proxy_enabled {
             return keep(mode, "open");
         }
+        let net = if s.direct_ok { "open" } else { "unknown" };
         let delay = match i.rearms {
             0 => 30.,
             1 => 120.,
@@ -368,10 +373,10 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
             .retry_after
             .unwrap_or_else(|| (delay - i.since_safety).max(0.));
         if wait > 0. {
-            return keep("attesa", if s.direct_ok { "open" } else { "unknown" });
+            return keep("attesa", net);
         }
         if i.healthy_rounds < 2 {
-            return keep("verifica", if s.direct_ok { "open" } else { "unknown" });
+            return keep("verifica", net);
         }
         if i.since_switch >= 8. {
             return Decision {
@@ -380,7 +385,7 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
                 net_state: "open".into(),
             };
         }
-        keep("fallback", "open")
+        keep("fallback", net)
     };
     if i.preference == Preference::Off {
         return off(
@@ -394,23 +399,15 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
             },
         );
     }
-    // With fewer than two proven paths, never enable balancing. If direct
-    // access is verified, return to it; otherwise preserve the existing path
-    // rather than interrupting the user's only potential connectivity.
-    if s.paths < 2 && s.daemon {
-        return if s.direct_ok {
-            off("direct", "open")
-        } else {
-            keep("verifica", if s.captive { "captive" } else { "unknown" })
-        };
-    }
+    // Captive portals must always fail open when no proven second path exists so
+    // the user can complete login directly over the captive link.
     if s.captive {
-        if i.preference == Preference::On && s.daemon && s.proxy_ok {
+        if s.paths >= 2 && i.preference == Preference::On && s.daemon && s.proxy_ok {
             let mut d = on("balanced");
             d.net_state = "captive".into();
             return d;
         }
-        if s.proxy_ok && !s.direct_ok {
+        if s.paths >= 2 && s.proxy_ok && !s.direct_ok {
             return keep("captive", "captive");
         }
         return off("captive", "captive");
@@ -421,11 +418,18 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
             if s.direct_ok { "open" } else { "offline" },
         );
     }
-    if s.paths < 2 && s.direct_ok {
-        return off("direct", "open");
+    // With fewer than two proven paths, never enable balancing. If direct
+    // access is verified, return to it; otherwise preserve the existing path
+    // rather than interrupting the user's only potential connectivity.
+    if s.paths < 2 {
+        return if s.direct_ok {
+            off("direct", "open")
+        } else {
+            keep("verifica", "unknown")
+        };
     }
     if s.proxy_ok {
-        return on(if s.paths < 2 { "proxy-on" } else { "balanced" });
+        return on("balanced");
     }
     if s.direct_ok {
         if i.proxy_enabled && i.failure_rounds < 2 {
@@ -444,6 +448,9 @@ pub fn decide_network(s: &Signals, i: &DecisionInput) -> Decision {
         );
     }
     keep("verifica", "unknown")
+}
+pub fn should_apply_auto_decision(decision: &Decision, coord: &CoordinatorState) -> bool {
+    decision.action != Transition::Keep && coord.available
 }
 pub fn captive_response(raw: &str) -> &'static str {
     let (body, code) = raw.trim().rsplit_once('\n').unwrap_or(("", raw.trim()));

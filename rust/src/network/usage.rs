@@ -55,10 +55,13 @@ impl Usage {
     pub fn current_month() -> String {
         Local::now().format("%Y-%m").to_string()
     }
-    pub fn roll(&mut self, month: &str) {
+    pub fn roll(&mut self, month: &str) -> bool {
         if self.month != month {
             self.month = month.into();
             self.used.clear();
+            true
+        } else {
+            false
         }
     }
     pub fn add(&mut self, name: &str, amount: u64) {

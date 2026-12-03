@@ -190,23 +190,17 @@ async fn run() -> io::Result<()> {
         cancel.child_token(),
     ));
     let mut api_task = tokio::spawn(api::serve(args.status, state, cancel.child_token()));
+    const SUPERVISOR_HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+    const MAX_RAPID_SUPERVISOR_EXITS: u32 = 3;
+    let supervisor_path = args.native_supervisor;
     let mut supervisor = None;
-    if let Some(path) = args.native_supervisor {
-        let child = tokio::process::Command::new(path)
-            .args([
-                "--status",
-                &format!("http://{}/status", args.status),
-                "--config-dir",
-                config_dir
-                    .to_str()
-                    .ok_or_else(|| io::Error::other("invalid config path"))?,
-                "--parent-pid",
-                &std::process::id().to_string(),
-                "--apply",
-            ])
-            .kill_on_drop(true)
-            .spawn()?;
-        supervisor = Some(child);
+    let mut supervisor_started = None;
+    let mut supervisor_backoff = Duration::from_secs(1);
+    let mut supervisor_rapid_exits: u32 = 0;
+    let mut supervisor_respawn_at: Option<tokio::time::Instant> = None;
+    if let Some(path) = supervisor_path.as_deref() {
+        supervisor = Some(spawn_native_supervisor(path, args.status, &config_dir)?);
+        supervisor_started = Some(std::time::Instant::now());
     }
     eprintln!(
         "{} smartlbd-rust ev=start pid={} version={} socks={} status={}",
@@ -217,13 +211,67 @@ async fn run() -> io::Result<()> {
         args.status
     );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let outcome = tokio::select! {
-        result=&mut proxy_task => task_result("SOCKS",result),
-        result=&mut api_task => task_result("API",result),
-        result=&mut health_task => match result {Ok(())=>Err(io::Error::other("health engine stopped")),Err(e)=>Err(io::Error::other(e))},
-        result=async { match supervisor.as_mut() { Some(child)=>child.wait().await, None=>std::future::pending().await } } => Err(io::Error::other(format!("native supervisor stopped: {result:?}"))),
-        _=tokio::signal::ctrl_c()=>Ok(()),
-        _=term.recv()=>Ok(()),
+    let outcome = loop {
+        tokio::select! {
+            result=&mut proxy_task => break task_result("SOCKS",result),
+            result=&mut api_task => break task_result("API",result),
+            result=&mut health_task => break match result {Ok(())=>Err(io::Error::other("health engine stopped")),Err(e)=>Err(io::Error::other(e))},
+            result=async { match supervisor.as_mut() { Some(child)=>child.wait().await, None=>std::future::pending().await } } => {
+                supervisor = None;
+                if supervisor_started.is_some_and(|t| t.elapsed() >= SUPERVISOR_HEALTHY_UPTIME) {
+                    supervisor_rapid_exits = 0;
+                    supervisor_backoff = Duration::from_secs(1);
+                } else {
+                    supervisor_rapid_exits += 1;
+                    if supervisor_rapid_exits >= MAX_RAPID_SUPERVISOR_EXITS {
+                        break Err(io::Error::other(format!(
+                            "native supervisor stopped repeatedly ({supervisor_rapid_exits} rapid exits): {result:?}"
+                        )));
+                    }
+                }
+                eprintln!(
+                    "{} smartlbd-rust ev=native_supervisor_exited status={:?} rapid_exits={} respawn_in_secs={}",
+                    chrono::Local::now().to_rfc3339(),
+                    result,
+                    supervisor_rapid_exits,
+                    supervisor_backoff.as_secs()
+                );
+                supervisor_respawn_at = Some(tokio::time::Instant::now() + supervisor_backoff);
+                supervisor_backoff = (supervisor_backoff * 2).min(Duration::from_secs(15));
+            }
+            _=async { match supervisor_respawn_at { Some(deadline)=>tokio::time::sleep_until(deadline).await, None=>std::future::pending().await } } => {
+                supervisor_respawn_at = None;
+                if let Some(path) = supervisor_path.as_deref() {
+                    match spawn_native_supervisor(path, args.status, &config_dir) {
+                        Ok(child) => {
+                            supervisor = Some(child);
+                            supervisor_started = Some(std::time::Instant::now());
+                            eprintln!(
+                                "{} smartlbd-rust ev=native_supervisor_respawned",
+                                chrono::Local::now().to_rfc3339()
+                            );
+                        }
+                        Err(err) => {
+                            supervisor_rapid_exits += 1;
+                            if supervisor_rapid_exits >= MAX_RAPID_SUPERVISOR_EXITS {
+                                break Err(io::Error::other(format!(
+                                    "native supervisor respawn failed repeatedly: {err}"
+                                )));
+                            }
+                            eprintln!(
+                                "{} smartlbd-rust ev=native_supervisor_spawn_failed error={err} retry_in_secs={}",
+                                chrono::Local::now().to_rfc3339(),
+                                supervisor_backoff.as_secs()
+                            );
+                            supervisor_respawn_at = Some(tokio::time::Instant::now() + supervisor_backoff);
+                            supervisor_backoff = (supervisor_backoff * 2).min(Duration::from_secs(15));
+                        }
+                    }
+                }
+            }
+            _=tokio::signal::ctrl_c()=>break Ok(()),
+            _=term.recv()=>break Ok(()),
+        }
     };
     downloads.close_and_cancel_all();
     cancel.cancel();
@@ -263,6 +311,27 @@ async fn run() -> io::Result<()> {
         chrono::Local::now().to_rfc3339()
     );
     outcome
+}
+
+fn spawn_native_supervisor(
+    path: &std::path::Path,
+    status: SocketAddr,
+    config_dir: &std::path::Path,
+) -> io::Result<tokio::process::Child> {
+    tokio::process::Command::new(path)
+        .args([
+            "--status",
+            &format!("http://{status}/status"),
+            "--config-dir",
+            config_dir
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid config path"))?,
+            "--parent-pid",
+            &std::process::id().to_string(),
+            "--apply",
+        ])
+        .kill_on_drop(true)
+        .spawn()
 }
 
 async fn stop_supervisor(child: &mut tokio::process::Child) {

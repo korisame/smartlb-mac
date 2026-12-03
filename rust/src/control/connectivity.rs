@@ -1,14 +1,28 @@
-//! Authenticated end-to-end HTTPS proof shared by CLI, UI and guard. Local TLS
-//! root preparation is bounded separately; DNS, TLS and payload share five seconds.
+//! Authenticated end-to-end HTTPS proof shared by CLI, UI and guard. Uses
+//! compiled-in Mozilla roots (webpki-roots) so macOS Keychain / trustd boot
+//! delays can never yield an empty RootCertStore; DNS, TLS and payload share
+//! five seconds.
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
-use std::time::{Duration, Instant};
-use tokio::sync::{OnceCell, Semaphore};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 const TIMEOUT: Duration = Duration::from_secs(5);
-static DIRECT: OnceCell<reqwest::Client> = OnceCell::const_new();
-static SOCKS: OnceCell<reqwest::Client> = OnceCell::const_new();
-static PREPARE: Semaphore = Semaphore::const_new(4);
+const CLIENT_TTL: Duration = Duration::from_secs(600);
+struct CachedClient {
+    created: Instant,
+    client: reqwest::Client,
+}
+static DIRECT: Mutex<Option<CachedClient>> = Mutex::new(None);
+static SOCKS: Mutex<Option<CachedClient>> = Mutex::new(None);
+fn cache_for(proxy: bool) -> &'static Mutex<Option<CachedClient>> {
+    if proxy { &SOCKS } else { &DIRECT }
+}
+pub fn invalidate_client(proxy: bool) {
+    *cache_for(proxy).lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
 #[derive(Clone)]
 pub struct Target {
     pub name: String,
@@ -31,47 +45,74 @@ fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_native_certs(false)
+        .tls_built_in_webpki_certs(true)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .pool_max_idle_per_host(0)
         .connect_timeout(TIMEOUT)
         .timeout(TIMEOUT)
 }
 async fn client(proxy: bool) -> Result<reqwest::Client, String> {
-    let cache = if proxy { &SOCKS } else { &DIRECT };
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        cache.get_or_try_init(|| async move {
-            let permit = PREPARE.acquire().await.map_err(|e| e.to_string())?;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let mut b = builder();
-                if proxy {
-                    b = b.proxy(
-                        reqwest::Proxy::all("socks5h://127.0.0.1:1080")
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                b.build().map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        }),
-    )
+    {
+        let mut guard = cache_for(proxy).lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.as_ref()
+            && entry.created.elapsed() < CLIENT_TTL
+        {
+            return Ok(entry.client.clone());
+        }
+        *guard = None;
+    }
+    let built = tokio::task::spawn_blocking(move || {
+        let mut b = builder();
+        if proxy {
+            b = b
+                .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1080").map_err(|e| e.to_string())?);
+        }
+        b.build().map_err(|e| e.to_string())
+    })
     .await
-    .map_err(|_| "local TLS preparation deadline exceeded".to_string())?
-    .cloned()
+    .map_err(|e| e.to_string())??;
+    *cache_for(proxy).lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedClient {
+        created: Instant::now(),
+        client: built.clone(),
+    });
+    Ok(built)
 }
 pub async fn check(proxy: bool, cancellation: CancellationToken) -> ConnectivityResult {
     let start = Instant::now();
     let prepared = tokio::select! { _ = cancellation.cancelled() => Err("cancelled".into()), c = client(proxy) => c };
     match prepared {
-        Ok(client) => check_with_client(client, targets(), cancellation).await,
+        Ok(client) => {
+            let result = check_with_client(client, targets(), cancellation).await;
+            if !result.reachable && result.failures.iter().any(|f| is_tls_failure_message(f)) {
+                invalidate_client(proxy);
+            }
+            result
+        }
         Err(e) => ConnectivityResult {
             failures: vec![e],
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.,
             ..ConnectivityResult::default()
         },
     }
+}
+fn is_tls_failure_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["certificate", "tls", "ssl", "handshake", "issuer"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+fn format_reqwest_error(error: &reqwest::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = std::error::Error::source(error);
+    while let Some(part) = source {
+        let text = part.to_string();
+        if !parts.iter().any(|p| p == &text) {
+            parts.push(text);
+        }
+        source = part.source();
+    }
+    parts.join(": ")
 }
 async fn payload(client: reqwest::Client, target: &Target) -> Result<(), String> {
     if target.body.is_empty() || target.body.len() > 4096 {
@@ -90,7 +131,7 @@ async fn payload(client: reqwest::Client, target: &Target) -> Result<(), String>
         .header("User-Agent", "smartlb-connectivity/1")
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_reqwest_error(&e))?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
@@ -145,37 +186,6 @@ async fn check_with_budget(
     out.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
     out
 }
-pub async fn captive_state() -> &'static str {
-    // This diagnostic is HTTP only; it must not pay for a Keychain/TLS root
-    // lookup before its independent three-second captive-portal budget.
-    let Ok(client) = builder().tls_built_in_native_certs(false).build() else {
-        return "offline";
-    };
-    let future = async {
-        let mut response = client
-            .get("http://captive.apple.com/hotspot-detect.html")
-            .send()
-            .await
-            .ok()?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Some(false);
-        }
-        let mut body = vec![];
-        while let Some(chunk) = response.chunk().await.ok()? {
-            let available = 2048usize.saturating_sub(body.len());
-            body.extend_from_slice(&chunk[..available.min(chunk.len())]);
-            if body.len() >= 2048 {
-                break;
-            }
-        }
-        Some(String::from_utf8_lossy(&body).contains("Success"))
-    };
-    match tokio::time::timeout(Duration::from_secs(3), future).await {
-        Ok(Some(true)) => "open",
-        Ok(Some(false)) => "captive",
-        _ => "offline",
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +229,7 @@ mod tests {
                 let _ = tls.shutdown().await;
             }
         });
-        let mut b = builder().tls_built_in_native_certs(false);
+        let mut b = builder().tls_built_in_root_certs(false);
         if trusted {
             b = b.add_root_certificate(
                 reqwest::Certificate::from_der(server_cert.as_ref()).unwrap(),
@@ -297,6 +307,30 @@ mod tests {
         assert!(!result.reachable);
         assert!(result.failures.iter().any(|s| s.contains("deadline")));
         assert!(start.elapsed() < Duration::from_secs(2));
+        task.abort();
+    }
+    #[tokio::test]
+    async fn webpki_clients_build_without_native_roots_and_cache_evicts_on_tls_error() {
+        let direct = client(false).await.unwrap();
+        let _socks = client(true).await.unwrap();
+        let first_created = cache_for(false).lock().unwrap().as_ref().unwrap().created;
+        let (_c, target, task) = fixture(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproof".to_vec(),
+            true,
+        )
+        .await;
+        let result = check_with_client(direct, vec![target], CancellationToken::new()).await;
+        assert!(!result.reachable);
+        assert!(
+            result.failures.iter().any(|f| is_tls_failure_message(f)),
+            "{:?}",
+            result.failures
+        );
+        invalidate_client(false);
+        assert!(cache_for(false).lock().unwrap().is_none());
+        let _rebuilt = client(false).await.unwrap();
+        let rebuilt_created = cache_for(false).lock().unwrap().as_ref().unwrap().created;
+        assert!(rebuilt_created > first_created);
         task.abort();
     }
 }

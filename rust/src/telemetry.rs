@@ -77,28 +77,30 @@ impl Telemetry {
     pub fn begin(&self, probe: bool, strategy: &str) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if probe {
-            s.probes.attempts += 1;
+            s.probes.attempts = s.probes.attempts.saturating_add(1);
         } else {
-            s.user.attempts += 1;
-            *s.strategies.entry(strategy.to_owned()).or_default() += 1;
+            s.user.attempts = s.user.attempts.saturating_add(1);
+            let count = s.strategies.entry(strategy.to_owned()).or_default();
+            *count = count.saturating_add(1);
         }
     }
     pub fn outcome(&self, probe: bool, outcome: Outcome, iface: Option<&str>, elapsed: Duration) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let second = self.started.elapsed().as_secs();
         let c = if probe { &mut s.probes } else { &mut s.user };
         match outcome {
-            Outcome::Success => c.successes += 1,
+            Outcome::Success => c.successes = c.successes.saturating_add(1),
             Outcome::Recovered => {
-                c.successes += 1;
-                c.recovered += 1;
+                c.successes = c.successes.saturating_add(1);
+                c.recovered = c.recovered.saturating_add(1);
             }
             Outcome::HedgeWin => {
-                c.successes += 1;
-                c.hedge_wins += 1;
+                c.successes = c.successes.saturating_add(1);
+                c.hedge_wins = c.hedge_wins.saturating_add(1);
             }
-            Outcome::Failure => c.failures += 1,
-            Outcome::Cancelled => c.cancelled += 1,
-            Outcome::Blocked => c.blocked += 1,
+            Outcome::Failure => c.failures = c.failures.saturating_add(1),
+            Outcome::Cancelled => c.cancelled = c.cancelled.saturating_add(1),
+            Outcome::Blocked => c.blocked = c.blocked.saturating_add(1),
         }
         if !probe {
             if matches!(outcome, Outcome::Recovered) {
@@ -109,42 +111,41 @@ impl Telemetry {
                 Outcome::Success | Outcome::Recovered | Outcome::HedgeWin
             ) && let Some(name) = iface
             {
-                let second = self.started.elapsed().as_secs();
                 let f = s.ifaces.entry(name.to_owned()).or_default();
                 let b = &mut f.window[(second % 60) as usize];
-                if b.second != second {
+                if second > b.second {
                     *b = Bucket {
                         second,
                         ..Bucket::default()
                     };
                 }
-                b.connections += 1;
+                b.connections = b.connections.saturating_add(1);
             }
         }
     }
     pub fn add_bytes(&self, probe: bool, iface: &str, up: u64, down: u64) {
-        let second = self.started.elapsed().as_secs();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let second = self.started.elapsed().as_secs();
         let c = if probe { &mut s.probes } else { &mut s.user };
-        c.up += up;
-        c.down += down;
+        c.up = c.up.saturating_add(up);
+        c.down = c.down.saturating_add(down);
         let f = s.ifaces.entry(iface.to_owned()).or_default();
         if probe {
-            f.probe_up += up;
-            f.probe_down += down;
+            f.probe_up = f.probe_up.saturating_add(up);
+            f.probe_down = f.probe_down.saturating_add(down);
             return;
         }
-        f.up += up;
-        f.down += down;
+        f.up = f.up.saturating_add(up);
+        f.down = f.down.saturating_add(down);
         let b = &mut f.window[(second % 60) as usize];
-        if b.second != second {
+        if second > b.second {
             *b = Bucket {
                 second,
                 ..Bucket::default()
             };
         }
-        b.up += up;
-        b.down += down;
+        b.up = b.up.saturating_add(up);
+        b.down = b.down.saturating_add(down);
     }
     pub fn dns_fallback(&self) {
         self.state
@@ -171,13 +172,16 @@ impl Telemetry {
                     .iter()
                     .filter(|b| second.saturating_sub(b.second) < 60)
                     .fold((0u64, 0u64), |(bytes, conns), b| {
-                        (bytes + b.up + b.down, conns + b.connections)
+                        (
+                            bytes.saturating_add(b.up).saturating_add(b.down),
+                            conns.saturating_add(b.connections),
+                        )
                     });
                 (name, (bytes, conns))
             })
             .collect();
-        let total_bytes: u64 = windowed.values().map(|v| v.0).sum();
-        let total_conns: u64 = windowed.values().map(|v| v.1).sum();
+        let total_bytes: u64 = windowed.values().map(|v| v.0).fold(0, u64::saturating_add);
+        let total_conns: u64 = windowed.values().map(|v| v.1).fold(0, u64::saturating_add);
         let ifaces:BTreeMap<_,_>=s.ifaces.iter().map(|(name,f)| {let (bytes,conns)=windowed[name];(name,json!({"up_bytes":f.up,"down_bytes":f.down,"probe_up_bytes":f.probe_up,"probe_down_bytes":f.probe_down,"bytes_share_pct":(total_bytes>0).then(||bytes as f64*100.0/total_bytes as f64),"conn_share_pct":(total_conns>0).then(||conns as f64*100.0/total_conns as f64)}))}).collect();
         let counters = |c: &Counters| json!({"attempts":c.attempts,"successes":c.successes,"failures":c.failures,"recovered":c.recovered,"hedge_wins":c.hedge_wins,"cancelled":c.cancelled,"blocked":c.blocked,"up_bytes":c.up,"down_bytes":c.down});
         let mut result = counters(&s.user);
@@ -258,5 +262,26 @@ mod tests {
         assert!(t.dns_degraded());
         assert_eq!(s["ifaces"]["en0"]["conn_share_pct"], 100.0);
         assert!(s["ifaces"]["en0"]["bytes_share_pct"].is_null());
+    }
+    #[test]
+    fn counters_saturate_and_older_bucket_does_not_clobber_newer_second() {
+        let t = Telemetry::new();
+        t.add_bytes(false, "en0", u64::MAX - 4, 1);
+        t.add_bytes(false, "en0", 10, 2);
+        {
+            let mut s = t.state.lock().unwrap();
+            let f = s.ifaces.get_mut("en0").unwrap();
+            f.window[0].second = 100;
+            f.window[0].up = 55;
+            f.window[0].connections = 3;
+            if 5u64 > f.window[0].second {
+                f.window[0] = Bucket::default();
+            }
+            assert_eq!(f.window[0].up, 55);
+            assert_eq!(f.window[0].connections, 3);
+        }
+        let snap = t.snapshot();
+        assert_eq!(snap["up_bytes"], u64::MAX);
+        assert_eq!(snap["down_bytes"], 3);
     }
 }

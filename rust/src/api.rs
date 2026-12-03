@@ -5,8 +5,9 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -94,6 +95,43 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
         == 0
 }
 
+fn allowed_host_header(raw: &str) -> bool {
+    let host = raw.trim();
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p > 0);
+    }
+    if host.eq_ignore_ascii_case("::1") {
+        return true;
+    }
+    let (name, port_ok) = match host.rsplit_once(':') {
+        Some((h, port)) => (h, port.parse::<u16>().ok().is_some_and(|p| p > 0)),
+        None => (host, true),
+    };
+    port_ok && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
+}
+
+async fn validate_host_header(req: Request, next: Next) -> Response {
+    if let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        && !allowed_host_header(host)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/", get(dashboard))
@@ -108,6 +146,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/downloads/{id}", get(get_download))
         .route("/downloads/{id}/cancel", post(cancel_download))
         .layer(DefaultBodyLimit::max(8192))
+        .layer(middleware::from_fn(validate_host_header))
         .with_state(state)
 }
 
@@ -435,6 +474,56 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert!(downloads.list().is_empty());
+        server.abort();
+    }
+    #[tokio::test]
+    async fn host_header_blocks_dns_rebinding_and_allows_loopback() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:8473",
+            "localhost",
+            "localhost:8473",
+            "[::1]:8473",
+            "::1",
+        ] {
+            assert!(allowed_host_header(ok), "{ok}");
+        }
+        for bad in [
+            "evil.com",
+            "evil.com:8473",
+            "127.0.0.1.evil.com",
+            "localhost.evil.com",
+            "127.0.0.1:0",
+            "",
+        ] {
+            assert!(!allowed_host_header(bad), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![]);
+        let network = Network::new(config).unwrap();
+        let downloads = DownloadManager::new(network.clone());
+        let state = ApiState {
+            network,
+            downloads,
+            stats: Telemetry::new(),
+            token: Arc::new("test-only-private-token".into()),
+            config_dir: dir.path().into(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let blocked = client
+            .get(format!("{base}/healthz"))
+            .header(header::HOST, "rebind.evil.test:8473")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        let ok = client.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
         server.abort();
     }
 }

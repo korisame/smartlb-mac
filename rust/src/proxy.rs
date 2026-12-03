@@ -35,6 +35,16 @@ const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const ADDRESS_STAGGER: Duration = Duration::from_millis(60);
 const BULK_UPLOAD_WINDOW: Duration = Duration::from_secs(1);
 const BULK_UPLOAD_BYTES: u64 = 256 * 1024;
+const HALF_CLOSE_DRAIN: Duration = Duration::from_secs(30);
+
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
 
 pub struct ProxyConfig {
     pub bind: SocketAddr,
@@ -47,7 +57,7 @@ struct Server {
     config_dir: PathBuf,
     stats: Arc<Telemetry>,
     classifier: Classifier,
-    rules: Mutex<(Instant, Arc<RuleSet>)>,
+    rules: Mutex<(Instant, Option<std::time::SystemTime>, Arc<RuleSet>)>,
     traffic: Arc<TrafficMemory>,
     connect_slots: Arc<Semaphore>,
     #[cfg(test)]
@@ -66,13 +76,13 @@ struct ConnectPause {
 }
 impl Server {
     fn new(c: ProxyConfig) -> Self {
-        let rules = RuleSet::load(&c.config_dir);
+        let (rules, mtime) = RuleSet::load_with_mtime(&c.config_dir);
         Self {
             network: c.network,
             config_dir: c.config_dir,
             stats: c.stats,
             classifier: Classifier::default(),
-            rules: Mutex::new((Instant::now(), Arc::new(rules))),
+            rules: Mutex::new((Instant::now(), mtime, Arc::new(rules))),
             traffic: Arc::new(TrafficMemory::default()),
             connect_slots: Arc::new(Semaphore::new(
                 active_flow_limit().min(MAX_PENDING_CONNECTS),
@@ -86,9 +96,15 @@ impl Server {
     fn rules(&self) -> Arc<RuleSet> {
         let mut r = self.rules.lock().unwrap_or_else(|e| e.into_inner());
         if r.0.elapsed() > Duration::from_secs(2) {
-            *r = (Instant::now(), Arc::new(RuleSet::load(&self.config_dir)));
+            let current_mtime = RuleSet::rules_mtime(&self.config_dir);
+            if current_mtime != r.1 {
+                let (rules, mtime) = RuleSet::load_with_mtime(&self.config_dir);
+                *r = (Instant::now(), mtime, Arc::new(rules));
+            } else {
+                r.0 = Instant::now();
+            }
         }
-        r.1.clone()
+        r.2.clone()
     }
 }
 pub async fn serve(config: ProxyConfig, cancel: CancellationToken) -> io::Result<()> {
@@ -383,8 +399,13 @@ async fn reply<S: AsyncWrite + Unpin>(
     s.write_all(&b).await
 }
 fn probe_app(app: &str) -> bool {
-    let app = app.to_lowercase();
-    app.contains("smartlbguard") || app.contains("smartlb-guard") || app.contains("smartlbctl")
+    let app = app.trim().to_lowercase();
+    matches!(
+        app.as_str(),
+        "smartlb" | "smartlb-ui" | "smartlbd" | "smartlbd-rust"
+    ) || app.contains("smartlbguard")
+        || app.contains("smartlb-guard")
+        || app.contains("smartlbctl")
 }
 impl Server {
     async fn handle(
@@ -393,6 +414,7 @@ impl Server {
         peer: SocketAddr,
         cancel: CancellationToken,
     ) -> io::Result<()> {
+        configure_tcp_keepalive(&client);
         let request = tokio::select! {_=cancel.cancelled()=>return Ok(()),r=tokio::time::timeout(Duration::from_secs(5),handshake(&mut client))=>r.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"SOCKS handshake deadline"))??};
         let listener = if peer.ip().is_loopback() && !self.network.allow_loopback_tests() {
             Some(client.local_addr()?)
@@ -464,17 +486,52 @@ impl Server {
         } else {
             resolution_elapsed
         };
-        let dial = async {
-            let system = if stale {
-                self.system_addresses(request).await?
-            } else {
-                system?
-            };
-            self.dial_resolved(request, &strategy, direction, bulk, &system)
-                .await
+        let resolved = if stale {
+            let resolve_budget = Duration::from_secs(5).saturating_sub(credited);
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.stats.outcome(probe, Outcome::Cancelled, None, credited + started.elapsed());
+                    return Ok(());
+                }
+                r = tokio::time::timeout(resolve_budget, self.system_addresses(request)) => {
+                    r.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "SOCKS dial deadline")))
+                }
+            }
+        } else {
+            system
         };
-        let budget = Duration::from_secs(5).saturating_sub(credited);
-        let result = tokio::select! {_=cancel.cancelled()=>{self.stats.outcome(probe,Outcome::Cancelled,None,credited + started.elapsed());return Ok(());},r=tokio::time::timeout(budget,dial)=>r.unwrap_or_else(|_|Err(io::Error::new(io::ErrorKind::TimedOut,"SOCKS dial deadline")))};
+        let result = match resolved {
+            Ok(addrs)
+                if !addrs.is_empty()
+                    && addrs.iter().all(|addr| {
+                        is_direct_lan_ip(addr.ip())
+                            && !self.is_legacy_loopback_wan_fixture(addr.ip())
+                    }) =>
+            {
+                return self
+                    .handle_direct_lan_addrs(
+                        client,
+                        &addrs,
+                        Some((probe, credited + started.elapsed())),
+                        cancel,
+                    )
+                    .await;
+            }
+            Ok(addrs) => {
+                let budget = Duration::from_secs(5).saturating_sub(credited + started.elapsed());
+                let dial = self.dial_resolved(request, &strategy, direction, bulk, probe, &addrs);
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        self.stats.outcome(probe, Outcome::Cancelled, None, credited + started.elapsed());
+                        return Ok(());
+                    }
+                    r = tokio::time::timeout(budget, dial) => {
+                        r.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "SOCKS dial deadline")))
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
         let (mut upstream, lease, outcome) = match result {
             Ok(ok) => ok,
             Err(e) => {
@@ -499,13 +556,21 @@ impl Server {
                 return Err(e);
             }
         };
+        if let Err(error) = reply(&mut client, 0, upstream.local_addr().ok()).await {
+            self.stats.outcome(
+                probe,
+                Outcome::Cancelled,
+                None,
+                credited + started.elapsed(),
+            );
+            return Err(error);
+        }
         self.stats.outcome(
             probe,
             outcome,
             Some(&lease.iface.name),
             credited + started.elapsed(),
         );
-        reply(&mut client, 0, upstream.local_addr().ok()).await?;
         self.network.connected(&lease.iface);
         // The owning lease remains here until BOTH copy directions complete.
         // A FIN from the client must not release the path while its response
@@ -541,11 +606,23 @@ impl Server {
 
     async fn handle_direct_lan(
         &self,
-        mut client: TcpStream,
+        client: TcpStream,
         ip: IpAddr,
         port: u16,
         cancel: CancellationToken,
     ) -> io::Result<()> {
+        self.handle_direct_lan_addrs(client, &[SocketAddr::new(ip, port)], None, cancel)
+            .await
+    }
+
+    async fn handle_direct_lan_addrs(
+        &self,
+        mut client: TcpStream,
+        addrs: &[SocketAddr],
+        telemetry: Option<(bool, Duration)>,
+        cancel: CancellationToken,
+    ) -> io::Result<()> {
+        let target_addrs: Vec<_> = addrs.iter().copied().map(canonical_address).collect();
         let connect = async {
             let _permit = self
                 .connect_slots
@@ -553,16 +630,35 @@ impl Server {
                 .acquire_owned()
                 .await
                 .map_err(|_| io::Error::other("proxy connect admission closed"))?;
-            TcpStream::connect(SocketAddr::new(ip, port)).await
+            let mut last = io::Error::new(io::ErrorKind::NotConnected, "no LAN address");
+            for addr in target_addrs {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(err) => last = err,
+                }
+            }
+            Err(last)
         };
         let result = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
+            _ = cancel.cancelled() => {
+                if let Some((probe, elapsed)) = telemetry {
+                    self.stats.outcome(probe, Outcome::Cancelled, None, elapsed);
+                }
+                return Ok(());
+            }
             result = tokio::time::timeout(Duration::from_secs(5), connect) =>
                 result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "LAN connect deadline"))),
         };
         let mut upstream = match result {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                configure_tcp_keepalive(&stream);
+                let _ = stream.set_nodelay(true);
+                stream
+            }
             Err(error) => {
+                if let Some((probe, elapsed)) = telemetry {
+                    self.stats.outcome(probe, Outcome::Failure, None, elapsed);
+                }
                 let code = if error.kind() == io::ErrorKind::ConnectionRefused {
                     5
                 } else {
@@ -572,11 +668,26 @@ impl Server {
                 return Err(error);
             }
         };
-        reply(&mut client, 0, upstream.local_addr().ok()).await?;
-        tokio::select! {
-            _ = cancel.cancelled() => Ok(()),
-            result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => result.map(|_| ()),
+        if let Err(error) = reply(&mut client, 0, upstream.local_addr().ok()).await {
+            if let Some((probe, elapsed)) = telemetry {
+                self.stats.outcome(probe, Outcome::Cancelled, None, elapsed);
+            }
+            return Err(error);
         }
+        if let Some((probe, elapsed)) = telemetry {
+            self.stats.outcome(probe, Outcome::Success, None, elapsed);
+        }
+        let (mut cr, mut cw) = client.split();
+        let (mut ur, mut uw) = upstream.split();
+        let upload = async {
+            tokio::io::copy(&mut cr, &mut uw).await?;
+            uw.shutdown().await
+        };
+        let download = async {
+            tokio::io::copy(&mut ur, &mut cw).await?;
+            cw.shutdown().await
+        };
+        drive_half_close_relay(upload, download, cancel).await
     }
     async fn system_addresses(&self, dst: &Destination) -> io::Result<Vec<SocketAddr>> {
         Ok(if let Ok(ip) = dst.host.parse::<IpAddr>() {
@@ -611,7 +722,7 @@ impl Server {
         bulk: bool,
     ) -> io::Result<(TcpStream, PathLease, Outcome)> {
         let system = self.system_addresses(dst).await?;
-        self.dial_resolved(dst, strategy, direction, bulk, &system)
+        self.dial_resolved(dst, strategy, direction, bulk, false, &system)
             .await
     }
 
@@ -621,18 +732,23 @@ impl Server {
         strategy: &str,
         direction: FlowDirection,
         bulk: bool,
+        probe: bool,
         system: &[SocketAddr],
     ) -> io::Result<(TcpStream, PathLease, Outcome)> {
         let mut excluded = Vec::new();
-        let primary = self
-            .network
-            .acquire_for(strategy, direction, &excluded)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NetworkUnreachable,
-                    "no admitted network path",
-                )
-            })?;
+        let acquire = |excluded: &[String]| {
+            if probe {
+                self.network.acquire_probe(strategy, direction, excluded)
+            } else {
+                self.network.acquire_for(strategy, direction, excluded)
+            }
+        };
+        let primary = acquire(&excluded).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "no admitted network path",
+            )
+        })?;
         let primary_name = primary.iface.name.clone();
         excluded.push(primary_name.clone());
         let mut pending = FuturesUnordered::new();
@@ -685,7 +801,7 @@ impl Server {
             }
             if advance && !exhausted {
                 if excluded.len() < 8 {
-                    if let Some(next) = self.network.acquire_for(strategy, direction, &excluded) {
+                    if let Some(next) = acquire(&excluded) {
                         excluded.push(next.iface.name.clone());
                         pending.push(self.attempt(next, dst, system, bulk, early_failure.clone()));
                     } else {
@@ -709,26 +825,38 @@ impl Server {
         early_failure: mpsc::Sender<String>,
     ) -> (PathLease, io::Result<TcpStream>) {
         let mut result = self.connect_addresses(&lease.iface, system, bulk).await;
-        if result.is_err() && dst.host.parse::<IpAddr>().is_err() {
-            self.stats.dns_fallback();
-            result = match dns::resolve_on_interface(
-                &lease.iface,
-                &dst.host,
-                dst.port,
-                Duration::from_millis(1400),
-            )
-            .await
-            {
-                Ok(addrs) => {
-                    let _ = early_failure.try_send(lease.iface.name.clone());
-                    self.connect_addresses(&lease.iface, &addrs, bulk).await
-                }
-                Err(e) => {
-                    if !dns::is_sinkhole(&e) {
-                        self.network.failed(&lease.iface, &dst.host, &e);
+        if let Err(err) = result {
+            result = if dst.host.parse::<IpAddr>().is_err() {
+                match dns::resolve_on_interface(
+                    &lease.iface,
+                    &dst.host,
+                    dst.port,
+                    Duration::from_millis(1400),
+                )
+                .await
+                {
+                    Ok(addrs) => {
+                        let tried: HashSet<SocketAddr> =
+                            system.iter().copied().map(canonical_address).collect();
+                        let fresh: Vec<SocketAddr> = addrs
+                            .iter()
+                            .copied()
+                            .filter(|a| !tried.contains(&canonical_address(*a)))
+                            .collect();
+                        let retry_addrs = if fresh.is_empty() { addrs } else { fresh };
+                        let _ = early_failure.try_send(lease.iface.name.clone());
+                        self.connect_addresses(&lease.iface, &retry_addrs, bulk)
+                            .await
                     }
-                    Err(e)
+                    Err(e) => {
+                        if !dns::is_sinkhole(&e) {
+                            self.network.failed(&lease.iface, &dst.host, &e);
+                        }
+                        Err(e)
+                    }
                 }
+            } else {
+                Err(err)
             };
         }
         (lease, result)
@@ -780,11 +908,51 @@ impl Server {
             |addr, error| self.network.failed(iface, &addr.ip().to_string(), error),
         )
         .await?;
+        configure_tcp_keepalive(&stream);
         // Do not let Nagle hold a small forwarded write behind an unacked
         // segment. If the platform rejects the option, retain the usable
         // connection and its previous TCP behavior.
         let _ = stream.set_nodelay(true);
         Ok(stream)
+    }
+}
+async fn drive_half_close_relay<U, D>(
+    upload: U,
+    download: D,
+    cancel: CancellationToken,
+) -> io::Result<()>
+where
+    U: Future<Output = io::Result<()>>,
+    D: Future<Output = io::Result<()>>,
+{
+    tokio::pin!(upload);
+    tokio::pin!(download);
+    let first_is_upload = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        res = &mut upload => {
+            res?;
+            true
+        }
+        res = &mut download => {
+            res?;
+            false
+        }
+    };
+    let remaining = async {
+        if first_is_upload {
+            download.await
+        } else {
+            upload.await
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => Ok(()),
+        res = tokio::time::timeout(HALF_CLOSE_DRAIN, remaining) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Ok(()),
+            }
+        }
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -802,7 +970,7 @@ async fn relay(
     let (ur, uw) = upstream.split();
     let upload = copy_direction(cr, uw, iface, network, stats, probe, true, observation);
     let download = copy_direction(ur, cw, iface, network, stats, probe, false, observation);
-    tokio::select! {_=cancel.cancelled()=>Ok(()),result=async{tokio::try_join!(upload,download)?;Ok(())}=>result}
+    drive_half_close_relay(upload, download, cancel).await
 }
 
 /// Start with low latency, coalesce a sustained upload, then restore low
@@ -875,8 +1043,25 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin + AsRef<TcpS
     let mut buffer = vec![0u8; 64 * 1024];
     let mut tuning = (upload && write.as_ref().nodelay().unwrap_or(false))
         .then(|| UploadCoalescing::new(Instant::now()));
+    let mut changes = network.subscribe_admission_changes();
+    let mut watch_active = true;
     loop {
-        let n = read.read(&mut buffer).await?;
+        let n = loop {
+            tokio::select! {
+                res = read.read(&mut buffer) => break res?,
+                changed = changes.changed(), if watch_active => {
+                    if !network.can_continue_stream(iface) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "established stream interface epoch no longer valid",
+                        ));
+                    }
+                    if changed.is_err() {
+                        watch_active = false;
+                    }
+                }
+            }
+        };
         if n == 0 {
             write.shutdown().await?;
             return Ok(());
@@ -2666,5 +2851,105 @@ mod tests {
         assert_eq!(status["probes"]["down_bytes"], 39);
         assert!(!probe_app("Safari"));
         assert!(!probe_app("curl"));
+        assert!(probe_app("SmartLB"));
+        assert!(probe_app("smartlb-ui"));
+        assert!(!probe_app("smartlb-dl"));
+        assert!(!probe_app("smartlb-dl-rust"));
+    }
+    #[tokio::test]
+    async fn hostname_resolved_lan_bypasses_wan_admission() {
+        let (_dir, _network, server) = direct_fixture();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (mut client, task) = establish_with_preflight(
+            server.clone(),
+            "printer.local",
+            backend_addr.port(),
+            CancellationToken::new(),
+            async { "Safari".to_string() },
+            async move { Ok(vec![backend_addr]) },
+        )
+        .await;
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        read_ipv4_reply(&mut client, 0).await;
+        client.write_all(b"lan-hello").await.unwrap();
+        let mut buf = [0; 9];
+        upstream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"lan-hello");
+        upstream.shutdown().await.unwrap();
+        client.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(server.stats.snapshot()["successes"], 1);
+    }
+    #[tokio::test]
+    async fn attempt_connect_retry_does_not_mark_dns_fallback() {
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            loop {
+                let mut query = [0u8; 512];
+                let (n, peer) = dns.recv_from(&mut query).await.unwrap();
+                if n < 16 || query[n - 4..n - 2] != [0, 1] {
+                    continue;
+                }
+                let mut answer = query[..n].to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+                answer.extend_from_slice(&[127, 0, 0, 1]);
+                dns.send_to(&answer, peer).await.unwrap();
+            }
+        });
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut iface = loopback_iface("fixture");
+        iface.ipv6.clear();
+        iface.dns = vec![dns_address.to_string()];
+        let (_dir, network, stats, server) = fixture(vec![iface]);
+        let lease = network
+            .acquire_for("balanced", FlowDirection::Unknown, &[])
+            .unwrap();
+        let destination = Destination {
+            host: "retry-no-degrade.local".into(),
+            port,
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let (_lease, result) = server
+            .attempt(
+                lease,
+                &destination,
+                &[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+                false,
+                tx,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(!stats.dns_degraded());
+        responder.abort();
+        let _ = responder.await;
+    }
+    #[tokio::test]
+    async fn idle_relay_wakes_and_closes_when_interface_is_removed() {
+        let (_dir, network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let (client, task) = establish(
+            server,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            CancellationToken::new(),
+        )
+        .await;
+        let (_upstream, _) = backend.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        network.replace_interfaces_for_test(vec![]);
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("idle relay must wake on admission change")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        drop(client);
     }
 }

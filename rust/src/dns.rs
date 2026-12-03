@@ -33,12 +33,50 @@ fn invalid(msg: &str) -> io::Error {
 fn blocked() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, Sinkhole)
 }
-type CacheKey = (String, u32, u64, String, u16, Option<bool>);
+type CacheKey = (String, u32, u64, String, Option<bool>);
 struct Cached {
     until: Instant,
-    addrs: Vec<SocketAddr>,
+    ips: Vec<IpAddr>,
 }
+#[derive(Clone)]
+struct InflightError {
+    kind: io::ErrorKind,
+    sinkhole: bool,
+    message: String,
+}
+impl InflightError {
+    fn from_io(err: &io::Error) -> Self {
+        Self {
+            kind: err.kind(),
+            sinkhole: is_sinkhole(err),
+            message: err.to_string(),
+        }
+    }
+    fn into_io(self) -> io::Error {
+        if self.sinkhole {
+            blocked()
+        } else {
+            io::Error::new(self.kind, self.message)
+        }
+    }
+}
+type InflightResult = Result<(Vec<IpAddr>, u32), InflightError>;
+type InflightSender = tokio::sync::watch::Sender<Option<InflightResult>>;
 static CACHE: OnceLock<Mutex<HashMap<CacheKey, Cached>>> = OnceLock::new();
+static INFLIGHT: OnceLock<Mutex<HashMap<CacheKey, InflightSender>>> = OnceLock::new();
+
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<CacheKey, InflightSender>>,
+    key: CacheKey,
+    tx: Option<InflightSender>,
+}
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+        drop(self.tx.take());
+    }
+}
 
 pub async fn resolve_on_interface(
     iface: &Interface,
@@ -82,50 +120,121 @@ async fn resolve(
         url::Host::Domain(h) => h,
         _ => return Err(invalid("invalid DNS host")),
     };
-    let key = (
+    let key: CacheKey = (
         iface.name.clone(),
         iface.index,
         iface.epoch,
         host.clone(),
-        port,
         family,
     );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .filter(|v| v.until > Instant::now())
-    {
-        return Ok(hit.addrs.clone());
-    }
-    let (ips, ttl) = tokio::time::timeout(timeout, resolve_uncached(iface, &host, family))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "scoped DNS deadline"))??;
-    let addrs: Vec<_> = ips
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect();
-    if ttl > 0 {
-        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-        c.retain(|_, v| v.until > Instant::now());
-        if c.len() >= 512
-            && let Some(old) = c
-                .iter()
-                .min_by_key(|(_, v)| v.until)
-                .map(|(k, _)| k.clone())
+    let inflight = INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .filter(|v| v.until > Instant::now())
         {
-            c.remove(&old);
+            return Ok(hit
+                .ips
+                .iter()
+                .copied()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect());
         }
-        c.insert(
-            key,
-            Cached {
-                until: Instant::now() + Duration::from_secs(ttl.min(60) as u64),
-                addrs: addrs.clone(),
-            },
-        );
+        enum Role {
+            Leader(InflightSender),
+            Follower(tokio::sync::watch::Receiver<Option<InflightResult>>),
+        }
+        let role = {
+            let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.get(&key) {
+                Role::Follower(tx.subscribe())
+            } else {
+                let (tx, _) = tokio::sync::watch::channel(None);
+                guard.insert(key.clone(), tx.clone());
+                Role::Leader(tx)
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "scoped DNS deadline",
+            ));
+        }
+        match role {
+            Role::Follower(mut rx) => {
+                let waited = tokio::time::timeout(remaining, rx.wait_for(|v| v.is_some()))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "scoped DNS deadline"))?;
+                match waited {
+                    Ok(result) => {
+                        let outcome = result.as_ref().expect("wait_for ensured Some").clone();
+                        drop(result);
+                        let (ips, _) = outcome.map_err(InflightError::into_io)?;
+                        return Ok(ips
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect());
+                    }
+                    Err(_) => continue,
+                }
+            }
+            Role::Leader(tx) => {
+                let guard = InflightGuard {
+                    inflight,
+                    key: key.clone(),
+                    tx: Some(tx),
+                };
+                let outcome =
+                    tokio::time::timeout(remaining, resolve_uncached(iface, &host, family))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "scoped DNS deadline"))
+                        .and_then(|res| res);
+                let result = match outcome {
+                    Ok((ips, ttl)) => {
+                        if ttl > 0 {
+                            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            c.retain(|_, v| v.until > Instant::now());
+                            if c.len() >= 512
+                                && let Some(old) = c
+                                    .iter()
+                                    .min_by_key(|(_, v)| v.until)
+                                    .map(|(k, _)| k.clone())
+                            {
+                                c.remove(&old);
+                            }
+                            c.insert(
+                                key.clone(),
+                                Cached {
+                                    until: Instant::now() + Duration::from_secs(ttl.min(60) as u64),
+                                    ips: ips.clone(),
+                                },
+                            );
+                        }
+                        if let Some(tx) = guard.tx.as_ref() {
+                            let _ = tx.send(Some(Ok((ips.clone(), ttl))));
+                        }
+                        Ok(ips
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect())
+                    }
+                    Err(err) => {
+                        if let Some(tx) = guard.tx.as_ref() {
+                            let _ = tx.send(Some(Err(InflightError::from_io(&err))));
+                        }
+                        Err(err)
+                    }
+                };
+                drop(guard);
+                return result;
+            }
+        }
     }
-    Ok(addrs)
 }
 fn resolver_addr(server: &str, index: u32) -> Option<SocketAddr> {
     if let Ok(addr) = server.parse::<SocketAddr>() {
@@ -152,6 +261,44 @@ fn local_name(host: &str) -> bool {
         || host.ends_with(".local")
         || !host.contains('.')
 }
+fn has_global_ipv6(iface: &Interface) -> bool {
+    iface.ipv6.iter().any(|raw| {
+        raw.split('%')
+            .next()
+            .and_then(|s| s.parse::<Ipv6Addr>().ok())
+            .is_some_and(|ip| {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unicast_link_local()
+                    && !ip.is_unique_local()
+            })
+    })
+}
+fn fallback_public_resolvers(
+    iface: &Interface,
+    host: &str,
+    local: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut public = Vec::new();
+    if !local_name(host) {
+        if !iface.ipv4.is_empty() {
+            public.extend([
+                "1.1.1.1:53".parse::<SocketAddr>().unwrap(),
+                "8.8.8.8:53".parse::<SocketAddr>().unwrap(),
+            ]);
+        }
+        if has_global_ipv6(iface) {
+            public.extend([
+                "[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap(),
+                "[2001:4860:4860::8888]:53".parse::<SocketAddr>().unwrap(),
+            ]);
+        }
+        let local_set: HashSet<SocketAddr> = local.iter().copied().collect();
+        public.retain(|addr| !local_set.contains(addr));
+    }
+    public
+}
 async fn resolve_uncached(
     iface: &Interface,
     host: &str,
@@ -172,21 +319,7 @@ async fn resolve_uncached(
         .collect();
     local.sort();
     local.dedup();
-    let mut public = Vec::new();
-    if !local_name(host) {
-        if !iface.ipv4.is_empty() {
-            public.extend([
-                "1.1.1.1:53".parse::<SocketAddr>().unwrap(),
-                "8.8.8.8:53".parse::<SocketAddr>().unwrap(),
-            ]);
-        }
-        if !iface.ipv6.is_empty() {
-            public.extend([
-                "[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap(),
-                "[2001:4860:4860::8888]:53".parse::<SocketAddr>().unwrap(),
-            ]);
-        }
-    }
+    let public = fallback_public_resolvers(iface, host, &local);
     resolve_servers(iface, host, family, local, public).await
 }
 async fn resolve_servers(
@@ -285,12 +418,19 @@ async fn query_servers(
     }
     // Give the other address family a short head start without making an
     // unusable AAAA server delay every otherwise healthy IPv4 connection.
+    let want_v4 = family != Some(true);
+    let want_v6 = family != Some(false);
     let collect = async {
         while let Some(result) = pending.next().await {
             match result {
                 Ok((found, life)) => {
                     ips.extend(found);
                     ttl = ttl.min(life);
+                    let has_v4 = ips.iter().any(IpAddr::is_ipv4);
+                    let has_v6 = ips.iter().any(IpAddr::is_ipv6);
+                    if (!want_v4 || has_v4) && (!want_v6 || has_v6) {
+                        break;
+                    }
                 }
                 // The collection window still observes DNS answers. A
                 // positive family must not hide an explicit blocking answer
@@ -360,7 +500,14 @@ async fn query(
         udp.connect(server).await?;
         udp.send(&packet).await?;
         let mut response = vec![0u8; 4096];
-        let n = udp.recv(&mut response).await?;
+        let n =
+            match tokio::time::timeout(Duration::from_millis(250), udp.recv(&mut response)).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    let _ = udp.send(&packet).await;
+                    udp.recv(&mut response).await?
+                }
+            };
         response.truncate(n);
         if n < 12 || response[0..2] != id.to_be_bytes() {
             return Err(invalid("DNS response ID mismatch"));
@@ -994,5 +1141,77 @@ mod tests {
             }
             server.await.unwrap();
         }
+    }
+    #[tokio::test]
+    async fn cache_shares_ports_coalesces_singleflight_and_filters_non_global_v6_dns() {
+        let mut iface = fixture_interface();
+        iface.ipv6 = vec!["fe80::1%en0".into(), "fd00::1".into()];
+        let local = vec!["1.1.1.1:53".parse().unwrap()];
+        let public = fallback_public_resolvers(&iface, "example.com", &local);
+        assert_eq!(public, vec!["8.8.8.8:53".parse::<SocketAddr>().unwrap()]);
+
+        iface.ipv6.push("2001:db8::2".into());
+        let public_global = fallback_public_resolvers(&iface, "example.com", &local);
+        assert!(public_global.iter().any(SocketAddr::is_ipv6));
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = udp.local_addr().unwrap();
+        let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = queries.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                let mut req = [0u8; 512];
+                let (n, peer) = udp.recv_from(&mut req).await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if n >= 16 && req[n - 4..n - 2] == [0, 1] {
+                    let mut resp = answer("singleflight.local", 1, &[127, 0, 0, 42]);
+                    resp[..2].copy_from_slice(&req[..2]);
+                    udp.send_to(&resp, peer).await.unwrap();
+                }
+            }
+        });
+        let mut scoped_iface = fixture_interface();
+        scoped_iface.ipv6.clear();
+        scoped_iface.dns = vec![dns_addr.to_string()];
+        let (a, b) = tokio::join!(
+            resolve_on_interface_family(
+                &scoped_iface,
+                "singleflight.local",
+                443,
+                Duration::from_secs(2),
+                false
+            ),
+            resolve_on_interface_family(
+                &scoped_iface,
+                "singleflight.local",
+                80,
+                Duration::from_secs(2),
+                false
+            ),
+        );
+        assert_eq!(
+            a.unwrap(),
+            vec!["127.0.0.42:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            b.unwrap(),
+            vec!["127.0.0.42:80".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let c = resolve_on_interface_family(
+            &scoped_iface,
+            "singleflight.local",
+            8443,
+            Duration::from_secs(1),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c, vec!["127.0.0.42:8443".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        responder.abort();
+        let _ = responder.await;
     }
 }

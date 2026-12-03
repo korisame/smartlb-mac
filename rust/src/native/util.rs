@@ -7,30 +7,64 @@ use std::{
         fs::{DirBuilderExt, OpenOptionsExt},
         io::AsRawFd,
     },
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub async fn command(path: &str, args: &[&str], limit: Duration) -> io::Result<String> {
+    let name = Path::new(path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let mut cmd = tokio::process::Command::new(path);
-    cmd.args(args).kill_on_drop(true);
-    let output = tokio::time::timeout(limit, cmd.output())
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "network helper deadline"))??;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "network helper {} failed ({})",
-            Path::new(path)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy(),
-            output.status
-        )));
+    cmd.args(args)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_out = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(out) = stdout {
+            let _ = out.take(1 << 20).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let read_err = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(err) = stderr {
+            let _ = err.take(1 << 20).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let status = match tokio::time::timeout(limit, child.wait()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            read_out.abort();
+            read_err.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("network helper {name} deadline ({}ms)", limit.as_millis()),
+            ));
+        }
+    };
+    let out_bytes = read_out.await.unwrap_or_default();
+    let err_bytes = read_err.await.unwrap_or_default();
+    if !status.success() {
+        let err_msg = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+        return Err(io::Error::other(if err_msg.is_empty() {
+            format!("network helper {name} failed ({status})")
+        } else {
+            format!("network helper {name} failed ({status}): {err_msg}")
+        }));
     }
-    String::from_utf8(output.stdout).map_err(io::Error::other)
-}
-pub fn state_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/smartlb")
+    String::from_utf8(out_bytes).map_err(io::Error::other)
 }
 pub fn private_dir(path: &Path) -> io::Result<()> {
     // Match MkdirAll(0700): new directories are private; an existing parent
@@ -71,7 +105,7 @@ impl Drop for FileLock {
     }
 }
 
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn atomic_write_inner(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -92,13 +126,24 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         drop(f);
         fs::rename(&temp, path)?;
-        File::open(dir)?.sync_all()
+        if sync {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     })();
     let _ = fs::remove_file(temp);
     result
+}
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, bytes, true)
+}
+pub fn atomic_write_no_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, bytes, false)
 }
 pub fn random_bytes(out: &mut [u8]) -> io::Result<()> {
     use std::io::Read;

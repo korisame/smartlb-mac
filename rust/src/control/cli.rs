@@ -56,15 +56,16 @@ fn sufficient_verified_paths(value: &serde_json::Value) -> bool {
                 >= 2
         })
 }
-async fn enough_verified_paths() -> bool {
+async fn enough_verified_paths(addr: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
+        .tls_built_in_root_certs(false)
         .timeout(Duration::from_secs(2))
         .build()
     else {
         return false;
     };
-    let Ok(response) = client.get("http://127.0.0.1:8473/status").send().await else {
+    let Ok(response) = client.get(format!("http://{addr}/status")).send().await else {
         return false;
     };
     if !response.status().is_success() {
@@ -88,7 +89,7 @@ async fn recheck_networks(addr: &str) -> i32 {
             tokio::fs::read_to_string(super::proxyctl::default_dir().join("api-token")).await?;
         let client = reqwest::Client::builder()
             .no_proxy()
-            .tls_built_in_native_certs(false)
+            .tls_built_in_root_certs(false)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()
@@ -120,16 +121,33 @@ fn fail(message: impl std::fmt::Display) -> i32 {
     eprintln!("errore: {message}");
     1
 }
+pub fn help_text() -> &'static str {
+    "smartlbctl [comando]\n\n\
+Senza comando: tabella stato live\n\n\
+  sysproxy-on       Attiva SOCKS5 di sistema (solo se il daemon e' vivo)\n\
+  sysproxy-off      Disattiva il proxy di sistema\n\
+  sysproxy-status   Stato proxy per ogni rete\n\
+  proxy-state       Stato del coordinatore in JSON\n\
+  recheck-networks  Rileggi le reti e riprova Internet senza forzare lo sblocco\n\
+  check-connectivity [--route socks|direct]  Prova payload HTTPS, sola lettura\n\
+  proxy-pref        Preferenza persistente: automatic|on|off\n\
+  captive           Helper captive portal (spegne proxy + apre login)\n\
+  panic             Kill switch: ripristina internet a default\n\
+  help              Questo help\n\n\
+Opzioni sysproxy-on/off:\n\
+  --mode manual|auto|safety\n\
+  --generation N\n\
+  --reason TESTO\n\
+  --force (solo manual)\n\n\
+Uscita: 0 fatto, 3 rifiutato, 1 errore"
+}
 pub fn help() {
-    println!("  recheck-networks   Rileggi le reti e riprova Internet senza forzare lo sblocco\n");
-    println!(
-        "smartlbctl [comando]\n\nSenza comando: tabella stato live\n\n  sysproxy-on       Attiva SOCKS5 di sistema (solo se il daemon e' vivo)\n  sysproxy-off      Disattiva il proxy di sistema\n  sysproxy-status   Stato proxy per ogni rete\n  proxy-state       Stato del coordinatore in JSON\n  check-connectivity [--route socks|direct]  Prova payload HTTPS, sola lettura\n  proxy-pref        Preferenza persistente: automatic|on|off\n  captive           Helper captive portal (spegne proxy + apre login)\n  panic             Kill switch: ripristina internet a default\n  help              Questo help\n\nOpzioni sysproxy-on/off:\n  --mode manual|auto|safety\n  --generation N\n  --reason TESTO\n  --force (solo manual)\n\nUscita: 0 fatto, 3 rifiutato, 1 errore"
-    );
+    println!("{}", help_text());
 }
 async fn status(addr: &str) -> i32 {
     let client = match reqwest::Client::builder()
         .no_proxy()
-        .tls_built_in_native_certs(false)
+        .tls_built_in_root_certs(false)
         .timeout(Duration::from_secs(2))
         .build()
     {
@@ -189,8 +207,21 @@ async fn run_os(path: &str, args: &[&str]) -> bool {
 }
 async fn panic(ctl: &Controller) -> i32 {
     println!("SmartLB PANIC MODE");
-    // Stop independent actors before resetting shared authority. Every proxy
-    // mutation still happens under proxy.lock, including this emergency path.
+    // Unload user LaunchAgents first so KeepAlive never respawns stopped workers,
+    // then clean up any remaining daemon/guard processes as a fallback. Never
+    // kill SmartLB.app forcefully mid-panic so its UI alert/exit path can run.
+    // SAFETY: getuid has no arguments, pointers or ownership requirements.
+    let uid = unsafe { libc::getuid() };
+    for label in [
+        "com.shaun.smartlb-menubar",
+        "com.shaun.smartlb-guard",
+        "com.shaun.smartlb",
+        "com.shaun.smartlbd",
+    ] {
+        let domain = format!("gui/{uid}/{label}");
+        let _ = run_os("/bin/launchctl", &["bootout", &domain]).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
     for name in [
         "smartlbd",
         "smartlb-guard",
@@ -201,8 +232,6 @@ async fn panic(ctl: &Controller) -> i32 {
     ] {
         let _ = run_os("/usr/bin/pkill", &["-9", "-x", name]).await;
     }
-    // SAFETY: getuid has no arguments, pointers or ownership requirements.
-    let uid = unsafe { libc::getuid() };
     let rank_socket = crate::native::routeassert::socket_path(uid);
     if rank_socket.exists()
         && let Err(error) = crate::native::routeassert::client_at(
@@ -213,17 +242,16 @@ async fn panic(ctl: &Controller) -> i32 {
     {
         eprintln!("ripristino rank fisici non confermato: {error}");
     }
-    for label in ["com.shaun.smartlbd", "com.shaun.smartlb-guard"] {
-        let domain = format!("gui/{uid}/{label}");
-        let _ = run_os("/bin/launchctl", &["bootout", &domain]).await;
-    }
     for file in ["proxy-desired", "app-heartbeat"] {
         let _ = std::fs::remove_file(ctl.dir().join(file));
     }
-    match ctl
+    let disable_result = ctl
         .emergency_disable(Request::new(Kind::Safety, "panic"))
-        .await
-    {
+        .await;
+    if let Err(error) = ctl.set_preference("off", "panic").await {
+        eprintln!("preferenza off non salvata: {error}");
+    }
+    match disable_result {
         Err(e) => {
             eprintln!("proxy NON spento: {e}");
             return e.exit_code();
@@ -239,11 +267,6 @@ async fn panic(ctl: &Controller) -> i32 {
     let _ = run_os(
         "/usr/bin/sudo",
         &["-n", "/sbin/pfctl", "-a", "smartlb", "-F", "all"],
-    )
-    .await;
-    let _ = run_os(
-        "/usr/bin/pkill",
-        &["-f", "SmartLB.app/Contents/MacOS/SmartLB"],
     )
     .await;
     println!("Proxy spento. Internet ripristinato.");
@@ -335,7 +358,7 @@ pub async fn run(mut args: Vec<String>) -> i32 {
                     "smartlbd NON in ascolto su 127.0.0.1:1080. Non attivo il proxy per non bloccarti internet.",
                 );
             }
-            if on && !enough_verified_paths().await {
+            if on && !enough_verified_paths(&addr).await {
                 return fail(
                     "proxy non attivato: servono almeno due connessioni Internet verificate",
                 );
@@ -467,5 +490,12 @@ mod tests {
         ] {
             assert!(parse_intent(&args(a), "cli").is_err());
         }
+    }
+    #[test]
+    fn help_lists_recheck_networks_below_header() {
+        let txt = help_text();
+        let hdr = txt.find("smartlbctl [comando]").unwrap();
+        let recheck = txt.find("recheck-networks").unwrap();
+        assert!(recheck > hdr);
     }
 }

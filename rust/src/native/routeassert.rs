@@ -6,11 +6,13 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::{Semaphore, mpsc, oneshot},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -51,6 +53,9 @@ struct Response {
 }
 pub trait Assertion {
     fn set(&mut self, rank: u32) -> io::Result<()>;
+    fn matches_rank(&self, _rank: u32) -> bool {
+        true
+    }
     fn close(&mut self) -> io::Result<()>;
 }
 struct Held {
@@ -99,10 +104,11 @@ impl<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> Lease<F> {
     ) -> io::Result<()> {
         let mut added: BTreeMap<String, Held> = BTreeMap::new();
         let mut changed = Vec::new();
+        let applying_new_plan = !target.is_empty();
         for device in order {
             let rank = target[&device];
             let result = if let Some(old) = self.held.get_mut(&device) {
-                if old.rank != rank {
+                if old.rank != rank || !old.assertion.matches_rank(rank) {
                     old.assertion.set(rank).map(|_| {
                         changed.push(device.clone());
                     })
@@ -135,7 +141,13 @@ impl<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>> Lease<F> {
             if !target.contains_key(&dev)
                 && let Err(e) = self.held.remove(&dev).unwrap().assertion.close()
             {
-                errors.push(e.to_string());
+                if applying_new_plan {
+                    eprintln!(
+                        "routeassert: ignoring obsolete assertion close error for {dev}: {e}"
+                    );
+                } else {
+                    errors.push(e.to_string());
+                }
             }
         }
         for (dev, rank) in target {
@@ -197,16 +209,66 @@ pub async fn client_at(path: &Path, plan: Plan) -> io::Result<()> {
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "rank helper request timeout"))?
 }
+const MAX_LINE: usize = 4096;
+const MAX_CONCURRENT_CLIENTS: usize = 16;
+
 pub async fn read_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut result = Vec::new();
-    while result.len() < 4096 {
-        let b = reader.read_u8().await?;
-        if b == b'\n' {
-            return Ok(result);
+    let mut limited = BufReader::with_capacity(1024, reader).take((MAX_LINE + 1) as u64);
+    let n = limited.read_until(b'\n', &mut result).await?;
+    if n == 0 || !result.ends_with(b"\n") {
+        if result.len() >= MAX_LINE {
+            return Err(io::Error::other("request too large"));
         }
-        result.push(b);
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected eof",
+        ));
     }
-    Err(io::Error::other("request too large"))
+    result.pop();
+    if result.len() >= MAX_LINE {
+        return Err(io::Error::other("request too large"));
+    }
+    Ok(result)
+}
+async fn serve_connection(
+    mut conn: UnixStream,
+    tx: mpsc::Sender<(Plan, oneshot::Sender<io::Result<()>>)>,
+    stop: CancellationToken,
+) {
+    let result = timeout(Duration::from_secs(1), async {
+        let data = read_line(&mut conn).await?;
+        serde_json::from_slice::<Plan>(&data).map_err(io::Error::other)
+    })
+    .await;
+    let error = match result {
+        Ok(Ok(plan)) => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tokio::select! {
+                _ = stop.cancelled() => "helper shutting down".into(),
+                sent = timeout(Duration::from_secs(1), tx.send((plan, reply_tx))) => match sent {
+                    Ok(Ok(())) => match timeout(Duration::from_secs(1), reply_rx).await {
+                        Ok(Ok(Ok(()))) => String::new(),
+                        Ok(Ok(Err(e))) => e.to_string(),
+                        Ok(Err(_)) => "helper lease loop stopped".into(),
+                        Err(_) => "request deadline".into(),
+                    },
+                    Ok(Err(_)) => "helper lease loop stopped".into(),
+                    Err(_) => "request deadline".into(),
+                }
+            }
+        }
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "request deadline".into(),
+    };
+    let response = Response {
+        ok: error.is_empty(),
+        error,
+    };
+    if let Ok(mut data) = serde_json::to_vec(&response) {
+        data.push(b'\n');
+        let _ = timeout(Duration::from_millis(100), conn.write_all(&data)).await;
+    }
 }
 pub async fn handle<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
     mut conn: UnixStream,
@@ -345,8 +407,70 @@ pub async fn serve_at<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let mut lease = Lease::new(open);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
+    let (tx_plan, mut rx_plan) =
+        mpsc::channel::<(Plan, oneshot::Sender<io::Result<()>>)>(MAX_CONCURRENT_CLIENTS);
     loop {
-        tokio::select! {_=stop.cancelled()=>return lease.close(),_=tick.tick()=>{if let Err(e)=lease.expire(Instant::now()){eprintln!("lease cleanup: {e}");}},accepted=listener.accept()=>{let (conn,_)=accepted?; if let Some(uid)=owner {let actual=conn.peer_cred()?.uid(); if actual!=uid {continue;}} handle(conn,&mut lease).await;}}
+        tokio::select! {
+            _ = stop.cancelled() => return lease.close(),
+            _ = tick.tick() => {
+                if let Err(e) = lease.expire(Instant::now()) {
+                    eprintln!("lease cleanup: {e}");
+                }
+            }
+            Some((plan, reply)) = rx_plan.recv() => {
+                let res = lease.renew(plan, Instant::now());
+                let _ = reply.send(res);
+            }
+            accepted = listener.accept() => {
+                let (conn, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        match e.raw_os_error() {
+                            Some(
+                                libc::ECONNABORTED
+                                    | libc::ECONNRESET
+                                    | libc::ENOTCONN
+                                    | libc::EINTR,
+                            ) => {}
+                            Some(libc::EMFILE | libc::ENFILE) => {
+                                eprintln!("route helper accept resource limit: {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            _ => {
+                                eprintln!("route helper accept error: {e}");
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if let Some(uid) = owner {
+                    match conn.peer_cred() {
+                        Ok(cred) if cred.uid() == uid => {}
+                        Ok(_) => continue,
+                        Err(e) => {
+                            if !matches!(
+                                e.raw_os_error(),
+                                Some(libc::ENOTCONN | libc::ECONNRESET | libc::ECONNABORTED)
+                            ) {
+                                eprintln!("route helper peer_cred error: {e}");
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let tx = tx_plan.clone();
+                let stop_conn = stop.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve_connection(conn, tx, stop_conn).await;
+                });
+            }
+        }
     }
 }
 
@@ -361,8 +485,8 @@ fn validate_device(device: &str, rank: u32) -> io::Result<()> {
         return Err(io::Error::other("invalid physical interface"));
     }
     if [
-        "lo", "utun", "ppp", "ipsec", "gif", "stf", "awdl", "llw", "anpi", "ap", "vmnet",
-        "vboxnet", "bridge",
+        "lo", "utun", "ppp", "ipsec", "gif", "stf", "awdl", "llw", "anpi", "ap", "vmnet", "vmenet",
+        "vboxnet", "bridge", "feth", "vlan", "bond", "pktap", "iptap",
     ]
     .iter()
     .any(|p| device.starts_with(p))
@@ -405,10 +529,14 @@ mod native {
         fn SCNetworkInterfaceGetPrimaryRank(a: Ref) -> u32;
     }
     struct Native {
+        device: String,
         reference: Ref,
     }
     impl Assertion for Native {
         fn set(&mut self, rank: u32) -> io::Result<()> {
+            if rank != 0 {
+                validate_device(&self.device, rank)?;
+            }
             // SAFETY: reference is retained until close; the SPI changes only this assertion.
             if self.reference.is_null()
                 || unsafe {
@@ -422,6 +550,10 @@ mod native {
             }
             Ok(())
         }
+        fn matches_rank(&self, rank: u32) -> bool {
+            !self.reference.is_null()
+                && unsafe { SCNetworkInterfaceGetPrimaryRank(self.reference) == rank }
+        }
         fn close(&mut self) -> io::Result<()> {
             if self.reference.is_null() {
                 return Ok(());
@@ -431,6 +563,17 @@ mod native {
                 CFRelease(self.reference);
             }
             self.reference = std::ptr::null();
+            if result.is_err()
+                && util::addresses()
+                    .map(|addrs| !addrs.iter().any(|a| a.name == self.device))
+                    .unwrap_or(false)
+            {
+                eprintln!(
+                    "routeassert: cleared vanished interface {} rank reference",
+                    self.device
+                );
+                return Ok(());
+            }
             result.map_err(|_| io::Error::other("rank clear failed; assertion reference released"))
         }
     }
@@ -465,7 +608,10 @@ mod native {
         if found.is_null() {
             return Err(io::Error::other("physical interface not found"));
         }
-        let mut native = Native { reference: found };
+        let mut native = Native {
+            device: device.into(),
+            reference: found,
+        };
         native.set(rank)?;
         Ok(Box::new(native))
     }
@@ -680,5 +826,154 @@ mod tests {
         result.unwrap();
         assert!(path.exists(), "cleanup removed a replacement socket inode");
         drop(replacement);
+    }
+    #[tokio::test]
+    async fn owner_filter_premature_disconnects_and_stalled_clients_do_not_starve_or_crash() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let path = d.path().join("resilient.sock");
+        let stop = CancellationToken::new();
+        let uid = unsafe { libc::geteuid() };
+        let events = StdArc::new(StdMutex::new(Vec::<(String, u32)>::new()));
+        struct SharedFake {
+            device: String,
+            events: StdArc<StdMutex<Vec<(String, u32)>>>,
+        }
+        impl Assertion for SharedFake {
+            fn set(&mut self, r: u32) -> io::Result<()> {
+                self.events.lock().unwrap().push((self.device.clone(), r));
+                Ok(())
+            }
+            fn close(&mut self) -> io::Result<()> {
+                self.set(0)
+            }
+        }
+        let opener_events = events.clone();
+        let server = serve_at(
+            &path,
+            Some(uid),
+            move |dev, rank| {
+                opener_events.lock().unwrap().push((dev.into(), rank));
+                Ok(Box::new(SharedFake {
+                    device: dev.into(),
+                    events: opener_events.clone(),
+                }))
+            },
+            stop.clone(),
+        );
+        let client = async {
+            for _ in 0..100 {
+                if path.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Stalled client that connects, writes partial JSON, and sits silent.
+            let mut stalled = UnixStream::connect(&path).await.unwrap();
+            stalled.write_all(b"{\"fallback\":").await.unwrap();
+            // 25 premature disconnects (connect and immediately drop/abort).
+            for _ in 0..25 {
+                if let Ok(s) = UnixStream::connect(&path).await {
+                    drop(s);
+                }
+            }
+            // Valid owned request must still succeed while stalled client is open.
+            client_at(
+                &path,
+                Plan {
+                    fallback: "en0".into(),
+                    failed: vec!["en7".into()],
+                },
+            )
+            .await
+            .unwrap();
+            drop(stalled);
+            stop.cancel();
+        };
+        let (result, _) = tokio::join!(server, client);
+        result.unwrap();
+        let log = events.lock().unwrap().clone();
+        assert!(log.contains(&("en0".into(), FIRST)));
+        assert!(log.contains(&("en7".into(), NEVER)));
+        assert!(log.contains(&("en0".into(), 0)));
+        assert!(log.contains(&("en7".into(), 0)));
+    }
+    #[test]
+    fn wake_rank_drift_vanished_close_and_virtual_device_rejection() {
+        use std::cell::Cell;
+        struct FlakyRankFake {
+            device: String,
+            fail_close: bool,
+            drifted: Rc<Cell<bool>>,
+            record: Rc<RefCell<Record>>,
+        }
+        impl Assertion for FlakyRankFake {
+            fn set(&mut self, r: u32) -> io::Result<()> {
+                self.record
+                    .borrow_mut()
+                    .events
+                    .push((self.device.clone(), r));
+                if r != 0 {
+                    self.drifted.set(false);
+                }
+                Ok(())
+            }
+            fn matches_rank(&self, _rank: u32) -> bool {
+                !self.drifted.get()
+            }
+            fn close(&mut self) -> io::Result<()> {
+                if self.fail_close {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "device unplugged"))
+                } else {
+                    self.set(0)
+                }
+            }
+        }
+        let records = Rc::new(RefCell::new(Record::default()));
+        let drifted = Rc::new(Cell::new(false));
+        let rec_clone = records.clone();
+        let drift_clone = drifted.clone();
+        let mut lease = Lease::new(move |d, r| {
+            rec_clone.borrow_mut().events.push((d.into(), r));
+            Ok(Box::new(FlakyRankFake {
+                device: d.into(),
+                fail_close: d == "en8",
+                drifted: if d == "en7" {
+                    drift_clone.clone()
+                } else {
+                    Rc::new(Cell::new(false))
+                },
+                record: rec_clone.clone(),
+            }) as Box<dyn Assertion>)
+        });
+        let now = Instant::now();
+        lease
+            .renew(
+                Plan {
+                    fallback: "en0".into(),
+                    failed: vec!["en7".into(), "en8".into()],
+                },
+                now,
+            )
+            .unwrap();
+        // Simulate sleep/wake resetting OS rank without Lease losing ownership.
+        drifted.set(true);
+        records.borrow_mut().events.clear();
+        // Also remove vanished "en8" whose close fails; committed new plan must succeed!
+        lease
+            .renew(
+                Plan {
+                    fallback: "en0".into(),
+                    failed: vec!["en7".into()],
+                },
+                now + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(records.borrow().events, vec![("en7".into(), NEVER)]);
+        assert!(!drifted.get());
+
+        for dev in ["feth0", "vmenet0", "vlan0", "bond0", "pktap0", "iptap0"] {
+            assert!(validate_device(dev, FIRST).is_err(), "{dev} must be denied");
+        }
     }
 }

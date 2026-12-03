@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use usage::Usage;
 
 const CAPACITY_TTL: Duration = Duration::from_secs(300);
-const PREPARATION_TIMEOUT: Duration = Duration::from_secs(30);
+const PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(2);
 const RATE_BUCKET: Duration = Duration::from_millis(250);
 const EXPLORATION_INTERVAL: u64 = 16;
@@ -74,9 +74,20 @@ impl DirectionMetrics {
         }
     }
     fn capacity(&self, now: Instant) -> Option<f64> {
-        self.capacity_at
-            .filter(|at| now.saturating_duration_since(*at) <= CAPACITY_TTL)
-            .map(|_| self.bw_mbps)
+        let at = self.capacity_at?;
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed > CAPACITY_TTL {
+            return None;
+        }
+        let full = Duration::from_secs(90);
+        if elapsed <= full {
+            Some(self.bw_mbps)
+        } else {
+            let span = CAPACITY_TTL.saturating_sub(full).as_secs_f64().max(1.0);
+            let frac = elapsed.saturating_sub(full).as_secs_f64() / span;
+            let factor = (1.0 - 0.5 * frac).clamp(0.5, 1.0);
+            Some(self.bw_mbps * factor)
+        }
     }
     fn set_capacity(&mut self, mbps: f64, now: Instant) {
         if mbps.is_finite() && mbps > 0.0 {
@@ -146,6 +157,9 @@ pub struct Network {
     last_manual_recheck: Mutex<Option<Instant>>,
     persist_lock: Mutex<()>,
     proof_clients: Mutex<BTreeMap<ProofClientKey, CachedProofClient>>,
+    month_cache: Mutex<(Instant, String)>,
+    usage_gen: AtomicU64,
+    persisted_gen: AtomicU64,
     // Hold the exclusive usage owner lock throughout this engine's lifetime.
     _usage_lock: File,
 }
@@ -335,11 +349,25 @@ impl Link {
         }
     }
     fn best_health(&self, now: Instant) -> &FamilyHealth {
-        if self.v4.usable(now, self.fixture)
-            && (!self.v6.usable(now, self.fixture) || self.v4.rtt() <= self.v6.rtt())
-        {
+        let v4_ok = self.v4.usable(now, self.fixture);
+        let v6_ok = self.v6.usable(now, self.fixture);
+        let rank = |h: &FamilyHealth| {
+            (
+                h.phase == Phase::Suspect,
+                h.rtt().max(5.0) + h.jitter() * 2.0 + h.loss() * 1000.0,
+            )
+        };
+        if v4_ok && v6_ok {
+            let (r4s, r4q) = rank(&self.v4);
+            let (r6s, r6q) = rank(&self.v6);
+            if (!r4s && r6s) || (r4s == r6s && r4q <= r6q) {
+                &self.v4
+            } else {
+                &self.v6
+            }
+        } else if v4_ok {
             &self.v4
-        } else if self.v6.usable(now, self.fixture) {
+        } else if v6_ok {
             &self.v6
         } else if self.v4.phase != Phase::Unavailable {
             &self.v4
@@ -429,6 +457,7 @@ impl Network {
             ));
         }
         let (usage, usage_lock) = Usage::load(&config.config_dir)?;
+        let initial_month = usage.month.clone();
         let network = Arc::new(Self {
             state: Mutex::new(State {
                 links: BTreeMap::new(),
@@ -445,6 +474,9 @@ impl Network {
             last_manual_recheck: Mutex::new(None),
             persist_lock: Mutex::new(()),
             proof_clients: Mutex::new(BTreeMap::new()),
+            month_cache: Mutex::new((Instant::now(), initial_month)),
+            usage_gen: AtomicU64::new(0),
+            persisted_gen: AtomicU64::new(0),
             _usage_lock: usage_lock,
         });
         if let Some(interfaces) = &network.config.fixed_interfaces {
@@ -572,21 +604,41 @@ impl Network {
     pub fn ssid(&self) -> String {
         self.lock().ssid.clone()
     }
+    fn cached_month(&self, max_age: Duration) -> String {
+        let mut cache = self.month_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.0.elapsed() < max_age && !cache.1.is_empty() {
+            return cache.1.clone();
+        }
+        let month = Usage::current_month();
+        *cache = (Instant::now(), month.clone());
+        month
+    }
+    pub(crate) fn has_unsaved_usage(&self) -> bool {
+        self.usage_gen.load(Ordering::Acquire) > self.persisted_gen.load(Ordering::Acquire)
+    }
     pub fn month(&self) -> String {
+        let month = self.cached_month(Duration::from_secs(1));
         let mut state = self.lock();
-        state.usage.roll(&Usage::current_month());
+        if state.usage.roll(&month) {
+            self.usage_gen.fetch_add(1, Ordering::Release);
+        }
         state.usage.month.clone()
     }
     pub fn persist(&self) -> io::Result<()> {
         // Serial saves keep snapshots ordered, without holding the shared path
         // state during fsync/rename or blocking health and transfer admission.
         let _writer = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let usage = {
+        let month = self.cached_month(Duration::from_secs(1));
+        let (usage, snapshot_gen) = {
             let mut state = self.lock();
-            state.usage.roll(&Usage::current_month());
-            state.usage.clone()
+            if state.usage.roll(&month) {
+                self.usage_gen.fetch_add(1, Ordering::Release);
+            }
+            (state.usage.clone(), self.usage_gen.load(Ordering::Acquire))
         };
-        usage.save(&self.config.config_dir)
+        usage.save(&self.config.config_dir)?;
+        self.persisted_gen.fetch_max(snapshot_gen, Ordering::AcqRel);
+        Ok(())
     }
     fn refresh(&self, interfaces: Vec<Interface>) {
         let now = Instant::now();
@@ -720,7 +772,7 @@ impl Network {
     {
         let mut discovery = tokio::time::interval(self.config.discovery_interval);
         let mut tick = tokio::time::interval(tick_period);
-        let mut persist = tokio::time::interval(Duration::from_secs(5));
+        let mut persist = tokio::time::interval(Duration::from_secs(20));
         for timer in [&mut discovery, &mut tick, &mut persist] {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
@@ -735,7 +787,7 @@ impl Network {
                 _=cancel.cancelled()=>break,
                 _=tick.tick()=>true,
                 _=persist.tick()=> {
-                    if saves.is_empty() {let network=self.clone(); saves.spawn_blocking(move ||network.persist());}
+                    if saves.is_empty() && self.has_unsaved_usage() {let network=self.clone(); saves.spawn_blocking(move ||network.persist());}
                     false
                 }
                 Some(result)=saves.join_next(),if !saves.is_empty()=> {if !matches!(result,Ok(Ok(()))) {eprintln!("smartlbd-rust ev=usage_persist_failed");} false}
@@ -826,8 +878,10 @@ impl Network {
         while discoveries.join_next().await.is_some() {}
         while proofs.join_next().await.is_some() {}
         while saves.join_next().await.is_some() {}
-        let network = self.clone();
-        let _ = tokio::task::spawn_blocking(move || network.persist()).await;
+        if self.has_unsaved_usage() {
+            let network = self.clone();
+            let _ = tokio::task::spawn_blocking(move || network.persist()).await;
+        }
     }
     fn wake_unadmitted_after_network_change(&self, now: Instant) {
         let mut state = self.lock();
@@ -887,11 +941,45 @@ impl Network {
         }
     }
     async fn probe_round(self: &Arc<Self>, iface: &Interface, family: Family) -> ProbeOutcome {
-        let results = FuturesUnordered::new();
-        for target in PROOF_TARGETS {
-            results.push(self.proof(iface, family, target));
+        let mut results = FuturesUnordered::new();
+        let mut targets = PROOF_TARGETS.iter();
+        if let Some(first) = targets.next() {
+            results.push(self.proof(iface, family, first));
         }
-        first_success(results).await
+        let mut remaining: Vec<_> = targets.collect();
+        let mut errors = BTreeSet::new();
+        let stagger = tokio::time::sleep(Duration::from_millis(500));
+        tokio::pin!(stagger);
+        let mut staggered = remaining.is_empty();
+        loop {
+            tokio::select! {
+                biased;
+                next = results.next(), if !results.is_empty() => match next {
+                    Some(Ok(latency)) => return ProbeOutcome::success(latency),
+                    Some(Err(error)) => {
+                        errors.insert(probe_class(&error));
+                        if !staggered {
+                            staggered = true;
+                            for target in remaining.drain(..) {
+                                results.push(self.proof(iface, family, target));
+                            }
+                        }
+                    }
+                    None => break,
+                },
+                _ = &mut stagger, if !staggered => {
+                    staggered = true;
+                    for target in remaining.drain(..) {
+                        results.push(self.proof(iface, family, target));
+                    }
+                }
+            }
+        }
+        ProbeOutcome::failed(if errors.is_empty() {
+            "interface".into()
+        } else {
+            errors.into_iter().collect::<Vec<_>>().join("+")
+        })
     }
     async fn proof(
         self: &Arc<Self>,
@@ -946,14 +1034,21 @@ impl Network {
             if target.path.contains('?') { "&" } else { "?" },
             uuid::Uuid::new_v4().simple()
         );
-        self.prepared_payload(
-            iface,
-            &url,
-            target.body,
-            start.elapsed(),
-            self.proof_client(iface, family, target.host, addrs, source),
-        )
-        .await
+        let result = self
+            .prepared_payload(
+                iface,
+                &url,
+                target.body,
+                start.elapsed(),
+                self.proof_client(iface, family, target.host, addrs, source),
+            )
+            .await;
+        if let Err(ref error) = result
+            && probe_class(error) == "tls"
+        {
+            self.evict_proof_client(iface, family, target.host);
+        }
+        result
     }
     async fn prepared_payload<F>(
         &self,
@@ -1020,6 +1115,8 @@ impl Network {
             .interface(&iface.name)
             .resolve_to_addrs(host, addrs)
             .redirect(reqwest::redirect::Policy::none())
+            .tls_built_in_native_certs(false)
+            .tls_built_in_webpki_certs(true)
             .connect_timeout(self.config.probe_timeout)
             .read_timeout(self.config.probe_timeout)
             .timeout(self.config.probe_timeout)
@@ -1064,6 +1161,13 @@ impl Network {
                 .map_err(|_| probe_failure("tls"))?;
         self.remember_proof_client(iface, key, client.clone());
         Ok(client)
+    }
+    fn evict_proof_client(&self, iface: &Interface, family: Family, host: &str) {
+        let mut cache = self.proof_clients.lock().unwrap_or_else(|p| p.into_inner());
+        let is_v6 = family == Family::V6;
+        cache.retain(|old, _| {
+            !(old.0 == iface.name && old.1 == iface.epoch && old.2 == is_v6 && old.3 == host)
+        });
     }
     fn remember_proof_client(
         &self,
@@ -1153,6 +1257,25 @@ impl Network {
         direction: FlowDirection,
         excluded: &[String],
     ) -> Option<PathLease> {
+        self.acquire_for_mode(strategy, direction, excluded, false)
+    }
+    /// Admit a probe flow without mutating WRR credits, sampling state, or
+    /// user connection counters.
+    pub fn acquire_probe(
+        self: &Arc<Self>,
+        strategy: &str,
+        direction: FlowDirection,
+        excluded: &[String],
+    ) -> Option<PathLease> {
+        self.acquire_for_mode(strategy, direction, excluded, true)
+    }
+    fn acquire_for_mode(
+        self: &Arc<Self>,
+        strategy: &str,
+        direction: FlowDirection,
+        excluded: &[String],
+        probe: bool,
+    ) -> Option<PathLease> {
         let now = Instant::now();
         let mut state = self.lock();
         refresh_standby(&mut state, now);
@@ -1163,7 +1286,7 @@ impl Network {
         };
         if matches!(strategy.as_str(), "latency" | "stability") {
             drop(state);
-            return self.acquire(&strategy, false, excluded);
+            return self.acquire_inner(&strategy, false, excluded, None, probe);
         }
         let mut candidates: Vec<_> = state
             .links
@@ -1184,12 +1307,37 @@ impl Network {
         {
             candidates.retain(|(name, _)| !state.links[name].only_suspect(now));
         }
+        let slot = direction.index();
+        if probe {
+            let selected = candidates
+                .iter()
+                .max_by(|(a_name, a_score), (b_name, b_score)| {
+                    a_score
+                        .total_cmp(b_score)
+                        .then_with(|| {
+                            state.links[a_name]
+                                .active
+                                .cmp(&state.links[b_name].active)
+                                .reverse()
+                        })
+                        .then_with(|| b_name.cmp(a_name))
+                })?
+                .0
+                .clone();
+            let link = state.links.get_mut(&selected)?;
+            link.active += 1;
+            return Some(PathLease {
+                iface: link.iface.clone(),
+                owner: Arc::downgrade(self),
+                bulk: false,
+                early_bulk_probe: false,
+            });
+        }
         let max = candidates.iter().map(|(_, w)| *w).fold(0.0, f64::max);
         for (_, weight) in &mut candidates {
             *weight = weight.max(max / 32.0);
         }
         let total: f64 = candidates.iter().map(|(_, weight)| *weight).sum();
-        let slot = direction.index();
         state.automatic_sequence[slot] = state.automatic_sequence[slot].wrapping_add(1);
         let sequence = state.automatic_sequence[slot];
         for (name, weight) in &candidates {
@@ -1261,7 +1409,7 @@ impl Network {
         bulk: bool,
         excluded: &[String],
     ) -> Option<PathLease> {
-        self.acquire_inner(strategy, bulk, excluded, None)
+        self.acquire_inner(strategy, bulk, excluded, None, false)
     }
 
     /// Range workers can make one bounded early sample of a recovered,
@@ -1273,7 +1421,13 @@ impl Network {
         backlog: u64,
         probe_timeout: Duration,
     ) -> Option<PathLease> {
-        self.acquire_inner("bandwidth", true, excluded, Some((backlog, probe_timeout)))
+        self.acquire_inner(
+            "bandwidth",
+            true,
+            excluded,
+            Some((backlog, probe_timeout)),
+            false,
+        )
     }
 
     fn acquire_inner(
@@ -1282,6 +1436,7 @@ impl Network {
         bulk: bool,
         excluded: &[String],
         early_bulk_probe: Option<(u64, Duration)>,
+        probe: bool,
     ) -> Option<PathLease> {
         let now = Instant::now();
         let mut state = self.lock();
@@ -1364,10 +1519,12 @@ impl Network {
         for (_, w, _) in &mut candidates {
             *w = w.max(max / if bulk { 32.0 } else { 16.0 });
         }
-        state.sequence = state.sequence.wrapping_add(1);
+        if !probe {
+            state.sequence = state.sequence.wrapping_add(1);
+        }
         let turn = state.sequence as usize % candidates.len();
         candidates.rotate_left(turn);
-        let exploration = if state.sequence.is_multiple_of(16) {
+        let exploration = if !probe && state.sequence.is_multiple_of(16) {
             candidates
                 .iter()
                 .filter(|(name, _, _)| {
@@ -1426,16 +1583,18 @@ impl Network {
         })?;
         let link = state.links.get_mut(&selected)?;
         link.active += 1;
-        if bulk {
-            link.bulk_active += 1;
-            link.bulk_sampled = true;
+        if !probe {
+            if bulk {
+                link.bulk_active += 1;
+                link.bulk_sampled = true;
+            }
+            link.connections += 1;
         }
-        link.connections += 1;
         Some(PathLease {
             iface: link.iface.clone(),
             owner: Arc::downgrade(self),
-            bulk,
-            early_bulk_probe: early_probe.as_deref() == Some(selected.as_str()),
+            bulk: !probe && bulk,
+            early_bulk_probe: !probe && early_probe.as_deref() == Some(selected.as_str()),
         })
     }
     pub fn validate(&self, iface: &Interface, _bulk: bool) -> bool {
@@ -1500,25 +1659,35 @@ impl Network {
     }
     pub fn failed(&self, iface: &Interface, dst: &str, error: &io::Error) {
         let now = Instant::now();
-        let family = dst.parse::<IpAddr>().ok().map(|ip| {
-            if ip.to_canonical().is_ipv6() {
-                Family::V6
-            } else {
-                Family::V4
-            }
-        });
+        let parsed_ip = dst.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+        let family = parsed_ip.map(|ip| if ip.is_ipv6() { Family::V6 } else { Family::V4 });
         let physical_hard = error
             .raw_os_error()
             .is_some_and(|e| [libc::ENETDOWN, libc::ENXIO].contains(&e));
-        let family_hard = family.is_some()
-            && (error
-                .raw_os_error()
-                .is_some_and(|e| [libc::ENETUNREACH, libc::EADDRNOTAVAIL].contains(&e))
-                || error.kind() == io::ErrorKind::AddrNotAvailable);
+        let hard_family_error = error
+            .raw_os_error()
+            .is_some_and(|e| [libc::ENETUNREACH, libc::EADDRNOTAVAIL].contains(&e))
+            || error.kind() == io::ErrorKind::AddrNotAvailable;
         // A DNS transport failure has no destination family attribution and
         // cannot quarantine a separately proven family. Physical removal can.
-        let hard = physical_hard || family_hard;
+        // Non-public destinations (RFC1918, ULA, link-local) must never trigger
+        // hard WAN family quarantine in production.
         let mut state = self.lock();
+        let allow_fixture_target = parsed_ip.is_some_and(|ip| {
+            self.config.fixed_interfaces.is_some()
+                && (state
+                    .links
+                    .get(&iface.name)
+                    .is_some_and(|l| l.fixture && ip.is_loopback())
+                    || match ip {
+                        IpAddr::V4(v4) => v4.is_documentation(),
+                        IpAddr::V6(v6) => v6.segments()[0] == 0x2001 && v6.segments()[1] == 0xdb8,
+                    })
+        });
+        let family_hard = parsed_ip
+            .is_some_and(|ip| public_internet_address(ip) || allow_fixture_target)
+            && hard_family_error;
+        let hard = physical_hard || family_hard;
         let no_alternative = !state
             .links
             .values()
@@ -1574,23 +1743,31 @@ impl Network {
         self.account(iface, up, down, true);
     }
     fn account(&self, iface: &Interface, up: u64, down: u64, probe: bool) {
-        let now = Instant::now();
-        let mut state = self.lock();
-        state.usage.roll(&Usage::current_month());
-        // Count bytes from a previous interface epoch in total usage only.
-        // They must not affect the current path capacity.
-        state.usage.add(&iface.name, up.saturating_add(down));
-        if let Some(link) = state
-            .links
-            .get_mut(&iface.name)
-            .filter(|l| l.iface.epoch == iface.epoch)
-            && !probe
-        {
-            link.up = link.up.saturating_add(up);
-            link.down = link.down.saturating_add(down);
-            link.up_metrics.record(up, now);
-            link.down_metrics.record(down, now);
+        let total = up.saturating_add(down);
+        if total == 0 {
+            return;
         }
+        let now = Instant::now();
+        let month = self.cached_month(Duration::from_secs(30));
+        {
+            let mut state = self.lock();
+            state.usage.roll(&month);
+            // Count bytes from a previous interface epoch in total usage only.
+            // They must not affect the current path capacity.
+            state.usage.add(&iface.name, total);
+            if let Some(link) = state
+                .links
+                .get_mut(&iface.name)
+                .filter(|l| l.iface.epoch == iface.epoch)
+                && !probe
+            {
+                link.up = link.up.saturating_add(up);
+                link.down = link.down.saturating_add(down);
+                link.up_metrics.record(up, now);
+                link.down_metrics.record(down, now);
+            }
+        }
+        self.usage_gen.fetch_add(1, Ordering::Release);
     }
     pub fn record_capacity(&self, iface: &Interface, bytes: u64, elapsed: Duration) {
         if bytes == 0 || elapsed.is_zero() {
@@ -1648,8 +1825,11 @@ impl Network {
     }
     pub fn snapshot(&self) -> Vec<LinkStatus> {
         let now = Instant::now();
+        let month = self.cached_month(Duration::from_secs(1));
         let mut state = self.lock();
-        state.usage.roll(&Usage::current_month());
+        if state.usage.roll(&month) {
+            self.usage_gen.fetch_add(1, Ordering::Release);
+        }
         refresh_standby(&mut state, now);
         let total_bytes: u64 = state
             .links
@@ -1657,12 +1837,78 @@ impl Network {
             .map(|l| l.up.saturating_add(l.down))
             .fold(0, u64::saturating_add);
         let total_connections: u64 = state.links.values().map(|l| l.connections).sum();
-        let total_weight: f64 = state
-            .links
-            .values()
-            .filter(|l| l.usable(now) && !l.standby)
-            .map(|l| weight(l, &state.strategy, now))
-            .sum();
+        let explicit_strategy = matches!(state.strategy.as_str(), "latency" | "stability");
+        let mut admitted_for_share: Vec<(&str, f64)> = if explicit_strategy {
+            let mut list: Vec<_> = state
+                .links
+                .values()
+                .filter(|l| l.usable(now) && !l.standby)
+                .map(|l| (l.iface.name.as_str(), weight(l, &state.strategy, now)))
+                .collect();
+            if list.is_empty()
+                || list
+                    .iter()
+                    .all(|(name, _)| state.links[*name].only_suspect(now))
+            {
+                let fallback: Vec<_> = state
+                    .links
+                    .values()
+                    .filter(|l| l.usable(now) && !l.only_suspect(now))
+                    .map(|l| (l.iface.name.as_str(), weight(l, &state.strategy, now)))
+                    .collect();
+                if !fallback.is_empty() {
+                    list = fallback;
+                } else if list.is_empty() {
+                    list = state
+                        .links
+                        .values()
+                        .filter(|l| l.usable(now))
+                        .map(|l| (l.iface.name.as_str(), weight(l, &state.strategy, now)))
+                        .collect();
+                }
+            }
+            if list
+                .iter()
+                .any(|(name, _)| !state.links[*name].only_suspect(now))
+            {
+                list.retain(|(name, _)| !state.links[*name].only_suspect(now));
+            }
+            list
+        } else {
+            let mut list: Vec<_> = state
+                .links
+                .values()
+                .filter(|l| l.usable(now))
+                .map(|l| (l.iface.name.as_str(), weight(l, &state.strategy, now)))
+                .collect();
+            if list
+                .iter()
+                .any(|(name, _)| !state.links[*name].only_suspect(now))
+            {
+                list.retain(|(name, _)| !state.links[*name].only_suspect(now));
+            }
+            list
+        };
+        let divisor = if explicit_strategy { 16.0 } else { 32.0 };
+        let max_share_weight = admitted_for_share
+            .iter()
+            .map(|(_, w)| *w)
+            .fold(0.0, f64::max);
+        for (_, w) in &mut admitted_for_share {
+            *w = w.max(max_share_weight / divisor);
+        }
+        let total_share_weight: f64 = admitted_for_share.iter().map(|(_, w)| *w).sum();
+        let shares: BTreeMap<&str, f64> = admitted_for_share
+            .into_iter()
+            .map(|(name, w)| {
+                let pct = if total_share_weight > 0.0 {
+                    w / total_share_weight * 100.0
+                } else {
+                    0.0
+                };
+                (name, pct)
+            })
+            .collect();
         state
             .links
             .values()
@@ -1719,11 +1965,7 @@ impl Network {
                     used_bytes: state.usage.used.get(&link.iface.name).copied().unwrap_or(0),
                     up_bytes: link.up,
                     down_bytes: link.down,
-                    share_pct: if eligible && total_weight > 0.0 {
-                        weight(link, &state.strategy, now) / total_weight * 100.0
-                    } else {
-                        0.0
-                    },
+                    share_pct: shares.get(link.iface.name.as_str()).copied().unwrap_or(0.0),
                     bytes_share_pct: (total_bytes > 0).then(|| {
                         (link.up.saturating_add(link.down)) as f64 / total_bytes as f64 * 100.0
                     }),
@@ -1740,6 +1982,7 @@ impl Network {
             .collect()
     }
 }
+#[cfg(test)]
 async fn first_success<F: std::future::Future<Output = io::Result<f64>>>(
     mut results: FuturesUnordered<F>,
 ) -> ProbeOutcome {
@@ -1856,11 +2099,20 @@ fn refresh_standby(state: &mut State, now: Instant) {
     let preferred = healthy
         .iter()
         .min_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.1.total_cmp(&b.1)))
-        .map(|(name, _, _, _)| name);
+        .map(|(name, _, _, _)| name.clone());
+    let (preferred_jitter, preferred_saturated, preferred_cap) = preferred
+        .as_deref()
+        .and_then(|name| state.links.get(name))
+        .map(|l| {
+            let h = l.best_health(now);
+            let sat = l.active > 0 && l.pressure(FlowDirection::Download, now) >= 0.8;
+            (h.jitter(), sat, l.capacity(now))
+        })
+        .unwrap_or((0.0, false, None));
     for link in state.links.values_mut() {
         if healthy.len() < 2
             || !best.is_finite()
-            || preferred.is_some_and(|name| *name == link.iface.name)
+            || preferred.as_deref() == Some(link.iface.name.as_str())
             || !healthy
                 .iter()
                 .any(|(name, _, _, _)| *name == link.iface.name)
@@ -1870,7 +2122,19 @@ fn refresh_standby(state: &mut State, now: Instant) {
             continue;
         }
         let h = link.best_health(now);
-        let comparable = h.rtt() <= (best * 3.0).max(best + 120.0) && h.jitter() <= 250.0;
+        let rtt_limit = if preferred_saturated
+            && link
+                .capacity(now)
+                .zip(preferred_cap)
+                .is_some_and(|(cap, pref)| cap >= pref * 0.8)
+        {
+            (best * 4.0).max(best + 200.0)
+        } else {
+            (best * 3.0).max(best + 120.0)
+        };
+        let jitter_cap = if link.iface.cellular { 220.0 } else { 350.0 };
+        let jitter_limit = (preferred_jitter * 2.5).clamp(150.0, jitter_cap);
+        let comparable = h.rtt() <= rtt_limit && h.jitter() <= jitter_limit;
         if !comparable {
             link.standby = true;
             link.comparable_since = None;
@@ -2322,6 +2586,27 @@ mod tests {
         changed.dns.push("127.0.0.53".into());
         n.refresh(vec![changed]);
         assert!(n.proof_clients.lock().unwrap().is_empty());
+        let evict_key = (
+            one.name.clone(),
+            n.interfaces()[0].epoch,
+            false,
+            "evict.fixture".into(),
+            vec![addr],
+        );
+        let c2 = n
+            .proof_client(
+                &n.interfaces()[0],
+                Family::V4,
+                "evict.fixture",
+                vec![addr],
+                Some(addr.ip()),
+            )
+            .await
+            .unwrap();
+        assert!(n.proof_clients.lock().unwrap().contains_key(&evict_key));
+        drop(c2);
+        n.evict_proof_client(&n.interfaces()[0], Family::V4, "evict.fixture");
+        assert!(!n.proof_clients.lock().unwrap().contains_key(&evict_key));
     }
     #[tokio::test]
     async fn authenticated_complete_payload_accepts_between_two_and_five_seconds() {
@@ -4459,5 +4744,79 @@ mod tests {
         n.record_capacity(&one, 1_000_000, Duration::from_millis(500));
         let mbps = n.snapshot()[0].bw_mbps;
         assert!((15.0..=16.1).contains(&mbps), "{mbps}");
+    }
+    #[test]
+    fn dirty_usage_tracking_probe_admission_and_non_public_failed_guard() {
+        let (_dir, n) = fixture(vec![iface("one"), iface("two")]);
+        assert!(!n.has_unsaved_usage());
+        let one = n.interfaces().remove(0);
+        n.add_bytes(&one, 0, 0);
+        assert!(!n.has_unsaved_usage());
+        n.add_bytes(&one, 128, 256);
+        assert!(n.has_unsaved_usage());
+        n.persist().unwrap();
+        assert!(!n.has_unsaved_usage());
+
+        let probe_lease = n
+            .acquire_probe("balanced", FlowDirection::Download, &[])
+            .unwrap();
+        assert_eq!(
+            n.lock().links.values().map(|l| l.connections).sum::<u64>(),
+            0
+        );
+        assert_eq!(n.lock().automatic_sequence, [0; 3]);
+        drop(probe_lease);
+        assert!(n.snapshot().iter().all(|s| s.active_flows == 0));
+
+        // Private / link-local failures never trigger hard WAN family quarantine.
+        n.failed(
+            &one,
+            "192.168.1.50",
+            &io::Error::from_raw_os_error(libc::ENETUNREACH),
+        );
+        n.failed(
+            &one,
+            "fe80::1",
+            &io::Error::from_raw_os_error(libc::ENETUNREACH),
+        );
+        assert!(n.validate_addr(&one, "1.1.1.1:443".parse().unwrap(), false));
+        assert!(n.validate_addr(&one, "[2606:4700::1111]:443".parse().unwrap(), false));
+        assert!(!n.snapshot()[0].quarantined);
+    }
+    #[test]
+    fn best_health_prefers_active_over_suspect_and_share_pct_matches_automatic_admission() {
+        let (_dir, n) = fixture(vec![iface("wifi"), iface("backup")]);
+        {
+            let now = Instant::now();
+            let mut state = n.lock();
+            let wifi = state.links.get_mut("wifi").unwrap();
+            wifi.v4.observe(1, 1, 1, 35.0, now);
+            wifi.v6.observe(1, 1, 1, 20.0, now);
+            wifi.v6.observe(2, 0, 1, 0.0, now + Duration::from_secs(1));
+            assert_eq!(wifi.v4.phase, Phase::Active);
+            assert_eq!(wifi.v6.phase, Phase::Suspect);
+            assert_eq!(wifi.best_health(now).phase, Phase::Active);
+        }
+        set_path_samples(&n, "wifi", &[20.0, 20.0]);
+        set_path_samples(&n, "backup", &[600.0, 600.0]);
+        let status = n.snapshot();
+        let backup = status.iter().find(|s| s.iface.name == "backup").unwrap();
+        assert!(backup.standby);
+        assert!(
+            backup.share_pct > 0.0,
+            "balanced/automatic still uses healthy standby"
+        );
+
+        let now = Instant::now();
+        let mut metrics = DirectionMetrics::new(now);
+        metrics.set_capacity(100.0, now);
+        assert_eq!(metrics.capacity(now + Duration::from_secs(30)), Some(100.0));
+        let decayed = metrics.capacity(now + CAPACITY_TTL).unwrap();
+        assert!((49.0..100.0).contains(&decayed), "decayed={decayed}");
+        assert!(
+            metrics
+                .capacity(now + CAPACITY_TTL + Duration::from_secs(1))
+                .is_none()
+        );
     }
 }
