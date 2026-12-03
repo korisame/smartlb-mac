@@ -898,22 +898,47 @@ pub async fn run_update(check_only: bool, notify: bool) -> Result<(), String> {
 async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<String>, String> {
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: v{current}");
-    if !check_only {
-        set_progress(state_dir, UpdateStage::Checking, None, None);
+    if check_only {
+        let cached = load_state(state_dir);
+        let cond_etag = cached.latest_tag.as_ref().and(cached.etag.as_deref());
+        let (tag_name, html_url, not_modified) =
+            match fetch_latest_release_conditional(LATEST_RELEASE_API, cond_etag).await? {
+                FetchOutcome::NotModified => {
+                    let _ = record_check_outcome(state_dir, None, now_secs());
+                    let tag = cached.latest_tag.unwrap_or_else(|| format!("v{current}"));
+                    let url = cached
+                        .html_url
+                        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+                    (tag, url, true)
+                }
+                FetchOutcome::Updated(rel, etag) => {
+                    let _ = record_check_outcome(state_dir, Some((&rel, etag)), now_secs());
+                    (rel.tag_name, rel.html_url, false)
+                }
+            };
+        if not_modified {
+            println!("Latest release:  {tag_name} ({html_url}) [304 Not Modified]");
+        } else {
+            println!("Latest release:  {tag_name} ({html_url})");
+        }
+        if !is_newer_version(current, &tag_name) {
+            println!("Already up to date.");
+        } else {
+            println!("Update available! Run `smartlbctl update` to install {tag_name}.");
+        }
+        return Ok(None);
     }
-    let rel = fetch_latest_release().await?;
-    let _ = record_check_result(state_dir, &rel, now_secs());
+
+    set_progress(state_dir, UpdateStage::Checking, None, None);
+    let (rel, etag) = match fetch_latest_release_conditional(LATEST_RELEASE_API, None).await? {
+        FetchOutcome::Updated(rel, etag) => (rel, etag),
+        FetchOutcome::NotModified => return Err("unexpected 304 Not Modified without ETag".into()),
+    };
+    let _ = record_check_outcome(state_dir, Some((&rel, etag)), now_secs());
     println!("Latest release:  {} ({})", rel.tag_name, rel.html_url);
 
     if !is_newer_version(current, &rel.tag_name) {
         println!("Already up to date.");
-        return Ok(None);
-    }
-    if check_only {
-        println!(
-            "Update available! Run `smartlbctl update` to install {}.",
-            rel.tag_name
-        );
         return Ok(None);
     }
 

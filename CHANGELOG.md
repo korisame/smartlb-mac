@@ -2,6 +2,11 @@
 
 All notable changes to SmartLB are documented in this file.
 
+## [4.1.2] - 2026-12-03
+
+### Fixed
+- **CLI Conditional ETag Persistence**: `smartlbctl update --check` now persists the HTTP `ETag` from `/releases/latest` and honors `304 Not Modified` responses on subsequent checks alongside the background daemon.
+
 ## [4.1.1] - 2026-12-03
 
 ### Improved
