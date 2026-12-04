@@ -168,9 +168,19 @@ struct ProbeFinish {
     iface: Interface,
     family: Family,
     round: u64,
+    completed: bool,
 }
 impl Drop for ProbeFinish {
     fn drop(&mut self) {
+        if !self.completed && std::thread::panicking() {
+            self.network.observe(
+                &self.iface,
+                self.family,
+                self.round,
+                ProbeOutcome::failed("panic"),
+                Instant::now(),
+            );
+        }
         self.network
             .finish_probe(&self.iface, self.family, self.round);
     }
@@ -437,6 +447,57 @@ impl Drop for PathLease {
             }
         }
     }
+}
+
+async fn run_staggered_probe_round<'a, T: 'a, F, Fut>(
+    targets: &'a [T],
+    stagger_delay: Duration,
+    mut run_target: F,
+) -> ProbeOutcome
+where
+    F: FnMut(&'a T) -> Fut,
+    Fut: std::future::Future<Output = io::Result<f64>>,
+{
+    let mut results = FuturesUnordered::new();
+    let mut iter = targets.iter();
+    if let Some(first) = iter.next() {
+        results.push(run_target(first));
+    }
+    let mut remaining: Vec<_> = iter.collect();
+    let mut errors = BTreeSet::new();
+    let stagger = tokio::time::sleep(stagger_delay);
+    tokio::pin!(stagger);
+    let mut staggered = remaining.is_empty();
+    loop {
+        tokio::select! {
+            biased;
+            next = results.next(), if !results.is_empty() => match next {
+                Some(Ok(latency)) => return ProbeOutcome::success(latency),
+                Some(Err(error)) => {
+                    errors.insert(probe_class(&error));
+                    if !staggered {
+                        staggered = true;
+                        for target in remaining.drain(..) {
+                            results.push(run_target(target));
+                        }
+                    }
+                }
+                None => break,
+            },
+            _ = &mut stagger, if !staggered => {
+                staggered = true;
+                for target in remaining.drain(..) {
+                    results.push(run_target(target));
+                }
+            }
+            else => break,
+        }
+    }
+    ProbeOutcome::failed(if errors.is_empty() {
+        "interface".into()
+    } else {
+        errors.into_iter().collect::<Vec<_>>().join("+")
+    })
 }
 
 impl Network {
@@ -793,7 +854,12 @@ impl Network {
                 Some(result)=saves.join_next(),if !saves.is_empty()=> {if !matches!(result,Ok(Ok(()))) {eprintln!("smartlbd-rust ev=usage_persist_failed");} false}
                 // Completing a proof may make another independent round due
                 // immediately. Do not wait for the periodic maintenance tick.
-                Some(_)=proofs.join_next(),if !proofs.is_empty()=>true,
+                Some(result) = proofs.join_next(), if !proofs.is_empty() => {
+                    if let Err(err) = result && err.is_panic() {
+                        eprintln!("smartlbd-rust ev=probe_task_panicked");
+                    }
+                    true
+                }
                 Some(result)=discoveries.join_next(),if !discoveries.is_empty()=>result.unwrap_or(false),
                 _=discovery.tick()=>{discovery_requested=true; false}
                 _=changed.notified()=>{discovery_requested=true; change_requested=true; false}
@@ -836,15 +902,17 @@ impl Network {
                         iface: iface.clone(),
                         family,
                         round,
+                        completed: false,
                     };
                     let check = probe(self.clone(), iface.clone(), family);
                     let network = self.clone();
                     proofs.spawn(async move {
-                        let _finish = finish;
+                        let mut finish = finish;
                         let result = tokio::select! {biased; _=child.cancelled()=>None,result=check=>Some(result)};
                         if let Some(result) = result {
                             network.observe(&iface, family, round, result, Instant::now());
                         }
+                        finish.completed = true;
                     });
                 }
             }
@@ -941,45 +1009,10 @@ impl Network {
         }
     }
     async fn probe_round(self: &Arc<Self>, iface: &Interface, family: Family) -> ProbeOutcome {
-        let mut results = FuturesUnordered::new();
-        let mut targets = PROOF_TARGETS.iter();
-        if let Some(first) = targets.next() {
-            results.push(self.proof(iface, family, first));
-        }
-        let mut remaining: Vec<_> = targets.collect();
-        let mut errors = BTreeSet::new();
-        let stagger = tokio::time::sleep(Duration::from_millis(500));
-        tokio::pin!(stagger);
-        let mut staggered = remaining.is_empty();
-        loop {
-            tokio::select! {
-                biased;
-                next = results.next(), if !results.is_empty() => match next {
-                    Some(Ok(latency)) => return ProbeOutcome::success(latency),
-                    Some(Err(error)) => {
-                        errors.insert(probe_class(&error));
-                        if !staggered {
-                            staggered = true;
-                            for target in remaining.drain(..) {
-                                results.push(self.proof(iface, family, target));
-                            }
-                        }
-                    }
-                    None => break,
-                },
-                _ = &mut stagger, if !staggered => {
-                    staggered = true;
-                    for target in remaining.drain(..) {
-                        results.push(self.proof(iface, family, target));
-                    }
-                }
-            }
-        }
-        ProbeOutcome::failed(if errors.is_empty() {
-            "interface".into()
-        } else {
-            errors.into_iter().collect::<Vec<_>>().join("+")
+        run_staggered_probe_round(PROOF_TARGETS, Duration::from_millis(500), |target| {
+            self.proof(iface, family, target)
         })
+        .await
     }
     async fn proof(
         self: &Arc<Self>,
@@ -4818,5 +4851,116 @@ mod tests {
                 .capacity(now + CAPACITY_TTL + Duration::from_secs(1))
                 .is_none()
         );
+    }
+    #[tokio::test]
+    async fn probe_round_returns_failure_without_panicking_when_all_targets_fail() {
+        enum TargetOutcome {
+            Ok(f64),
+            Err(&'static str),
+            DelayedErr(Duration, &'static str),
+        }
+        async fn run_spec(spec: &TargetOutcome) -> io::Result<f64> {
+            match *spec {
+                TargetOutcome::Ok(latency) => Ok(latency),
+                TargetOutcome::Err(class) => Err(probe_failure(class)),
+                TargetOutcome::DelayedErr(delay, class) => {
+                    tokio::time::sleep(delay).await;
+                    Err(probe_failure(class))
+                }
+            }
+        }
+
+        let empty: [TargetOutcome; 0] = [];
+        let outcome = run_staggered_probe_round(&empty, Duration::from_millis(20), run_spec).await;
+        assert_eq!(outcome.successes, 0);
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.error, "interface");
+
+        let single = [TargetOutcome::Err("timeout")];
+        let outcome = run_staggered_probe_round(&single, Duration::from_millis(20), run_spec).await;
+        assert_eq!(outcome.successes, 0);
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.error, "timeout");
+
+        let immediate_fail_triggers_remaining = [
+            TargetOutcome::Err("dns"),
+            TargetOutcome::Err("timeout"),
+            TargetOutcome::Err("dns"),
+        ];
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_staggered_probe_round(
+                &immediate_fail_triggers_remaining,
+                Duration::from_secs(60),
+                run_spec,
+            ),
+        )
+        .await
+        .expect("immediate first error must wake remaining targets without waiting for stagger");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(outcome.successes, 0);
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.error, "dns+timeout");
+
+        let slow_stagger = [
+            TargetOutcome::DelayedErr(Duration::from_millis(60), "tls"),
+            TargetOutcome::DelayedErr(Duration::from_millis(60), "timeout"),
+        ];
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_staggered_probe_round(&slow_stagger, Duration::from_millis(20), run_spec),
+        )
+        .await
+        .expect("staggered slow failures must complete without panicking");
+        assert_eq!(outcome.successes, 0);
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.error, "timeout+tls");
+
+        let recover_on_second = [TargetOutcome::Err("dns"), TargetOutcome::Ok(42.5)];
+        let outcome = run_staggered_probe_round(
+            &recover_on_second,
+            Duration::from_secs(60),
+            run_spec,
+        )
+        .await;
+        assert_eq!(outcome.successes, 1);
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.latency, 42.5);
+        assert!(outcome.error.is_empty());
+    }
+    #[tokio::test]
+    async fn probe_finish_drop_records_failure_and_backoff_on_panic() {
+        let (_dir, n) = fixture(vec![iface("one")]);
+        let one = n.interfaces().remove(0);
+        let round = {
+            let mut state = n.lock();
+            let link = state.links.get_mut("one").unwrap();
+            link.v6.bad = 0;
+            let round = link.v6.last_round + 1;
+            link.v6.begin_probe(round, CancellationToken::new());
+            round
+        };
+        let before = Instant::now();
+        let finish = ProbeFinish {
+            network: n.clone(),
+            iface: one,
+            family: Family::V6,
+            round,
+            completed: false,
+        };
+        let handle = tokio::spawn(async move {
+            let _finish = finish;
+            panic!("simulated probe panic");
+        });
+        let err = handle.await.unwrap_err();
+        assert!(err.is_panic());
+
+        let state = n.lock();
+        let v6 = &state.links["one"].v6;
+        assert!(!v6.inflight);
+        assert_eq!(v6.last_round, round);
+        assert_eq!(v6.last_probe_error, "panic");
+        assert!(v6.next_probe > before);
     }
 }
