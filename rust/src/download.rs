@@ -9,7 +9,7 @@ use reqwest::{Client, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{File, OpenOptions},
     io,
     net::{IpAddr, SocketAddr},
@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -26,6 +27,7 @@ const EARLY_PROBE_BYTES: u64 = 64 * 1024;
 const EARLY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_ACTIVE_JOBS: usize = 3;
 const MAX_JOBS: usize = 128;
 const MAX_FINISHED_HISTORY: usize = 50;
 const TAIL_HEDGE_DELAY: Duration = Duration::from_secs(2);
@@ -49,6 +51,8 @@ pub struct DownloadRequest {
     /// identity-encoded response. Omission preserves the existing API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_representation: Option<ExpectedRepresentation>,
+    #[serde(default)]
+    pub resumable: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,6 +94,45 @@ pub struct JobStatus {
     pub error: Option<String>,
     pub sha256: Option<String>,
     pub transfer_mode: String,
+    #[serde(default)]
+    pub hedged_chunks: u64,
+    #[serde(default)]
+    pub resumed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResumeMeta {
+    total_bytes: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+type RangeSet = BTreeSet<(u64, u64)>;
+
+struct SidecarResume {
+    part: PathBuf,
+    file: File,
+    meta: ResumeMeta,
+    ranges: RangeSet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResumeManifest {
+    version: u32,
+    url: String,
+    output: String,
+    part_name: String,
+    total_bytes: u64,
+    chunk_bytes: u64,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    streams: usize,
+    #[serde(default)]
+    completed_ranges: Vec<(u64, u64)>,
 }
 
 struct Job {
@@ -97,8 +140,16 @@ struct Job {
     started: Instant,
     ended: Mutex<Option<Instant>>,
     cancel: CancellationToken,
+    pause: Mutex<CancellationToken>,
+    pause_notify: Arc<Notify>,
     clients: tokio::sync::Mutex<BTreeMap<ClientKey, CachedClient>>,
     publication: Mutex<Publication>,
+    request: DownloadRequest,
+    url: Url,
+    part_path: PathBuf,
+    output_path: PathBuf,
+    completed_ranges: Mutex<BTreeSet<(u64, u64)>>,
+    resume_meta: Mutex<Option<ResumeMeta>>,
 }
 #[derive(PartialEq, Eq)]
 enum Publication {
@@ -137,6 +188,28 @@ struct BoundClient {
     families: u8,
 }
 impl Job {
+    fn pause_token(&self) -> CancellationToken {
+        self.pause.lock().unwrap().clone()
+    }
+    fn reset_pause_token(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.pause.lock().unwrap() = token.clone();
+        token
+    }
+    fn request_pause(&self) -> bool {
+        let publication = self.publication.lock().unwrap();
+        if *publication != Publication::Open {
+            return false;
+        }
+        let mut status = self.status.lock().unwrap();
+        if matches!(status.state.as_str(), "queued" | "running") {
+            self.pause.lock().unwrap().cancel();
+            self.clear_idle_clients();
+            status.state = "pausing".into();
+            return true;
+        }
+        false
+    }
     fn request_cancel(&self) -> bool {
         // This lock only arbitrates the decision. Native filesystem operations
         // never hold it, and snapshots never acquire it.
@@ -145,9 +218,19 @@ impl Job {
             return false;
         }
         let mut status = self.status.lock().unwrap();
+        if status.state == "paused" {
+            self.cancel.cancel();
+            self.clear_idle_clients();
+            status.state = "cancelled".into();
+            status.error = Some("download cancelled".into());
+            *self.ended.lock().unwrap() = Some(Instant::now());
+            let _ = std::fs::remove_file(&self.part_path);
+            let _ = std::fs::remove_file(sidecar_path(&self.output_path));
+            return true;
+        }
         if matches!(
             status.state.as_str(),
-            "queued" | "running" | "verifying" | "cancelling"
+            "queued" | "running" | "pausing" | "verifying" | "cancelling"
         ) {
             let fresh = !self.cancel.is_cancelled();
             self.cancel.cancel();
@@ -156,6 +239,30 @@ impl Job {
             return fresh;
         }
         false
+    }
+    fn build_manifest(&self) -> Option<ResumeManifest> {
+        let meta = self.resume_meta.lock().unwrap().clone()?;
+        let part_name = self.part_path.file_name()?.to_string_lossy().into_owned();
+        let completed_ranges: Vec<(u64, u64)> = self
+            .completed_ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        Some(ResumeManifest {
+            version: 1,
+            url: self.request.url.clone(),
+            output: self.output_path.to_string_lossy().into_owned(),
+            part_name,
+            total_bytes: meta.total_bytes,
+            chunk_bytes: CHUNK_BYTES,
+            etag: meta.etag,
+            last_modified: meta.last_modified,
+            sha256: self.request.sha256.clone(),
+            streams: self.request.streams,
+            completed_ranges,
+        })
     }
     async fn invalidate_client(&self, iface: &Interface) {
         self.clients
@@ -197,6 +304,12 @@ impl Job {
             .or_default()
             .retry_bytes += bytes;
     }
+    fn record_chunk_range(&self, start: u64, end: u64, hedged: bool) {
+        self.completed_ranges.lock().unwrap().insert((start, end));
+        if hedged {
+            self.status.lock().unwrap().hedged_chunks += 1;
+        }
+    }
     fn committed(&self, iface: &Interface, bytes: u64) {
         let mut status = self.status.lock().unwrap();
         status.completed_bytes += bytes;
@@ -211,10 +324,15 @@ impl Job {
 pub struct DownloadManager {
     network: Arc<Network>,
     jobs: Mutex<JobRegistry>,
+    active_slots: Arc<Semaphore>,
+    call_shield: Mutex<Option<Arc<crate::callshield::CallShield>>>,
+    budgets: Mutex<Option<Arc<crate::budgets::BudgetManager>>>,
     #[cfg(test)]
     before_admission: Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
     publication_delay: Mutex<Duration>,
+    #[cfg(test)]
+    tail_hedge_delay: Mutex<Duration>,
 }
 struct JobRegistry {
     accepting: bool,
@@ -222,17 +340,65 @@ struct JobRegistry {
 }
 impl DownloadManager {
     pub fn new(network: Arc<Network>) -> Arc<Self> {
+        Self::with_max_active_jobs(network, DEFAULT_MAX_ACTIVE_JOBS)
+    }
+    pub fn with_max_active_jobs(network: Arc<Network>, max_active: usize) -> Arc<Self> {
         Arc::new(Self {
             network,
             jobs: Mutex::new(JobRegistry {
                 accepting: true,
                 jobs: BTreeMap::new(),
             }),
+            active_slots: Arc::new(Semaphore::new(max_active.max(1))),
+            call_shield: Mutex::new(None),
+            budgets: Mutex::new(None),
             #[cfg(test)]
             before_admission: Mutex::new(None),
             #[cfg(test)]
             publication_delay: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            tail_hedge_delay: Mutex::new(TAIL_HEDGE_DELAY),
         })
+    }
+    pub fn attach_policies(
+        &self,
+        call_shield: Arc<crate::callshield::CallShield>,
+        budgets: Arc<crate::budgets::BudgetManager>,
+    ) {
+        *self.call_shield.lock().unwrap() = Some(call_shield);
+        *self.budgets.lock().unwrap() = Some(budgets);
+    }
+    fn bulk_policy_exclusions(&self) -> (Vec<String>, Vec<String>) {
+        let mut hard_excluded = Vec::new();
+        let mut soft_avoid = Vec::new();
+        let budgets = self.budgets.lock().unwrap().clone();
+        if let Some(b) = budgets {
+            let links = self.network.snapshot();
+            let ssid = self.network.ssid();
+            let policy = self.network.cellular_policy();
+            let (hard, soft) = b.exclusions_for(&links, &ssid, policy, true, false);
+            hard_excluded.extend(hard);
+            soft_avoid.extend(soft);
+        }
+        let call_shield = self.call_shield.lock().unwrap().clone();
+        if let Some(cs) = call_shield
+            && let Some(avoid) = cs.bulk_avoid_iface()
+            && !hard_excluded.contains(&avoid)
+            && !soft_avoid.contains(&avoid)
+        {
+            soft_avoid.push(avoid);
+        }
+        (hard_excluded, soft_avoid)
+    }
+    fn hedge_delay(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self.tail_hedge_delay.lock().unwrap()
+        }
+        #[cfg(not(test))]
+        {
+            TAIL_HEDGE_DELAY
+        }
     }
     pub async fn start(
         self: &Arc<Self>,
@@ -259,10 +425,27 @@ impl DownloadManager {
         let id = uuid::Uuid::new_v4().to_string();
         let requested_output = request.output.clone();
         let file_id = id.clone();
+        let resumable = request.resumable;
+        let req_url = url.to_string();
+        let req_sha = request.sha256.clone();
         let mut prepared = tokio::task::spawn_blocking(move || {
             let output = absolute_output(&requested_output)?;
             if output.symlink_metadata().is_ok() {
                 return Err("output already exists; choose a new filename".to_string());
+            }
+            if resumable
+                && let Some(found) =
+                    try_open_resume_from_sidecar(&output, &req_url, req_sha.as_deref())
+            {
+                return Ok::<_, String>(PreparedStart {
+                    artifact: PreparedArtifact {
+                        output,
+                        part: found.part,
+                        file: Some(found.file),
+                        cleanup: false,
+                    },
+                    resumed: Some((found.meta, found.ranges)),
+                });
             }
             let part = output.with_file_name(format!(
                 ".{}.{}.part",
@@ -276,25 +459,36 @@ impl DownloadManager {
                 .mode(0o600)
                 .open(&part)
                 .map_err(|_| "cannot create partial file in output directory".to_string())?;
-            Ok::<_, String>(PreparedArtifact {
-                output,
-                part,
-                file: Some(file),
-                cleanup: true,
+            Ok(PreparedStart {
+                artifact: PreparedArtifact {
+                    output,
+                    part,
+                    file: Some(file),
+                    cleanup: true,
+                },
+                resumed: None,
             })
         })
         .await
-        .map_err(|_| "artifact preparation task failed")??;
-        let output = prepared.output.clone();
-        let part = prepared.part.clone();
+        .map_err(|_| "artifact preparation task failed".to_string())??;
+        let output = prepared.artifact.output.clone();
+        let part = prepared.artifact.part.clone();
+        let (initial_meta, initial_ranges, resumed_bytes) = match prepared.resumed.take() {
+            Some((meta, ranges)) => {
+                let bytes = unique_range_bytes(&ranges);
+                (Some(meta), ranges, bytes)
+            }
+            None => (None, BTreeSet::new(), 0),
+        };
+        let pause = CancellationToken::new();
         let job = Arc::new(Job {
             status: Mutex::new(JobStatus {
                 id: id.clone(),
                 state: "queued".into(),
                 url_host: url.host_str().unwrap_or_default().into(),
                 output: output.to_string_lossy().into(),
-                total_bytes: 0,
-                completed_bytes: 0,
+                total_bytes: initial_meta.as_ref().map_or(0, |m| m.total_bytes),
+                completed_bytes: resumed_bytes,
                 network_bytes: 0,
                 retry_bytes: 0,
                 speed_mbps: 0.0,
@@ -302,12 +496,22 @@ impl DownloadManager {
                 error: None,
                 sha256: None,
                 transfer_mode: "probing".into(),
+                hedged_chunks: 0,
+                resumed_bytes,
             }),
             started: Instant::now(),
             ended: Mutex::new(None),
             cancel: CancellationToken::new(),
+            pause: Mutex::new(pause.clone()),
+            pause_notify: Arc::new(Notify::new()),
             clients: tokio::sync::Mutex::new(BTreeMap::new()),
             publication: Mutex::new(Publication::Open),
+            request: request.clone(),
+            url: url.clone(),
+            part_path: part.clone(),
+            output_path: output.clone(),
+            completed_ranges: Mutex::new(initial_ranges),
+            resume_meta: Mutex::new(initial_meta.clone()),
         });
         // Unit-only scheduling seam reproduces shutdown after file preparation
         // and before admission without changing production timing or doing I/O.
@@ -318,10 +522,21 @@ impl DownloadManager {
         }
         let admission_error = {
             let mut jobs = self.jobs.lock().unwrap();
+            let output_str = output.to_string_lossy();
+            let conflict = jobs.jobs.values().any(|existing| {
+                let st = existing.status.lock().unwrap();
+                st.output == output_str
+                    && matches!(
+                        st.state.as_str(),
+                        "queued" | "running" | "pausing" | "paused" | "verifying" | "publishing"
+                    )
+            });
             // This final admission check shares the shutdown lock: even a start
             // already preparing its file cannot escape the cancellation sweep.
             if !jobs.accepting {
                 Some("download manager is shutting down")
+            } else if conflict {
+                Some("a download for this output is already active or paused")
             } else if jobs.jobs.len() >= MAX_JOBS {
                 let old = jobs
                     .jobs
@@ -342,12 +557,23 @@ impl DownloadManager {
             }
         };
         if let Some(error) = admission_error {
-            let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
+            let _ = tokio::task::spawn_blocking(move || drop(prepared.artifact)).await;
             return Err(error.into());
         }
-        let file = prepared.file.take().unwrap();
-        prepared.cleanup = false;
+        let file = prepared.artifact.file.take().unwrap();
+        prepared.artifact.cleanup = false;
         let status = job.snapshot();
+        self.spawn_job_task(job, file, pause, initial_meta);
+        Ok(status)
+    }
+
+    fn spawn_job_task(
+        self: &Arc<Self>,
+        job: Arc<Job>,
+        file: File,
+        pause: CancellationToken,
+        expected_resume: Option<ResumeMeta>,
+    ) {
         let manager = self.clone();
         struct TaskPartGuard {
             path: PathBuf,
@@ -362,25 +588,55 @@ impl DownloadManager {
         }
         tokio::spawn(async move {
             let mut part_guard = TaskPartGuard {
-                path: part.clone(),
+                path: job.part_path.clone(),
                 disarm: false,
             };
-            {
-                let mut status = job.status.lock().unwrap();
-                if !job.cancel.is_cancelled() {
-                    status.state = "running".into();
+            let permit: Option<OwnedSemaphorePermit> = tokio::select! {
+                biased;
+                _ = job.cancel.cancelled() => None,
+                _ = pause.cancelled() => None,
+                acquired = manager.active_slots.clone().acquire_owned() => acquired.ok(),
+            };
+            let result = if job.cancel.is_cancelled() {
+                Err("download cancelled".into())
+            } else if pause.is_cancelled() {
+                Err("download paused".into())
+            } else if let Some(_permit) = permit {
+                {
+                    let mut status = job.status.lock().unwrap();
+                    if !job.cancel.is_cancelled() && !pause.is_cancelled() {
+                        status.state = "running".into();
+                    }
                 }
-            }
-            let result = manager
-                .execute(&job, &request, &url, Arc::new(file), &part, &output)
-                .await;
-            job.clients.lock().await.clear();
-            if result.is_ok() {
-                part_guard.disarm = true;
+                manager
+                    .execute(&job, Arc::new(file), expected_resume.as_ref())
+                    .await
             } else {
-                part_guard.disarm = true;
-                let cleanup = part.clone();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(cleanup)).await;
+                Err("download queue closed".into())
+            };
+            job.clients.lock().await.clear();
+            let paused = !job.cancel.is_cancelled() && pause.is_cancelled() && result.is_err();
+            let keep_partial_on_error = !job.cancel.is_cancelled()
+                && (paused || (job.request.resumable && result.is_err()));
+            part_guard.disarm = true;
+            if result.is_ok() {
+                let sidecar = sidecar_path(&job.output_path);
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(sidecar)).await;
+            } else if keep_partial_on_error {
+                if let Some(manifest) = job.build_manifest() {
+                    let sidecar = sidecar_path(&job.output_path);
+                    let _ =
+                        tokio::task::spawn_blocking(move || write_manifest(&sidecar, &manifest))
+                            .await;
+                }
+            } else {
+                let cleanup = job.part_path.clone();
+                let sidecar = sidecar_path(&job.output_path);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(cleanup);
+                    let _ = std::fs::remove_file(sidecar);
+                })
+                .await;
             }
             // Once committed, cancellation must not turn a verified published artifact into an error.
             {
@@ -389,6 +645,12 @@ impl DownloadManager {
                     Ok(hash) => {
                         status.state = "completed".into();
                         status.sha256 = Some(hash);
+                        *job.ended.lock().unwrap() = Some(Instant::now());
+                    }
+                    Err(_) if paused => {
+                        status.state = "paused".into();
+                        status.error = None;
+                        job.pause_notify.notify_waiters();
                     }
                     Err(error) => {
                         status.state = if job.cancel.is_cancelled() {
@@ -398,9 +660,9 @@ impl DownloadManager {
                         }
                         .into();
                         status.error = Some(error);
+                        *job.ended.lock().unwrap() = Some(Instant::now());
                     }
                 }
-                *job.ended.lock().unwrap() = Some(Instant::now());
             }
             {
                 let mut jobs = manager.jobs.lock().unwrap();
@@ -409,8 +671,8 @@ impl DownloadManager {
             let network = manager.network.clone();
             let _ = tokio::task::spawn_blocking(move || network.persist()).await;
         });
-        Ok(status)
     }
+
     pub fn list(&self) -> Vec<JobStatus> {
         let mut jobs: Vec<_> = self.jobs.lock().unwrap().jobs.values().cloned().collect();
         jobs.sort_by_key(|job| job.started);
@@ -423,6 +685,111 @@ impl DownloadManager {
     pub fn cancel(&self, id: &str) -> bool {
         let job = self.jobs.lock().unwrap().jobs.get(id).cloned();
         job.is_some_and(|job| job.request_cancel())
+    }
+    pub fn pause(&self, id: &str) -> bool {
+        let job = self.jobs.lock().unwrap().jobs.get(id).cloned();
+        job.is_some_and(|job| job.request_pause())
+    }
+    pub async fn resume(self: &Arc<Self>, id: &str) -> Result<JobStatus, String> {
+        let job = {
+            let registry = self.jobs.lock().unwrap();
+            if !registry.accepting {
+                return Err("download manager is shutting down".into());
+            }
+            registry
+                .jobs
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "download job not found".to_string())?
+        };
+        // If pause() was just called, wait briefly for task unwind and manifest flush.
+        if job.status.lock().unwrap().state == "pausing" {
+            let notified = job.pause_notify.notified();
+            if job.status.lock().unwrap().state == "pausing" {
+                let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+            }
+        }
+        {
+            let publication = job.publication.lock().unwrap();
+            if *publication != Publication::Open {
+                return Err("download is already publishing or finished".into());
+            }
+            let status = job.status.lock().unwrap();
+            if status.state != "paused" {
+                return Err(format!(
+                    "download cannot be resumed from state {}",
+                    status.state
+                ));
+            }
+        }
+        let part_path = job.part_path.clone();
+        let output_path = job.output_path.clone();
+        let req_url = job.request.url.clone();
+        let loaded = tokio::task::spawn_blocking(
+            move || -> Result<(File, Option<(ResumeMeta, RangeSet)>), String> {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&part_path)
+                    .map_err(|_| "partial file is missing; cannot resume".to_string())?;
+                let sidecar = sidecar_path(&output_path);
+                let from_disk = if sidecar.is_file() {
+                    let manifest: ResumeManifest = serde_json::from_slice(
+                        &std::fs::read(&sidecar)
+                            .map_err(|_| "cannot read resume manifest".to_string())?,
+                    )
+                    .map_err(|_| "corrupt resume manifest".to_string())?;
+                    if manifest.version != 1
+                        || manifest.url != req_url
+                        || manifest.chunk_bytes != CHUNK_BYTES
+                    {
+                        return Err("resume manifest does not match download".into());
+                    }
+                    let ranges: RangeSet = manifest.completed_ranges.into_iter().collect();
+                    Some((
+                        ResumeMeta {
+                            total_bytes: manifest.total_bytes,
+                            etag: manifest.etag,
+                            last_modified: manifest.last_modified,
+                        },
+                        ranges,
+                    ))
+                } else {
+                    None
+                };
+                Ok((file, from_disk))
+            },
+        )
+        .await
+        .map_err(|_| "resume preparation task failed".to_string())??;
+        let (file, disk_resume) = loaded;
+        let expected_meta = match disk_resume {
+            Some((meta, ranges)) => {
+                *job.completed_ranges.lock().unwrap() = ranges;
+                *job.resume_meta.lock().unwrap() = Some(meta.clone());
+                Some(meta)
+            }
+            None => job.resume_meta.lock().unwrap().clone(),
+        };
+        let resumed_bytes = unique_range_bytes(&job.completed_ranges.lock().unwrap());
+        {
+            let mut status = job.status.lock().unwrap();
+            if status.state != "paused" {
+                return Err(format!(
+                    "download cannot be resumed from state {}",
+                    status.state
+                ));
+            }
+            status.state = "queued".into();
+            status.error = None;
+            status.completed_bytes = resumed_bytes;
+            status.resumed_bytes = resumed_bytes;
+            *job.ended.lock().unwrap() = None;
+        }
+        let pause = job.reset_pause_token();
+        let snap = job.snapshot();
+        self.spawn_job_task(job, file, pause, expected_meta);
+        Ok(snap)
     }
 
     /// Permanently close admission atomically with `start` and cancel every job
@@ -440,12 +807,13 @@ impl DownloadManager {
     async fn execute(
         &self,
         job: &Arc<Job>,
-        request: &DownloadRequest,
-        url: &Url,
         file: Arc<File>,
-        part: &Path,
-        output: &Path,
+        expected_resume: Option<&ResumeMeta>,
     ) -> Result<String, String> {
+        let request = &job.request;
+        let url = &job.url;
+        let part = &job.part_path;
+        let output = &job.output_path;
         let metadata = self.probe(job, url).await?;
         if let Some(expected) = &request.expected_representation
             && (!metadata.ranges
@@ -457,9 +825,62 @@ impl DownloadManager {
                     .into(),
             );
         }
+        let resumed_ranges = if let Some(prev) = expected_resume {
+            if !metadata.ranges || metadata.total != Some(prev.total_bytes) {
+                return Err("resume rejected: remote object size or range support changed".into());
+            }
+            let identity_ok = match (&prev.etag, &metadata.identity) {
+                (Some(old_etag), Identity::Strong(new_etag)) => old_etag == new_etag,
+                (Some(_), _) => false,
+                (None, Identity::Strong(_)) => false,
+                (None, Identity::Modified(new_mod)) => {
+                    request.sha256.is_some()
+                        && prev
+                            .last_modified
+                            .as_ref()
+                            .is_some_and(|old| old == new_mod)
+                }
+                (None, Identity::None) => request.sha256.is_some(),
+            };
+            if !identity_ok {
+                return Err("resume rejected: remote ETag or representation changed".into());
+            }
+            let total = prev.total_bytes;
+            let file_len = file
+                .metadata()
+                .map_err(|_| "cannot inspect partial file".to_string())?
+                .len();
+            let valid_ranges: BTreeSet<(u64, u64)> = job
+                .completed_ranges
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|&(s, e)| s <= e && e < total && e < file_len)
+                .collect();
+            *job.completed_ranges.lock().unwrap() = valid_ranges.clone();
+            valid_ranges
+        } else {
+            BTreeSet::new()
+        };
+        let (etag, last_modified) = match &metadata.identity {
+            Identity::Strong(v) => (Some(v.clone()), None),
+            Identity::Modified(v) => (None, Some(v.clone())),
+            Identity::None => (None, None),
+        };
+        if let Some(total) = metadata.total {
+            *job.resume_meta.lock().unwrap() = Some(ResumeMeta {
+                total_bytes: total,
+                etag,
+                last_modified,
+            });
+        }
         {
+            let resumed_bytes = unique_range_bytes(&resumed_ranges);
             let mut status = job.status.lock().unwrap();
             status.total_bytes = metadata.total.unwrap_or(0);
+            status.completed_bytes = resumed_bytes;
+            status.resumed_bytes = resumed_bytes;
             status.transfer_mode =
                 if metadata.ranges && (metadata.identity.is_strong() || request.sha256.is_some()) {
                     "parallel_ranges"
@@ -471,9 +892,12 @@ impl DownloadManager {
                 .into();
         }
         if metadata.ranges && (metadata.identity.is_strong() || request.sha256.is_some()) {
-            self.parallel(job, request, url, &metadata, file.clone())
+            self.parallel(job, request, url, &metadata, file.clone(), resumed_ranges)
                 .await?;
         } else {
+            if !resumed_ranges.is_empty() {
+                return Err("resume requires parallel range support".into());
+            }
             self.single(job, url, &metadata, file.clone()).await?;
         }
         check_cancel(job)?;
@@ -621,18 +1045,39 @@ impl DownloadManager {
         attempt: usize,
         early_probe_backlog: Option<u64>,
     ) -> Option<PathLease> {
-        let acquire = |excluded: &[String]| {
+        let (hard_excluded, soft_avoid) = self.bulk_policy_exclusions();
+        let acquire_with = |combined: &[String]| {
             if let Some(backlog) = early_probe_backlog {
                 self.network
-                    .acquire_for_range(excluded, backlog, EARLY_PROBE_TIMEOUT)
+                    .acquire_for_range(combined, backlog, EARLY_PROBE_TIMEOUT)
             } else {
-                self.network.acquire("bandwidth", true, excluded)
+                self.network.acquire("bandwidth", true, combined)
             }
         };
-        acquire(excluded).or_else(|| {
+        let try_once = |runtime_excluded: &[String]| {
+            let mut combined: Vec<String> = runtime_excluded.to_vec();
+            for h in &hard_excluded {
+                if !combined.contains(h) {
+                    combined.push(h.clone());
+                }
+            }
+            if !soft_avoid.is_empty() {
+                let mut with_soft = combined.clone();
+                for s in &soft_avoid {
+                    if !with_soft.contains(s) {
+                        with_soft.push(s.clone());
+                    }
+                }
+                if let Some(lease) = acquire_with(&with_soft) {
+                    return Some(lease);
+                }
+            }
+            acquire_with(&combined)
+        };
+        try_once(excluded).or_else(|| {
             if attempt > 0 {
                 excluded.clear();
-                acquire(excluded)
+                try_once(excluded)
             } else {
                 None
             }
@@ -666,6 +1111,7 @@ impl DownloadManager {
         recheck: Duration,
     ) -> Result<PathLease, String> {
         let mut changes = None;
+        let pause = job.pause_token();
         loop {
             check_cancel(job)?;
             if abort.is_some_and(CancellationToken::is_cancelled) {
@@ -688,6 +1134,7 @@ impl DownloadManager {
             tokio::select! {
                 biased;
                 _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                _ = pause.cancelled() => return Err("download paused".into()),
                 _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
                 _ = tokio::time::sleep_until(deadline) => return Err("no healthy admitted path recovered within 30 seconds".into()),
                 _ = changes.as_mut().expect("subscribed before waiting").changed() => {},
@@ -717,7 +1164,10 @@ impl DownloadManager {
         // run parallel use their own counters instead of this discovery/single helper.
         let bytes = self.path_network_bytes(job, iface).saturating_sub(before);
         job.retried(iface, bytes);
-        if !job.cancel.is_cancelled() && error.starts_with("transport") {
+        if !job.cancel.is_cancelled()
+            && !job.pause_token().is_cancelled()
+            && error.starts_with("transport")
+        {
             self.network.failed(
                 iface,
                 host,
@@ -736,49 +1186,76 @@ impl DownloadManager {
         url: &Url,
         metadata: &Metadata,
         file: Arc<File>,
+        initial_done: BTreeSet<(u64, u64)>,
     ) -> Result<(), String> {
-        use std::collections::BTreeSet;
+        struct ChunkAttempt {
+            id: u64,
+            started: Instant,
+            iface: String,
+            cancel: CancellationToken,
+        }
+        struct ActiveChunk {
+            end: u64,
+            attempts: Vec<ChunkAttempt>,
+        }
         struct ChunkPlan {
-            next: u64,
-            total: u64,
-            active: BTreeMap<u64, (u64, Instant, String)>,
+            gaps: VecDeque<(u64, u64)>,
+            active: BTreeMap<u64, ActiveChunk>,
             done: BTreeSet<u64>,
+            next_attempt_id: u64,
         }
         let total = metadata.total.ok_or("missing range object size")?;
-        // A cursor + bounded active-tail map keeps O(worker_count) state while allowing
-        // idle workers on alternate healthy interfaces to hedge a stalled slow tail chunk.
-        let plan = Arc::new(Mutex::new(ChunkPlan {
-            next: 0,
-            total,
-            active: BTreeMap::new(),
-            done: BTreeSet::new(),
-        }));
+        let gaps = missing_gaps(total, &initial_done);
+        if gaps.is_empty() {
+            return Ok(());
+        }
         let chunks = total.div_ceil(CHUNK_BYTES);
         let worker_count = request
             .streams
-            .min(usize::try_from(chunks).unwrap_or(usize::MAX))
+            .min(usize::try_from(chunks.saturating_mul(2)).unwrap_or(usize::MAX))
             .max(1);
+        let plan = Arc::new(Mutex::new(ChunkPlan {
+            gaps,
+            active: BTreeMap::new(),
+            done: BTreeSet::new(),
+            next_attempt_id: 0,
+        }));
+        let chunk_notify = Arc::new(Notify::new());
+        let hedge_delay = self.hedge_delay();
+        let pause = job.pause_token();
+        let (hard_excluded, soft_avoid) = self.bulk_policy_exclusions();
+        let mut initial_excluded: Vec<String> = hard_excluded
+            .iter()
+            .chain(soft_avoid.iter())
+            .cloned()
+            .collect();
+        let soft_and_hard = initial_excluded.clone();
         let mut initial = Vec::new();
-        let mut excluded = Vec::new();
         // Prime each admitted bulk path once before adding a second worker to any path.
         for _ in 0..worker_count {
-            let lease = self.network.acquire("bandwidth", true, &excluded);
+            let lease = self.network.acquire("bandwidth", true, &initial_excluded);
             if let Some(lease) = lease {
-                excluded.push(lease.iface.name.clone());
+                initial_excluded.push(lease.iface.name.clone());
                 initial.push(Some(lease));
             } else {
                 break;
             }
         }
         while initial.len() < worker_count {
-            initial.push(self.network.acquire("bandwidth", true, &[]));
+            let lease = self
+                .network
+                .acquire("bandwidth", true, &soft_and_hard)
+                .or_else(|| self.network.acquire("bandwidth", true, &hard_excluded));
+            initial.push(lease);
         }
         let abort = CancellationToken::new();
-        let mut workers = FuturesUnordered::new();
+        let mut workers = futures_util::stream::FuturesUnordered::new();
         for lease in initial {
             let plan = plan.clone();
             let file = file.clone();
             let abort = abort.clone();
+            let pause = pause.clone();
+            let chunk_notify = chunk_notify.clone();
             workers.push(async move {
                 let mut initial = lease;
                 loop {
@@ -786,26 +1263,80 @@ impl DownloadManager {
                         return Ok(());
                     }
                     check_cancel(job)?;
-                    let (probe_backlog, tail_hedge) = {
+                    let (has_gaps, all_done, probe_backlog, tail_hedge, wait_until) = {
                         let p = plan.lock().unwrap();
-                        let remaining = p.total.saturating_sub(p.next);
+                        let remaining: u64 = p.gaps.iter().map(|(s, e)| e - s + 1).sum();
                         let backlog = (remaining >= CHUNK_BYTES * (worker_count as u64 + 1))
                             .then_some(remaining);
-                        let hedge = (p.next >= p.total)
-                            .then(|| {
-                                p.active
+                        let has_gaps = !p.gaps.is_empty();
+                        let all_done = p.gaps.is_empty() && p.active.is_empty();
+                        let mut eligible_hedge = None;
+                        let mut next_hedge_at: Option<Instant> = None;
+                        if p.gaps.is_empty() && !p.active.is_empty() {
+                            for (&s, chunk) in &p.active {
+                                if p.done.contains(&s) || chunk.attempts.len() >= 2 {
+                                    continue;
+                                }
+                                if let Some((first_started, first_iface)) = chunk
+                                    .attempts
                                     .iter()
-                                    .find(|(s, (_, started, _))| {
-                                        !p.done.contains(s) && started.elapsed() >= TAIL_HEDGE_DELAY
-                                    })
-                                    .map(|(s, (e, _, iface))| (*s, *e, iface.clone()))
-                            })
-                            .flatten();
-                        (backlog, hedge)
+                                    .min_by_key(|a| a.started)
+                                    .map(|a| (a.started, a.iface.clone()))
+                                {
+                                    if first_started.elapsed() >= hedge_delay {
+                                        let in_flight_ifaces: Vec<String> = chunk
+                                            .attempts
+                                            .iter()
+                                            .map(|a| a.iface.clone())
+                                            .collect();
+                                        eligible_hedge =
+                                            Some((s, chunk.end, first_iface, in_flight_ifaces));
+                                        break;
+                                    } else {
+                                        let due = first_started + hedge_delay;
+                                        next_hedge_at =
+                                            Some(next_hedge_at.map_or(due, |prev| prev.min(due)));
+                                    }
+                                }
+                            }
+                        }
+                        (has_gaps, all_done, backlog, eligible_hedge, next_hedge_at)
                     };
+                    if all_done {
+                        return Ok(());
+                    }
+                    if !has_gaps && tail_hedge.is_none() {
+                        // Release any unused initial lease before waiting so idle paths stay unpinned.
+                        initial = None;
+                        let notified = chunk_notify.notified();
+                        if let Some(due) = wait_until {
+                            let sleep_dur = due.saturating_duration_since(Instant::now());
+                            tokio::select! {
+                                biased;
+                                _ = abort.cancelled() => return Ok(()),
+                                _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                                _ = pause.cancelled() => return Err("download paused".into()),
+                                _ = notified => {},
+                                _ = tokio::time::sleep(sleep_dur) => {},
+                            }
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = abort.cancelled() => return Ok(()),
+                                _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                                _ = pause.cancelled() => return Err("download paused".into()),
+                                _ = notified => {},
+                            }
+                        }
+                        continue;
+                    }
                     let mut excluded = Vec::new();
-                    if let Some((_, _, ref slow_iface)) = tail_hedge {
-                        excluded.push(slow_iface.clone());
+                    if let Some((_, _, _, ref in_flight)) = tail_hedge {
+                        for name in in_flight {
+                            if !name.is_empty() {
+                                excluded.push(name.clone());
+                            }
+                        }
                     }
                     let lease = initial
                         .take()
@@ -814,38 +1345,79 @@ impl DownloadManager {
                                 && !excluded.contains(&l.iface.name)
                         })
                         .or_else(|| self.choose(&mut excluded, 0, probe_backlog));
+                    if !has_gaps && lease.is_none() {
+                        // No alternate admitted bulk path right now: wait cleanly without busy spinning.
+                        let notified = chunk_notify.notified();
+                        let mut changes = self.network.subscribe_admission_changes();
+                        tokio::select! {
+                            biased;
+                            _ = abort.cancelled() => return Ok(()),
+                            _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                            _ = pause.cancelled() => return Err("download paused".into()),
+                            _ = notified => {},
+                            _ = changes.changed() => {},
+                            _ = tokio::time::sleep(PATH_RECHECK_INTERVAL) => {},
+                        }
+                        continue;
+                    }
                     let chunk_bytes = if lease.as_ref().is_some_and(|lease| lease.early_bulk_probe)
                     {
                         EARLY_PROBE_BYTES
                     } else {
                         CHUNK_BYTES
                     };
-                    let (start, end, is_hedge) = {
+                    let chunk_cancel = abort.child_token();
+                    let (start, end, is_hedge, attempt_id) = {
                         let mut p = plan.lock().unwrap();
-                        if p.next < p.total {
-                            let start = p.next;
-                            p.next = p.next.saturating_add(chunk_bytes).min(p.total);
-                            let end = start.saturating_add(chunk_bytes - 1).min(p.total - 1);
+                        if let Some((gap_start, gap_end)) = p.gaps.pop_front() {
+                            let end = gap_start.saturating_add(chunk_bytes - 1).min(gap_end);
+                            if end < gap_end {
+                                p.gaps.push_front((end + 1, gap_end));
+                            }
                             let iface_name = lease
                                 .as_ref()
                                 .map(|l| l.iface.name.clone())
                                 .unwrap_or_default();
-                            p.active.insert(start, (end, Instant::now(), iface_name));
-                            (start, end, false)
-                        } else if let Some((h_start, h_end, _)) = p
-                            .active
-                            .iter()
-                            .find(|(s, (_, started, _))| {
-                                !p.done.contains(s) && started.elapsed() >= TAIL_HEDGE_DELAY
-                            })
-                            .map(|(s, (e, _, iface))| (*s, *e, iface.clone()))
-                        {
-                            if lease.is_none() {
-                                return Ok(());
+                            p.next_attempt_id += 1;
+                            let id = p.next_attempt_id;
+                            p.active.insert(
+                                gap_start,
+                                ActiveChunk {
+                                    end,
+                                    attempts: vec![ChunkAttempt {
+                                        id,
+                                        started: Instant::now(),
+                                        iface: iface_name,
+                                        cancel: chunk_cancel.clone(),
+                                    }],
+                                },
+                            );
+                            (gap_start, end, false, id)
+                        } else if let Some((h_start, h_end, _, _)) = tail_hedge {
+                            if p.done.contains(&h_start) {
+                                continue;
                             }
-                            (h_start, h_end, true)
+                            p.next_attempt_id += 1;
+                            let id = p.next_attempt_id;
+                            let iface_name = lease
+                                .as_ref()
+                                .map(|l| l.iface.name.clone())
+                                .unwrap_or_default();
+                            if let Some(chunk) = p.active.get_mut(&h_start)
+                                && chunk.attempts.len() < 2
+                            {
+                                chunk.attempts.push(ChunkAttempt {
+                                    id,
+                                    started: Instant::now(),
+                                    iface: iface_name,
+                                    cancel: chunk_cancel.clone(),
+                                });
+                                (h_start, h_end, true, id)
+                            } else {
+                                continue;
+                            }
                         } else {
-                            return Ok(());
+                            continue;
                         }
                     };
                     let mut last = "no admitted healthy interface".to_string();
@@ -853,7 +1425,10 @@ impl DownloadManager {
                     let mut success = false;
                     for attempt in 0..ATTEMPTS {
                         check_cancel(job)?;
-                        if abort.is_cancelled() || plan.lock().unwrap().done.contains(&start) {
+                        if abort.is_cancelled()
+                            || chunk_cancel.is_cancelled()
+                            || plan.lock().unwrap().done.contains(&start)
+                        {
                             success = true;
                             break;
                         }
@@ -862,16 +1437,25 @@ impl DownloadManager {
                             .filter(|l| self.network.validate(&l.iface, true));
                         let lease = match lease {
                             Some(lease) => lease,
-                            None => self
-                                .wait_for_path(job, &mut excluded, attempt, Some(&abort))
+                            None => match self
+                                .wait_for_path(job, &mut excluded, attempt, Some(&chunk_cancel))
                                 .await
-                                .map_err(|error| format!("{last}; {error}"))?,
+                            {
+                                Ok(lease) => lease,
+                                Err(error) => {
+                                    if plan.lock().unwrap().done.contains(&start) {
+                                        success = true;
+                                        break;
+                                    }
+                                    return Err(format!("{last}; {error}"));
+                                }
+                            },
                         };
                         let iface = &lease.iface;
                         let started = Instant::now();
                         let bytes_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
                         let read = async {
-                            let client = self.client(job, url, iface).await?;
+                            let client = self.client_cancellable(job, url, iface, Some(&chunk_cancel)).await?;
                             let builder = metadata.identity.apply(
                                 client
                                     .http
@@ -879,7 +1463,15 @@ impl DownloadManager {
                                     .header(header::RANGE, format!("bytes={start}-{end}"))
                                     .header(header::ACCEPT_ENCODING, "identity"),
                             );
-                            let response = self.send(job, builder, iface, client.families).await?;
+                            let response = self
+                                .send_cancellable(
+                                    job,
+                                    builder,
+                                    iface,
+                                    client.families,
+                                    Some(&chunk_cancel),
+                                )
+                                .await?;
                             validate_range_response(
                                 &response,
                                 start,
@@ -893,7 +1485,7 @@ impl DownloadManager {
                                 iface,
                                 end - start + 1,
                                 &bytes_before,
-                                Some(&abort),
+                                Some(&chunk_cancel),
                             )
                             .await
                         };
@@ -915,12 +1507,24 @@ impl DownloadManager {
                                 return Err("interface epoch changed".into());
                             }
                             let length = body.len() as u64;
-                            let claimed = {
+                            let (claimed, stale_tokens) = {
                                 let mut p = plan.lock().unwrap();
-                                p.active.remove(&start);
-                                p.done.insert(start)
+                                let fresh = p.done.insert(start);
+                                let mut tokens = Vec::new();
+                                if fresh && let Some(chunk) = p.active.remove(&start) {
+                                    for a in chunk.attempts {
+                                        if a.id != attempt_id {
+                                            tokens.push(a.cancel);
+                                        }
+                                    }
+                                }
+                                (fresh, tokens)
                             };
+                            for tok in stale_tokens {
+                                tok.cancel();
+                            }
                             if !claimed {
+                                chunk_notify.notify_waiters();
                                 return Ok::<(), String>(());
                             }
                             let destination = file.clone();
@@ -931,6 +1535,8 @@ impl DownloadManager {
                             .map_err(|_| "artifact write task failed")?
                             .map_err(|_| "cannot write partial artifact".to_string())?;
                             job.committed(iface, length);
+                            job.record_chunk_range(start, end, is_hedge);
+                            chunk_notify.notify_waiters();
                             if lease.early_bulk_probe && length == EARLY_PROBE_BYTES {
                                 self.network.record_early_range_sample(
                                     iface,
@@ -959,7 +1565,9 @@ impl DownloadManager {
                                     bytes_before.load(std::sync::atomic::Ordering::Relaxed),
                                 );
                                 if !job.cancel.is_cancelled()
+                                    && !pause.is_cancelled()
                                     && !abort.is_cancelled()
+                                    && !chunk_cancel.is_cancelled()
                                     && error.starts_with("transport")
                                 {
                                     self.network.failed(
@@ -977,13 +1585,22 @@ impl DownloadManager {
                         }
                     }
                     if !success {
-                        let mut p = plan.lock().unwrap();
-                        if !is_hedge {
-                            p.active.remove(&start);
-                        } else if p.active.contains_key(&start) {
-                            return Ok(());
-                        }
-                        if p.done.contains(&start) {
+                        let remaining_other = {
+                            let mut p = plan.lock().unwrap();
+                            if let Some(chunk) = p.active.get_mut(&start) {
+                                chunk.attempts.retain(|a| a.id != attempt_id);
+                                if chunk.attempts.is_empty() {
+                                    p.active.remove(&start);
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        chunk_notify.notify_waiters();
+                        if plan.lock().unwrap().done.contains(&start) || remaining_other {
                             continue;
                         }
                         return Err(last);
@@ -998,6 +1615,7 @@ impl DownloadManager {
             {
                 first_error = Some(error);
                 abort.cancel();
+                chunk_notify.notify_waiters();
             }
         }
         if let Some(error) = first_error {
@@ -1182,7 +1800,19 @@ impl DownloadManager {
     }
 
     async fn client(&self, job: &Job, url: &Url, iface: &Interface) -> Result<BoundClient, String> {
+        self.client_cancellable(job, url, iface, None).await
+    }
+    async fn client_cancellable(
+        &self,
+        job: &Job,
+        url: &Url,
+        iface: &Interface,
+        abort: Option<&CancellationToken>,
+    ) -> Result<BoundClient, String> {
         check_cancel(job)?;
+        if abort.is_some_and(CancellationToken::is_cancelled) {
+            return Err("download worker cancelled".into());
+        }
         if !self.network.validate(iface, true) {
             return Err("interface epoch or health changed".into());
         }
@@ -1226,9 +1856,12 @@ impl DownloadManager {
             }
             cache[&key].client.clone()
         };
+        let pause = job.pause_token();
         let client = tokio::select! {
             biased;
             _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+            _ = pause.cancelled() => return Err("download paused".into()),
+            _ = async { if let Some(a) = abort { a.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
             result = cell.get_or_try_init(|| self.build_client(job, url, iface)) => result?.clone(),
         };
         if self.admitted_families(iface) != families || !self.network.validate(iface, true) {
@@ -1306,15 +1939,29 @@ impl DownloadManager {
         iface: &Interface,
         families: u8,
     ) -> Result<Response, String> {
+        self.send_cancellable(job, builder, iface, families, None)
+            .await
+    }
+    async fn send_cancellable(
+        &self,
+        job: &Job,
+        builder: reqwest::RequestBuilder,
+        iface: &Interface,
+        families: u8,
+        abort: Option<&CancellationToken>,
+    ) -> Result<Response, String> {
         if self.admitted_families(iface) != families || !self.network.validate(iface, true) {
             return Err("interface epoch, health or family admission changed".into());
         }
         bound_interface_name(iface, self.network.allow_loopback_tests())?;
         // Bound DNS/dial/headers and each idle body read, rather than the total
         // response duration: a healthy slower admitted path must finish useful work.
+        let pause = job.pause_token();
         let response = tokio::select! {
             biased;
             _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+            _ = pause.cancelled() => return Err("download paused".into()),
+            _ = async { if let Some(a) = abort { a.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
             result = tokio::time::timeout(IO_TIMEOUT, builder.send()) => {
                 result.map_err(|_| "transport: artifact response headers stalled".to_string())?
                     .map_err(|error| {
@@ -1398,10 +2045,12 @@ impl DownloadManager {
     {
         let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
         let mut continuation = tokio::time::interval(Duration::from_millis(100));
+        let pause = job.pause_token();
         loop {
             tokio::select! {
                 biased;
                 _ = job.cancel.cancelled() => return Err("download cancelled".into()),
+                _ = pause.cancelled() => return Err("download paused".into()),
                 _ = async { if let Some(abort) = abort { abort.cancelled().await; } else { std::future::pending::<()>().await; } } => return Err("download worker cancelled".into()),
                 _ = tokio::time::sleep_until(deadline) => return Err("transport: artifact body stalled".into()),
                 // Admission was checked before the request and when its
@@ -1483,9 +2132,123 @@ fn prune_finished_jobs(jobs: &mut BTreeMap<String, Arc<Job>>, max_finished: usiz
     }
 }
 
+struct PreparedStart {
+    artifact: PreparedArtifact,
+    resumed: Option<(ResumeMeta, BTreeSet<(u64, u64)>)>,
+}
+
+fn sidecar_path(output: &Path) -> PathBuf {
+    let name = output
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".into());
+    output.with_file_name(format!(".{name}.smartlb-dl.json"))
+}
+
+fn write_manifest(path: &Path, manifest: &ResumeManifest) -> io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing manifest dir"))?;
+    let stage = parent.join(format!(".smartlb-dl-{}.stage", uuid::Uuid::new_v4()));
+    let json = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stage)?;
+    let res = (|| -> io::Result<()> {
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&stage, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&stage);
+    }
+    res
+}
+
+fn try_open_resume_from_sidecar(
+    output: &Path,
+    url: &str,
+    req_sha: Option<&str>,
+) -> Option<SidecarResume> {
+    let sidecar = sidecar_path(output);
+    let data = std::fs::read(&sidecar).ok()?;
+    let manifest: ResumeManifest = serde_json::from_slice(&data).ok()?;
+    if manifest.version != 1
+        || manifest.url != url
+        || manifest.output != output.to_string_lossy()
+        || manifest.chunk_bytes != CHUNK_BYTES
+        || manifest.part_name.is_empty()
+        || manifest.part_name.contains('/')
+        || manifest.part_name.contains('\\')
+        || manifest.sha256.as_deref() != req_sha
+    {
+        return None;
+    }
+    let part = output.with_file_name(&manifest.part_name);
+    let meta_fs = std::fs::symlink_metadata(&part).ok()?;
+    if meta_fs.file_type().is_symlink() || !meta_fs.is_file() {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&part).ok()?;
+    let ranges: RangeSet = manifest
+        .completed_ranges
+        .into_iter()
+        .filter(|&(s, e)| s <= e && e < manifest.total_bytes)
+        .collect();
+    Some(SidecarResume {
+        part,
+        file,
+        meta: ResumeMeta {
+            total_bytes: manifest.total_bytes,
+            etag: manifest.etag,
+            last_modified: manifest.last_modified,
+        },
+        ranges,
+    })
+}
+
+fn unique_range_bytes(done: &BTreeSet<(u64, u64)>) -> u64 {
+    let mut total = 0u64;
+    let mut cursor = 0u64;
+    for &(s, e) in done {
+        let start = s.max(cursor);
+        if start <= e {
+            total = total.saturating_add(e - start + 1);
+            cursor = e.saturating_add(1);
+        }
+    }
+    total
+}
+
+fn missing_gaps(total: u64, done: &BTreeSet<(u64, u64)>) -> VecDeque<(u64, u64)> {
+    let mut gaps = VecDeque::new();
+    if total == 0 {
+        return gaps;
+    }
+    let mut cursor = 0u64;
+    for &(s, e) in done {
+        let start = s.max(cursor);
+        if start > cursor && cursor < total {
+            gaps.push_back((cursor, start.min(total) - 1));
+        }
+        cursor = cursor.max(e.saturating_add(1)).min(total);
+    }
+    if cursor < total {
+        gaps.push_back((cursor, total - 1));
+    }
+    gaps
+}
+
 fn check_cancel(job: &Job) -> Result<(), String> {
     if job.cancel.is_cancelled() {
         Err("download cancelled".into())
+    } else if job.pause_token().is_cancelled() {
+        Err("download paused".into())
     } else {
         Ok(())
     }
@@ -1772,12 +2535,29 @@ mod tests {
                 error: None,
                 sha256: None,
                 transfer_mode: "probing".into(),
+                hedged_chunks: 0,
+                resumed_bytes: 0,
             }),
             started: Instant::now(),
             ended: Mutex::new(None),
             cancel: CancellationToken::new(),
+            pause: Mutex::new(CancellationToken::new()),
+            pause_notify: Arc::new(Notify::new()),
             clients: tokio::sync::Mutex::new(BTreeMap::new()),
             publication: Mutex::new(Publication::Open),
+            request: DownloadRequest {
+                url: "https://localhost/unused".into(),
+                output: "/tmp/unused".into(),
+                streams: 1,
+                sha256: None,
+                expected_representation: None,
+                resumable: false,
+            },
+            url: Url::parse("https://localhost/unused").unwrap(),
+            part_path: PathBuf::from("/tmp/.unused.part"),
+            output_path: PathBuf::from("/tmp/unused"),
+            completed_ranges: Mutex::new(BTreeSet::new()),
+            resume_meta: Mutex::new(None),
         })
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1843,6 +2623,11 @@ mod tests {
             stats: crate::telemetry::Telemetry::new(),
             token: token.clone(),
             config_dir: dir.path().into(),
+            socks_addr: None,
+            http_proxy_addr: None,
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
         });
         let api_server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
@@ -1867,6 +2652,7 @@ mod tests {
                     streams: 2,
                     sha256: Some(format!("{:x}", Sha256::digest(&*data))),
                     expected_representation: None,
+                    resumable: false,
                 })
                 .send()
                 .await
@@ -2036,6 +2822,7 @@ mod tests {
                     streams: 2,
                     sha256: Some(format!("{:x}", Sha256::digest(&*data))),
                     expected_representation: None,
+                    resumable: false,
                 })
                 .await
                 .unwrap();
@@ -2176,6 +2963,7 @@ mod tests {
                 streams: 2,
                 sha256: Some(format!("{:x}", Sha256::digest(&*payload))),
                 expected_representation: None,
+                resumable: false,
             })
             .await
             .unwrap();
@@ -2295,6 +3083,7 @@ mod tests {
                     streams: 2,
                     sha256: Some(expected.clone()),
                     expected_representation: None,
+                    resumable: false,
                 })
                 .await
                 .unwrap();
@@ -2383,6 +3172,7 @@ mod tests {
                 streams: 2,
                 sha256: None,
                 expected_representation: None,
+                resumable: false,
             })
             .await
             .unwrap();
@@ -2431,6 +3221,7 @@ mod tests {
                 streams: 2,
                 sha256: None,
                 expected_representation: None,
+                resumable: false,
             })
             .await
             .unwrap();
@@ -2546,6 +3337,7 @@ mod tests {
                 streams: 1,
                 sha256: None,
                 expected_representation: None,
+                resumable: false,
             })
             .await
             .unwrap();
@@ -2623,6 +3415,7 @@ mod tests {
             streams: 1,
             sha256: None,
             expected_representation: None,
+            resumable: false,
         };
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
@@ -2739,6 +3532,7 @@ mod tests {
                 streams: 2,
                 sha256: None,
                 expected_representation: None,
+                resumable: false,
             })
             .await
             .unwrap();
@@ -2776,12 +3570,29 @@ mod tests {
                     error: None,
                     sha256: None,
                     transfer_mode: "single".into(),
+                    hedged_chunks: 0,
+                    resumed_bytes: 0,
                 }),
                 started: now + Duration::from_secs(i as u64),
                 ended: Mutex::new(Some(now)),
                 cancel: CancellationToken::new(),
+                pause: Mutex::new(CancellationToken::new()),
+                pause_notify: Arc::new(Notify::new()),
                 clients: tokio::sync::Mutex::new(BTreeMap::new()),
                 publication: Mutex::new(Publication::Finished),
+                request: DownloadRequest {
+                    url: "https://example.test/out".into(),
+                    output: "/tmp/out".into(),
+                    streams: 1,
+                    sha256: None,
+                    expected_representation: None,
+                    resumable: false,
+                },
+                url: Url::parse("https://example.test/out").unwrap(),
+                part_path: PathBuf::from("/tmp/.out.part"),
+                output_path: PathBuf::from("/tmp/out"),
+                completed_ranges: Mutex::new(BTreeSet::new()),
+                resume_meta: Mutex::new(None),
             });
             jobs.insert(id, job);
         }
@@ -2789,5 +3600,493 @@ mod tests {
         assert_eq!(jobs.len(), MAX_FINISHED_HISTORY);
         assert!(!jobs.contains_key("job-000"));
         assert!(jobs.contains_key(&format!("job-{:03}", MAX_FINISHED_HISTORY + 4)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_chunk_stealing_hedges_slow_chunk_and_cancels_loser() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        let manager = DownloadManager::new(network);
+        *manager.tail_hedge_delay.lock().unwrap() = Duration::from_millis(120);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/tail-hedge", listener.local_addr().unwrap());
+        let payload = Arc::new(vec![0x42; 512 * 1024]);
+        let expected = format!("{:x}", Sha256::digest(&*payload));
+        let data_reqs = Arc::new(AtomicUsize::new(0));
+        let loser_aborted = Arc::new(AtomicBool::new(false));
+        let data_reqs_srv = data_reqs.clone();
+        let loser_aborted_srv = loser_aborted.clone();
+        let served = payload.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let reqs = data_reqs_srv.clone();
+                let aborted = loser_aborted_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|v| v == b"\r\n\r\n") {
+                        let mut b = [0u8; 512];
+                        let Ok(n) = socket.read(&mut b).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&b[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let range = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (s, e): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nETag: \"tail-etag\"\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        e - s + 1
+                    );
+                    if socket.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if e == 0 {
+                        let _ = socket.write_all(&data[..1]).await;
+                        return;
+                    }
+                    let req_no = reqs.fetch_add(1, Ordering::SeqCst);
+                    if req_no == 0 {
+                        // First attempt sends a small prefix and stalls; hedge must win and cancel it.
+                        if socket.write_all(&data[s..s + 1024]).await.is_err() {
+                            return;
+                        }
+                        let mut b = [0u8; 64];
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                        loop {
+                            let step = tokio::time::timeout_at(deadline, socket.read(&mut b)).await;
+                            match step {
+                                Ok(Ok(0)) | Ok(Err(_)) => {
+                                    aborted.store(true, Ordering::SeqCst);
+                                    return;
+                                }
+                                Err(_) => return,
+                                Ok(Ok(_)) => {}
+                            }
+                        }
+                    } else {
+                        let _ = socket.write_all(&data[s..=e]).await;
+                    }
+                });
+            }
+        });
+        let output = dir.path().join("hedged.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url,
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: Some(expected.clone()),
+                expected_representation: None,
+                resumable: false,
+            })
+            .await
+            .unwrap();
+        let done = wait_terminal(&manager, &job.id).await;
+        server.abort();
+        assert_eq!(done.state, "completed", "{:?}", done.error);
+        assert!(done.hedged_chunks >= 1, "expected hedge win: {done:?}");
+        assert!(data_reqs.load(Ordering::SeqCst) >= 2);
+        assert!(
+            loser_aborted.load(Ordering::SeqCst),
+            "slow losing request was not aborted"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), *payload);
+        assert_eq!(done.sha256.as_deref(), Some(expected.as_str()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pause_preserves_partial_and_resume_completes_with_matching_sha256() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        let manager = DownloadManager::new(network);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/resumable", listener.local_addr().unwrap());
+        let payload = Arc::new(vec![0x5b; 2 * 1024 * 1024 + 50_000]); // 3 chunks
+        let expected = format!("{:x}", Sha256::digest(&*payload));
+        let hold_second = Arc::new(AtomicBool::new(true));
+        let release_second = Arc::new(Notify::new());
+        let chunk_requests = Arc::new(AtomicUsize::new(0));
+        let served = payload.clone();
+        let hold_srv = hold_second.clone();
+        let rel_srv = release_second.clone();
+        let reqs_srv = chunk_requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let hold = hold_srv.clone();
+                let rel = rel_srv.clone();
+                let reqs = reqs_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|v| v == b"\r\n\r\n") {
+                        let mut b = [0u8; 512];
+                        let Ok(n) = socket.read(&mut b).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&b[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let range = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (s, e): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nETag: \"resume-v1\"\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        e - s + 1
+                    );
+                    if socket.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if e == 0 {
+                        let _ = socket.write_all(&data[..1]).await;
+                        return;
+                    }
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                    if s >= CHUNK_BYTES as usize && hold.load(Ordering::SeqCst) {
+                        rel.notified().await;
+                    }
+                    let _ = socket.write_all(&data[s..=e]).await;
+                });
+            }
+        });
+        let output = dir.path().join("resumed.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url,
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: Some(expected.clone()),
+                expected_representation: None,
+                resumable: true,
+            })
+            .await
+            .unwrap();
+        // Wait until first chunk commits (>= 1 MiB) while later chunk is blocked.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.get(&job.id).unwrap().completed_bytes < CHUNK_BYTES {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(manager.pause(&job.id));
+        release_second.notify_waiters();
+        hold_second.store(false, Ordering::SeqCst);
+        let paused_status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = manager.get(&job.id).unwrap();
+                if st.state == "paused" {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(paused_status.completed_bytes >= CHUNK_BYTES);
+        let sidecar = sidecar_path(&output);
+        assert!(sidecar.is_file(), "sidecar manifest missing after pause");
+        let reqs_before_resume = chunk_requests.load(Ordering::SeqCst);
+
+        let resumed = manager.resume(&job.id).await.unwrap();
+        assert!(resumed.resumed_bytes >= CHUNK_BYTES);
+        let done = wait_terminal(&manager, &job.id).await;
+        server.abort();
+        assert_eq!(done.state, "completed", "{:?}", done.error);
+        assert_eq!(done.sha256.as_deref(), Some(expected.as_str()));
+        assert!(done.resumed_bytes >= CHUNK_BYTES);
+        assert!(!sidecar.exists(), "sidecar should be deleted after publish");
+        assert_eq!(std::fs::read(&output).unwrap(), *payload);
+        // Chunk 0 wasn't re-fetched after resume (only missing chunks <= 2).
+        let reqs_after = chunk_requests.load(Ordering::SeqCst) - reqs_before_resume;
+        assert!(
+            reqs_after <= 2,
+            "unexpected chunk refetch count={reqs_after}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resume_rejects_mismatched_etag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        let manager = DownloadManager::new(network);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/etag-change", listener.local_addr().unwrap());
+        let payload = Arc::new(vec![0x77; 2 * 1024 * 1024]);
+        let changed = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(true));
+        let rel = Arc::new(Notify::new());
+        let served = payload.clone();
+        let changed_srv = changed.clone();
+        let hold_srv = hold.clone();
+        let rel_srv = rel.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let changed = changed_srv.clone();
+                let hold = hold_srv.clone();
+                let rel = rel_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|v| v == b"\r\n\r\n") {
+                        let mut b = [0u8; 512];
+                        let Ok(n) = socket.read(&mut b).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&b[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let range = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (s, e): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+                    let etag = if changed.load(Ordering::SeqCst) {
+                        "\"etag-v2\""
+                    } else {
+                        "\"etag-v1\""
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        e - s + 1
+                    );
+                    if socket.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if e == 0 {
+                        let _ = socket.write_all(&data[..1]).await;
+                        return;
+                    }
+                    if s >= CHUNK_BYTES as usize && hold.load(Ordering::SeqCst) {
+                        rel.notified().await;
+                    }
+                    let _ = socket.write_all(&data[s..=e]).await;
+                });
+            }
+        });
+        let output = dir.path().join("mismatch.bin");
+        let job = manager
+            .start(DownloadRequest {
+                url,
+                output: output.to_string_lossy().into(),
+                streams: 2,
+                sha256: None,
+                expected_representation: None,
+                resumable: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.get(&job.id).unwrap().completed_bytes < CHUNK_BYTES {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(manager.pause(&job.id));
+        rel.notify_waiters();
+        hold.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.get(&job.id).unwrap().state != "paused" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        changed.store(true, Ordering::SeqCst);
+        manager.resume(&job.id).await.unwrap();
+        let done = wait_terminal(&manager, &job.id).await;
+        server.abort();
+        assert_eq!(done.state, "failed");
+        assert!(
+            done.error.as_deref().is_some_and(|e| e.contains("ETag")),
+            "{:?}",
+            done.error
+        );
+        assert!(!output.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrency_queue_limits_simultaneous_running_jobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let network = controlled_network(dir.path());
+        let manager = DownloadManager::with_max_active_jobs(network, 1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/queued", listener.local_addr().unwrap());
+        let gate = Arc::new(Notify::new());
+        let released = Arc::new(AtomicBool::new(false));
+        let gate_srv = gate.clone();
+        let rel_srv = released.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let gate = gate_srv.clone();
+                let rel = rel_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|v| v == b"\r\n\r\n") {
+                        let mut b = [0u8; 512];
+                        let Ok(n) = socket.read(&mut b).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&b[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let discovery = text.contains("range: bytes=0-0");
+                    let total = 4096usize;
+                    let (s, e) = if discovery { (0, 0) } else { (0, total - 1) };
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nETag: \"queue-etag\"\r\nConnection: close\r\n\r\n",
+                        e - s + 1
+                    );
+                    if socket.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if discovery {
+                        let _ = socket.write_all(&[0x33]).await;
+                        return;
+                    }
+                    if !rel.load(Ordering::SeqCst) {
+                        gate.notified().await;
+                    }
+                    let _ = socket.write_all(&vec![0x33u8; total]).await;
+                });
+            }
+        });
+        let j1 = manager
+            .start(DownloadRequest {
+                url: url.clone(),
+                output: dir.path().join("q1.bin").to_string_lossy().into(),
+                streams: 1,
+                sha256: None,
+                expected_representation: None,
+                resumable: false,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.get(&j1.id).unwrap().state != "running" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let j2 = manager
+            .start(DownloadRequest {
+                url,
+                output: dir.path().join("q2.bin").to_string_lossy().into(),
+                streams: 1,
+                sha256: None,
+                expected_representation: None,
+                resumable: false,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(manager.get(&j1.id).unwrap().state, "running");
+        assert_eq!(manager.get(&j2.id).unwrap().state, "queued");
+
+        released.store(true, Ordering::SeqCst);
+        gate.notify_waiters();
+        let d1 = wait_terminal(&manager, &j1.id).await;
+        let d2 = wait_terminal(&manager, &j2.id).await;
+        server.abort();
+        assert_eq!(d1.state, "completed", "{:?}", d1.error);
+        assert_eq!(d2.state, "completed", "{:?}", d2.error);
+    }
+
+    #[test]
+    fn bulk_policy_exclusions_hard_skip_budgeted_cellular_and_softly_avoid_call_link() {
+        use crate::budgets::{BudgetConfig, BudgetLimit, BudgetManager};
+        use crate::callshield::{CallShield, CallShieldMode};
+        let dir = tempfile::tempdir().unwrap();
+        let lo_idx = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let wifi = crate::model::Interface {
+            name: "en0".into(),
+            hardware_port: "Wi-Fi".into(),
+            index: lo_idx,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: false,
+        };
+        let cell = crate::model::Interface {
+            name: "en7".into(),
+            hardware_port: "iPhone USB".into(),
+            index: lo_idx,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: true,
+        };
+        let mut cfg = crate::model::NetworkConfig::new(dir.path().to_path_buf());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![wifi.clone(), cell.clone()]);
+        let net = Network::new(cfg).unwrap();
+        net.set_fixture_admitted("en0", true);
+        net.set_fixture_admitted("en7", true);
+
+        let budgets = BudgetManager::load(dir.path().into(), None);
+        budgets
+            .replace_config(BudgetConfig {
+                rules: BTreeMap::from([(
+                    "cellular".into(),
+                    BudgetLimit {
+                        daily_limit_bytes: Some(1_000),
+                        pause_bulk_pct: 90,
+                        hard_pause_bulk: true,
+                        ..BudgetLimit::default()
+                    },
+                )]),
+            })
+            .unwrap();
+        budgets.record_bytes(&cell, "", crate::network::CellularPolicy::Normal, 950);
+
+        let cs = CallShield::new(dir.path().into(), net.clone(), None);
+        cs.set_mode(CallShieldMode::Off).unwrap();
+
+        let mgr = DownloadManager::new(net);
+        mgr.attach_policies(cs, budgets);
+
+        let mut runtime_excluded = Vec::new();
+        let lease = mgr.choose(&mut runtime_excluded, 1, None).unwrap();
+        assert_eq!(lease.iface.name, "en0");
     }
 }

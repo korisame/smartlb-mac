@@ -54,15 +54,32 @@ const ACTION_DAILY_UPDATE_TICK: isize = 67;
 const ACTION_TAB_OVERVIEW: isize = 70;
 const ACTION_TAB_LINKS: isize = 71;
 const ACTION_TAB_SETTINGS: isize = 72;
+const ACTION_TAB_RULES: isize = 73;
 const ACTION_PREF_AUTO: isize = 75;
 const ACTION_PREF_ON: isize = 76;
 const ACTION_PREF_OFF: isize = 77;
 const ACTION_LANG_AUTO: isize = 80;
 const ACTION_LANG_EN: isize = 81;
 const ACTION_LANG_IT: isize = 82;
+const ACTION_CS_AUTO: isize = 90;
+const ACTION_CS_ON: isize = 91;
+const ACTION_CS_OFF: isize = 92;
+const ACTION_SPEEDTEST_TOGGLE: isize = 93;
+const ACTION_SPEEDTEST_COPY: isize = 94;
 const ACTION_DL_CHOOSE: isize = 100;
 const ACTION_DL_START: isize = 101;
 const ACTION_DL_HASH_TOGGLE: isize = 102;
+const ACTION_PRESET_HOME: isize = 110;
+const ACTION_PRESET_OFFICE: isize = 111;
+const ACTION_PRESET_TRAVEL: isize = 112;
+const ACTION_PRESET_ROAMING: isize = 113;
+const ACTION_CAP_OFF: isize = 120;
+const ACTION_CAP_1GB: isize = 121;
+const ACTION_CAP_3GB: isize = 122;
+const ACTION_CAP_5GB: isize = 123;
+const ACTION_CAP_10GB: isize = 124;
+const ACTION_COPY_SHELL_ENV: isize = 130;
+const ACTION_COPY_PAC: isize = 131;
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
@@ -478,6 +495,8 @@ struct DownloadWindow {
     starting: bool,
 }
 
+type StatusItemKey = (String, usize, usize, &'static str, bool, Option<String>);
+
 struct Ui {
     mtm: MainThreadMarker,
     paths: Paths,
@@ -496,6 +515,7 @@ struct Ui {
     downloads: Option<DownloadWindow>,
     jobs: Vec<DownloadJob>,
     rendered_job_ids: Vec<String>,
+    rendered_top_apps: Vec<String>,
     activity: MonitorActivity,
     timers: Vec<Retained<NSTimer>>,
     evaluating: bool,
@@ -509,8 +529,8 @@ struct Ui {
     last_download: Instant,
     last_portal: Instant,
     last_portal_render: (bool, String),
-    rendered_status_key: Option<(String, usize, usize, &'static str, Option<String>)>,
-    status_icons: HashMap<(usize, usize, &'static str), Retained<NSImage>>,
+    rendered_status_key: Option<StatusItemKey>,
+    status_icons: HashMap<(usize, usize, &'static str, bool), Retained<NSImage>>,
     panel_dirty: bool,
     _lock: File,
 }
@@ -543,6 +563,7 @@ impl Ui {
             downloads: None,
             jobs: vec![],
             rendered_job_ids: vec![],
+            rendered_top_apps: vec![],
             activity: MonitorActivity::new(),
             timers: vec![],
             evaluating: false,
@@ -826,12 +847,19 @@ impl Ui {
             healthy
         };
         let tint_tag = tint_key(&self.snapshot);
+        let cs_active = self
+            .snapshot
+            .status
+            .as_ref()
+            .and_then(|s| s.call_shield.as_ref())
+            .is_some_and(|cs| cs.active);
         let update_tag = self.menubar_update.as_ref().map(|(t, _)| t.clone());
         let key = (
             self.snapshot.mode.clone(),
             healthy,
             total,
             tint_tag,
+            cs_active,
             update_tag.clone(),
         );
         if self.rendered_status_key.as_ref() == Some(&key) {
@@ -845,6 +873,9 @@ impl Ui {
             "offline" => "off".to_string(),
             _ => healthy.to_string(),
         };
+        if cs_active {
+            label.push_str(" CS");
+        }
         if update_tag.is_some() {
             label.push_str(" •");
         }
@@ -855,8 +886,8 @@ impl Ui {
         let live_color = Theme::for_mtm(self.mtm).mode_color(&self.snapshot);
         let icon = self
             .status_icons
-            .entry((active_bars, total, tint_tag))
-            .or_insert_with(|| signal_image(self.mtm, active_bars, total, &live_color));
+            .entry((active_bars, total, tint_tag, cs_active))
+            .or_insert_with(|| signal_image(self.mtm, active_bars, total, cs_active, &live_color));
         button.setImage(Some(icon));
         button.setImagePosition(NSCellImagePosition::ImageLeading);
         let mut tooltip = format!(
@@ -873,6 +904,13 @@ impl Ui {
 
     fn render_panel(&mut self, delegate: &Delegate) {
         self.panel_dirty = false;
+        self.rendered_top_apps = self
+            .snapshot
+            .status
+            .as_ref()
+            .and_then(|s| s.telemetry.as_ref())
+            .map(|t| t.top_apps.iter().take(6).map(|a| a.app.clone()).collect())
+            .unwrap_or_default();
         let lang = self.lang();
         let l = tr(lang);
         let prior_scroll = find_inner_scroll(&self.controller.view())
@@ -1131,9 +1169,10 @@ impl Ui {
             ACTION_OPEN_KOFI => {
                 open_url_external(crate::control::update::KOFI_URL);
             }
-            ACTION_TAB_OVERVIEW | ACTION_TAB_LINKS | ACTION_TAB_SETTINGS => {
+            ACTION_TAB_OVERVIEW | ACTION_TAB_LINKS | ACTION_TAB_RULES | ACTION_TAB_SETTINGS => {
                 let next = match tag {
                     ACTION_TAB_LINKS => PanelTab::Links,
+                    ACTION_TAB_RULES => PanelTab::Rules,
                     ACTION_TAB_SETTINGS => PanelTab::Settings,
                     _ => PanelTab::Overview,
                 };
@@ -1141,6 +1180,95 @@ impl Ui {
                     self.active_tab = next;
                     self.render_panel(delegate);
                 }
+            }
+            ACTION_CS_AUTO | ACTION_CS_ON | ACTION_CS_OFF => {
+                let mode = match tag {
+                    ACTION_CS_ON => "on",
+                    ACTION_CS_OFF => "off",
+                    _ => "auto",
+                };
+                self.send(Request::SetCallShieldMode(mode.into()));
+            }
+            ACTION_SPEEDTEST_TOGGLE => {
+                let running = self
+                    .snapshot
+                    .speedtest
+                    .as_ref()
+                    .is_some_and(|st| st.state == "running");
+                if running {
+                    self.send(Request::CancelSpeedtest);
+                } else {
+                    self.send(Request::StartSpeedtest);
+                }
+            }
+            ACTION_SPEEDTEST_COPY => {
+                if let Some(card) = self
+                    .snapshot
+                    .speedtest
+                    .as_ref()
+                    .map(|st| st.markdown_card.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    copy_to_pasteboard(card);
+                    self.snapshot.message = Some(tr(self.lang()).speedtest_copied.into());
+                    self.render_panel(delegate);
+                }
+            }
+            ACTION_PRESET_HOME
+            | ACTION_PRESET_OFFICE
+            | ACTION_PRESET_TRAVEL
+            | ACTION_PRESET_ROAMING => {
+                let chosen = match tag {
+                    ACTION_PRESET_HOME => "home",
+                    ACTION_PRESET_OFFICE => "office",
+                    ACTION_PRESET_TRAVEL => "travel",
+                    _ => "roaming",
+                };
+                if let Some(ssid) = self
+                    .snapshot
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.ssid.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
+                    let active = self
+                        .snapshot
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.active_profile_preset.as_deref())
+                        == Some(chosen);
+                    self.send(Request::SetSsidPreset {
+                        ssid: ssid.into(),
+                        preset: (!active).then(|| chosen.into()),
+                    });
+                }
+            }
+            ACTION_CAP_OFF | ACTION_CAP_1GB | ACTION_CAP_3GB | ACTION_CAP_5GB | ACTION_CAP_10GB => {
+                let gib = 1024_u64 * 1024 * 1024;
+                let limit = match tag {
+                    ACTION_CAP_1GB => Some(gib),
+                    ACTION_CAP_3GB => Some(3 * gib),
+                    ACTION_CAP_5GB => Some(5 * gib),
+                    ACTION_CAP_10GB => Some(10 * gib),
+                    _ => None,
+                };
+                self.send(Request::SetCellularBudgetBytes(limit));
+            }
+            ACTION_COPY_SHELL_ENV => {
+                copy_to_pasteboard("eval \"$(smartlbctl shell-env)\"");
+                self.manual_update_note = Some(match self.lang() {
+                    Lang::It => "Comando shell-env copiato".into(),
+                    Lang::En => "Copied shell-env command".into(),
+                });
+                self.render_panel(delegate);
+            }
+            ACTION_COPY_PAC => {
+                copy_to_pasteboard("http://127.0.0.1:8473/proxy.pac");
+                self.manual_update_note = Some(match self.lang() {
+                    Lang::It => "URL PAC copiato".into(),
+                    Lang::En => "Copied PAC URL".into(),
+                });
+                self.render_panel(delegate);
             }
             ACTION_PREF_AUTO | ACTION_PREF_ON | ACTION_PREF_OFF => {
                 if !self.switching && !self.quitting {
@@ -1180,7 +1308,7 @@ impl Ui {
                     toggle_download_hash(downloads);
                 }
             }
-            tag if tag >= 10000 => {
+            tag if (10000..20000).contains(&tag) => {
                 let index = (tag - 10000) as usize;
                 if let Some(id) = self.rendered_job_ids.get(index)
                     && let Some(job) = self.jobs.iter().find(|job| &job.id == id)
@@ -1194,6 +1322,24 @@ impl Ui {
                     {
                         self.send(Request::Cancel(job.id.clone()));
                     }
+                }
+            }
+            tag if (20000..30000).contains(&tag) => {
+                let index = (tag - 20000) as usize;
+                if let Some(id) = self.rendered_job_ids.get(index)
+                    && let Some(job) = self.jobs.iter().find(|job| &job.id == id)
+                {
+                    if job.state == "paused" {
+                        self.send(Request::ResumeDownload(job.id.clone()));
+                    } else if matches!(job.state.as_str(), "running" | "queued") {
+                        self.send(Request::PauseDownload(job.id.clone()));
+                    }
+                }
+            }
+            tag if (30000..40000).contains(&tag) => {
+                let index = (tag - 30000) as usize;
+                if let Some(app_name) = self.rendered_top_apps.get(index) {
+                    self.send(Request::ToggleBlockCellular(app_name.clone()));
                 }
             }
             _ => {}
@@ -1392,10 +1538,18 @@ fn tint_key(snapshot: &Snapshot) -> &'static str {
     }
 }
 
+fn copy_to_pasteboard(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns = NSString::from_str(text);
+    let _ = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
+}
+
 fn signal_image(
     _mtm: MainThreadMarker,
     active: usize,
     total: usize,
+    call_shield_active: bool,
     color: &NSColor,
 ) -> Retained<NSImage> {
     let color = color.colorWithAlphaComponent(1.);
@@ -1410,11 +1564,15 @@ fn signal_image(
             };
             c.setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                rect(i as f64 * 4.7, 0., 2.8, height),
-                1.4,
-                1.4,
+                rect(i as f64 * 4.5, 0., 2.7, height),
+                1.3,
+                1.3,
             )
             .fill();
+        }
+        if call_shield_active {
+            NSColor::systemTealColor().setFill();
+            NSBezierPath::bezierPathWithOvalInRect(rect(14.0, 11.2, 4.4, 4.4)).fill();
         }
         Bool::YES
     });
@@ -2046,6 +2204,7 @@ pub fn panel_view(
         if let Ok(t) = std::env::var("SMARTLB_RENDER_TAB") {
             tab = match t.as_str() {
                 "links" => PanelTab::Links,
+                "rules" => PanelTab::Rules,
                 "settings" => PanelTab::Settings,
                 _ => PanelTab::Overview,
             };
@@ -2148,6 +2307,11 @@ fn build_panel_container(
             healthy
         },
         links.len(),
+        snapshot
+            .status
+            .as_ref()
+            .and_then(|s| s.call_shield.as_ref())
+            .is_some_and(|cs| cs.active),
         &mode_color,
     )));
     outer.addSubview(&bars);
@@ -2305,10 +2469,11 @@ fn build_panel_container(
         Some(theme.card_stroke.clone()),
         0.75,
     );
-    let tab_w = (CONTENT_WIDTH - 6.) / 3.;
+    let tab_w = (CONTENT_WIDTH - 6.) / 4.;
     for (idx, (tab_kind, tab_tag, tab_title)) in [
         (PanelTab::Overview, ACTION_TAB_OVERVIEW, l.tab_overview),
         (PanelTab::Links, ACTION_TAB_LINKS, l.tab_links),
+        (PanelTab::Rules, ACTION_TAB_RULES, l.tab_rules),
         (PanelTab::Settings, ACTION_TAB_SETTINGS, l.tab_settings),
     ]
     .into_iter()
@@ -2341,8 +2506,8 @@ fn build_panel_container(
         let lbl = single_label(
             &btn,
             tab_title,
-            rect(4., 4., tab_w - 8., 16.),
-            11.,
+            rect(2., 4., tab_w - 4., 16.),
+            10.5,
             selected,
             !selected,
         );
@@ -2353,8 +2518,9 @@ fn build_panel_container(
 
     // 4. Scrollable Tab Document Content
     let doc = match opts.tab {
-        PanelTab::Overview => build_overview_tab(mtm, snapshot, switching, opts, &theme),
+        PanelTab::Overview => build_overview_tab(mtm, snapshot, switching, opts, &theme, target),
         PanelTab::Links => build_links_tab(mtm, snapshot, opts, &theme, target),
+        PanelTab::Rules => build_rules_tab(mtm, snapshot, opts, &theme, target),
         PanelTab::Settings => {
             build_settings_tab(mtm, snapshot, auto, portal_status, opts, &theme, target)
         }
@@ -2512,6 +2678,7 @@ fn build_overview_tab(
     switching: bool,
     opts: &PanelRenderOptions<'_>,
     theme: &Theme,
+    target: Option<&Delegate>,
 ) -> Retained<FlippedView> {
     let l = tr(opts.lang);
     let view = FlippedView::new(mtm, rect(0., 0., PANEL_WIDTH, 700.));
@@ -2995,6 +3162,242 @@ fn build_overview_tab(
         }
     }
     y = split_top + card_h + 10.;
+
+    // 4. Call Shield & Resilience Card
+    let cs = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.call_shield.as_ref());
+    let cs_mode = cs.map(|c| c.mode.as_str()).unwrap_or("auto");
+    let cs_active = cs.is_some_and(|c| c.active);
+    let cs_h = 82.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, cs_h), theme, 12.);
+    symbol(
+        &view,
+        "phone.badge.checkmark",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        if cs_active { &theme.ok } else { &theme.brand },
+    );
+    single_label(
+        &view,
+        l.cs_title,
+        rect(PANEL_PAD + 34., y + 11., 140., 16.),
+        11.5,
+        true,
+        false,
+    );
+    let cs_chip_w = 46.;
+    let cs_gap = 5.;
+    let cs_group_x = PANEL_WIDTH - PANEL_PAD - 14. - (cs_chip_w * 3. + cs_gap * 2.);
+    for (idx, (mode_val, tag, lbl)) in [
+        ("auto", ACTION_CS_AUTO, l.cs_mode_auto),
+        ("on", ACTION_CS_ON, l.cs_mode_on),
+        ("off", ACTION_CS_OFF, l.cs_mode_off),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chip_button(
+            &view,
+            lbl,
+            rect(
+                cs_group_x + idx as f64 * (cs_chip_w + cs_gap),
+                y + 8.,
+                cs_chip_w,
+                22.,
+            ),
+            tag,
+            target,
+            cs_mode == mode_val,
+            theme,
+        );
+    }
+    let cs_sub = if cs_active {
+        let who = cs
+            .map(|c| {
+                if !c.detected_apps.is_empty() {
+                    c.detected_apps.join(", ")
+                } else if c.mic_active {
+                    "Mic".into()
+                } else {
+                    l.cs_mode_on.into()
+                }
+            })
+            .unwrap_or_default();
+        format!("{} ({who})", l.cs_sub_active)
+    } else if cs_mode == "off" {
+        l.cs_sub_off.into()
+    } else {
+        l.cs_sub_auto.into()
+    };
+    single_label(
+        &view,
+        &cs_sub,
+        rect(PANEL_PAD + 14., y + 35., CONTENT_WIDTH - 28., 15.),
+        10.5,
+        false,
+        true,
+    );
+
+    let best_rpm_txt = links
+        .iter()
+        .filter(|lk| lk.healthy() && (lk.rpm > 0 || !lk.bufferbloat_grade.is_empty()))
+        .max_by_key(|lk| lk.rpm)
+        .map(|lk| {
+            let g = if lk.bufferbloat_grade.is_empty() {
+                "-"
+            } else {
+                lk.bufferbloat_grade.as_str()
+            };
+            format!("{} {g} · {} RPM", l.link_rpm_label, lk.rpm)
+        })
+        .unwrap_or_else(|| format!("{}: --", l.link_rpm_label));
+    let rpm_lbl = single_label(
+        &view,
+        &best_rpm_txt,
+        rect(PANEL_PAD + 14., y + 57., 180., 15.),
+        10.,
+        true,
+        false,
+    );
+    rpm_lbl.setFont(Some(&mono_num_font(10., true)));
+    let rec_today = snapshot
+        .status
+        .as_ref()
+        .map(|s| s.recovered_today)
+        .unwrap_or(0);
+    let hedge_today = snapshot
+        .status
+        .as_ref()
+        .map(|s| s.hedge_wins_today)
+        .unwrap_or(0);
+    let res_lbl = single_label(
+        &view,
+        &format!(
+            "{} {rec_today} · {} {hedge_today}",
+            l.res_recovered_label, l.res_hedged_label
+        ),
+        rect(PANEL_PAD + 186., y + 57., CONTENT_WIDTH - 200., 15.),
+        10.,
+        false,
+        true,
+    );
+    res_lbl.setFont(Some(&mono_num_font(10., false)));
+    res_lbl.setAlignment(NSTextAlignment::Right);
+    y += cs_h + 10.;
+
+    // 5. Aggregate Speedtest Card
+    let st = snapshot.speedtest.as_ref();
+    let st_running = st.is_some_and(|v| v.state == "running");
+    let st_has_res = st.is_some_and(|v| v.aggregate_mbps > 0. || v.error.is_some());
+    let st_has_md = st.is_some_and(|v| !v.markdown_card.is_empty());
+    let st_links_line = st
+        .filter(|v| !v.links.is_empty())
+        .map(|v| {
+            v.links
+                .iter()
+                .take(3)
+                .map(|lk| format!("{} {:.1} Mbps", lk.label, lk.single_mbps))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .filter(|s| !s.is_empty());
+    let st_h = if st_links_line.is_some() { 82. } else { 64. };
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, st_h), theme, 12.);
+    symbol(
+        &view,
+        "speedometer",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.speedtest_title,
+        rect(PANEL_PAD + 34., y + 11., 140., 16.),
+        11.5,
+        true,
+        false,
+    );
+    if st_has_md {
+        chip_button(
+            &view,
+            l.speedtest_copy_md,
+            rect(
+                PANEL_WIDTH - PANEL_PAD - 14. - 74. - 6. - 88.,
+                y + 8.,
+                88.,
+                22.,
+            ),
+            ACTION_SPEEDTEST_COPY,
+            target,
+            false,
+            theme,
+        );
+    }
+    chip_button(
+        &view,
+        if st_running {
+            l.speedtest_cancel
+        } else {
+            l.speedtest_run
+        },
+        rect(PANEL_WIDTH - PANEL_PAD - 14. - 74., y + 8., 74., 22.),
+        ACTION_SPEEDTEST_TOGGLE,
+        target,
+        st_running,
+        theme,
+    );
+    let st_headline = if st_running {
+        let cur = st
+            .and_then(|v| v.current_iface.as_deref())
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        format!(
+            "{} {}{}",
+            l.speedtest_running,
+            st.map(|v| v.stage.as_str()).unwrap_or(""),
+            cur
+        )
+    } else if let Some(err) = st.and_then(|v| v.error.as_deref()) {
+        err.to_string()
+    } else if let Some(v) = st.filter(|v| v.aggregate_mbps > 0.) {
+        let factor = v
+            .speedup_factor
+            .map(|f| format!(" ({f:.2}x)"))
+            .unwrap_or_default();
+        format!(
+            "{:.1} Mbps vs {:.1} Mbps sum{factor}",
+            v.aggregate_mbps, v.sum_single_mbps
+        )
+    } else {
+        match opts.lang {
+            Lang::It => "Misura ogni rete e la banda aggregata".into(),
+            Lang::En => "Measure per-link and combined throughput".into(),
+        }
+    };
+    let st_hl = single_label(
+        &view,
+        &st_headline,
+        rect(PANEL_PAD + 14., y + 36., CONTENT_WIDTH - 28., 15.),
+        10.5,
+        st_has_res,
+        !st_has_res,
+    );
+    if st_has_res {
+        st_hl.setFont(Some(&mono_num_font(10.5, true)));
+    }
+    if let Some(sub) = st_links_line {
+        let sl = single_label(
+            &view,
+            &sub,
+            rect(PANEL_PAD + 14., y + 56., CONTENT_WIDTH - 28., 15.),
+            10.,
+            false,
+            true,
+        );
+        sl.setFont(Some(&mono_num_font(10., false)));
+    }
+    y += st_h + 10.;
     view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
     view
 }
@@ -3081,6 +3484,18 @@ fn build_links_tab(
         if let Some(cap) = link.capacity_in(opts.lang) {
             rows.push(cap);
         }
+        if link.idle_rtt_ms > 0. || link.rpm > 0 || !link.bufferbloat_grade.is_empty() {
+            let grade = if link.bufferbloat_grade.is_empty() {
+                "-"
+            } else {
+                link.bufferbloat_grade.as_str()
+            };
+            let loaded = link.loaded_rtt_ms.max(link.idle_rtt_ms);
+            rows.push(format!(
+                "{}: {grade} · {} RPM · RTT {:.0} -> {:.0} ms",
+                l.link_rpm_label, link.rpm, link.idle_rtt_ms, loaded
+            ));
+        }
         let live_d = link.down_mbps.unwrap_or(0.);
         let live_u = link.up_mbps.unwrap_or(0.);
         let flows = link.active_flows.unwrap_or(0);
@@ -3104,6 +3519,30 @@ fn build_links_tab(
                 bytes(link.down_bytes.unwrap_or(0))
             ));
         }
+        let budget_info = snapshot
+            .status
+            .as_ref()
+            .and_then(|s| s.budgets.as_ref())
+            .and_then(|b| b.interfaces.get(&link.name))
+            .filter(|b| b.daily_limit_bytes.is_some() || b.monthly_limit_bytes.is_some());
+        if let Some(b) = budget_info {
+            let (used, limit, pct) = if let Some(d_lim) = b.daily_limit_bytes {
+                (b.daily_used_bytes, d_lim, b.daily_pct.unwrap_or(0.))
+            } else {
+                (
+                    b.period_used_bytes,
+                    b.monthly_limit_bytes.unwrap_or(0),
+                    b.monthly_pct.unwrap_or(0.),
+                )
+            };
+            rows.push(format!(
+                "{}: {} / {} ({:.0}%)",
+                l.link_budget_label,
+                bytes(used),
+                bytes(limit),
+                pct
+            ));
+        }
         if let Some(ev) = link.evidence_in(opts.lang) {
             rows.push(ev);
         }
@@ -3118,7 +3557,9 @@ fn build_links_tab(
                 (text, h)
             })
             .collect();
-        let height = 34. + row_heights.iter().map(|(_, h)| h + 3.).sum::<f64>() + 12.;
+        let budget_bar_h = if budget_info.is_some() { 10. } else { 0. };
+        let height =
+            34. + row_heights.iter().map(|(_, h)| h + 3.).sum::<f64>() + budget_bar_h + 12.;
         card(
             &view,
             rect(PANEL_PAD, top, CONTENT_WIDTH, height),
@@ -3185,6 +3626,20 @@ fn build_links_tab(
                 10.,
                 false,
                 true,
+            );
+        }
+        if let Some(b) = budget_info {
+            let pct = b.daily_pct.or(b.monthly_pct).unwrap_or(0.) / 100.;
+            let b_color = match b.stage.as_str() {
+                "critical_only" => &theme.danger,
+                "pause_bulk" | "warn" => &theme.warn,
+                _ => &theme.brand,
+            };
+            quality_bar(
+                &view,
+                rect(PANEL_PAD + 14., top + height - 18., CONTENT_WIDTH - 28., 4.),
+                pct,
+                b_color,
             );
         }
         let q = link.quality();
@@ -3500,6 +3955,321 @@ fn build_settings_tab(
     }
 
     y += c3_h + 10.;
+
+    // Card 4: Local Proxy & Shell Integration
+    let c4_h = 116.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c4_h), theme, 12.);
+    symbol(
+        &view,
+        "network",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.settings_proxy_title,
+        rect(PANEL_PAD + 34., y + 11., 240., 16.),
+        11.5,
+        true,
+        false,
+    );
+    let socks_txt = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.socks_proxy.as_deref())
+        .unwrap_or("127.0.0.1:1080");
+    let http_txt = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.http_proxy.as_deref())
+        .unwrap_or("127.0.0.1:8080");
+    let proxy_lbl = single_label(
+        &view,
+        &format!("SOCKS5 {socks_txt} · HTTP {http_txt}"),
+        rect(PANEL_PAD + 14., y + 34., CONTENT_WIDTH - 28., 15.),
+        10.5,
+        false,
+        false,
+    );
+    proxy_lbl.setFont(Some(&mono_num_font(10.5, false)));
+    let pac_lbl = single_label(
+        &view,
+        "PAC http://127.0.0.1:8473/proxy.pac",
+        rect(PANEL_PAD + 14., y + 51., CONTENT_WIDTH - 28., 14.),
+        10.,
+        false,
+        true,
+    );
+    pac_lbl.setFont(Some(&mono_num_font(10., false)));
+    let copy_w = (CONTENT_WIDTH - 34.) / 2.;
+    soft_button(
+        &view,
+        l.settings_copy_env,
+        "terminal",
+        rect(PANEL_PAD + 14., y + 70., copy_w, 24.),
+        ACTION_COPY_SHELL_ENV,
+        target,
+        theme.brand.clone(),
+        false,
+        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.20)),
+    );
+    soft_button(
+        &view,
+        l.settings_copy_pac,
+        "doc.on.doc",
+        rect(PANEL_PAD + 14. + copy_w + 6., y + 70., copy_w, 24.),
+        ACTION_COPY_PAC,
+        target,
+        theme.brand.clone(),
+        false,
+        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.20)),
+    );
+    single_label(
+        &view,
+        l.settings_ext_hint,
+        rect(PANEL_PAD + 14., y + 97., CONTENT_WIDTH - 28., 14.),
+        9.5,
+        false,
+        true,
+    );
+    y += c4_h + 10.;
+
+    view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
+    view
+}
+
+fn build_rules_tab(
+    mtm: MainThreadMarker,
+    snapshot: &Snapshot,
+    opts: &PanelRenderOptions<'_>,
+    theme: &Theme,
+    target: Option<&Delegate>,
+) -> Retained<FlippedView> {
+    let l = tr(opts.lang);
+    let view = FlippedView::new(mtm, rect(0., 0., PANEL_WIDTH, 700.));
+    let mut y = 2.;
+
+    // Card 1: Wi-Fi Location Profile
+    let ssid = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.ssid.as_deref())
+        .filter(|s| !s.is_empty());
+    let active_preset = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.active_profile_preset.as_deref());
+    let c1_h = 98.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c1_h), theme, 12.);
+    symbol(
+        &view,
+        "wifi",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.rules_ssid_title,
+        rect(PANEL_PAD + 34., y + 11., 180., 16.),
+        11.5,
+        true,
+        false,
+    );
+    if let Some(ssid_name) = ssid {
+        let pw = (text_width(&view, ssid_name, 9.5, true, true) + 14.).min(130.);
+        pill(
+            &view,
+            ssid_name,
+            rect(PANEL_WIDTH - PANEL_PAD - 14. - pw, y + 10., pw, 17.),
+            &theme.brand,
+            9.5,
+            true,
+        );
+    }
+    single_label(
+        &view,
+        if ssid.is_some() {
+            l.rules_ssid_sub
+        } else {
+            l.rules_ssid_no_wifi
+        },
+        rect(PANEL_PAD + 14., y + 34., CONTENT_WIDTH - 28., 15.),
+        10.,
+        false,
+        true,
+    );
+    let pchip_w = (CONTENT_WIDTH - 28. - 18.) / 4.;
+    for (idx, (key, tag, title)) in [
+        ("home", ACTION_PRESET_HOME, l.rules_preset_home),
+        ("office", ACTION_PRESET_OFFICE, l.rules_preset_office),
+        ("travel", ACTION_PRESET_TRAVEL, l.rules_preset_travel),
+        ("roaming", ACTION_PRESET_ROAMING, l.rules_preset_roaming),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let btn = chip_button(
+            &view,
+            title,
+            rect(
+                PANEL_PAD + 14. + idx as f64 * (pchip_w + 6.),
+                y + 58.,
+                pchip_w,
+                25.,
+            ),
+            tag,
+            target,
+            active_preset == Some(key),
+            theme,
+        );
+        if ssid.is_none() {
+            btn.setEnabled(false);
+        }
+    }
+    y += c1_h + 10.;
+
+    // Card 2: Cellular Daily Cap
+    let c2_h = 94.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c2_h), theme, 12.);
+    symbol(
+        &view,
+        "antenna.radiowaves.left.and.right",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.rules_cap_title,
+        rect(PANEL_PAD + 34., y + 11., 240., 16.),
+        11.5,
+        true,
+        false,
+    );
+    single_label(
+        &view,
+        l.rules_cap_sub,
+        rect(PANEL_PAD + 14., y + 34., CONTENT_WIDTH - 28., 15.),
+        10.,
+        false,
+        true,
+    );
+    let gib = 1024_u64 * 1024 * 1024;
+    let cchip_w = (CONTENT_WIDTH - 28. - 20.) / 5.;
+    for (idx, (limit_bytes, tag, lbl)) in [
+        (None, ACTION_CAP_OFF, l.rules_cap_off),
+        (Some(gib), ACTION_CAP_1GB, "1 GB"),
+        (Some(3 * gib), ACTION_CAP_3GB, "3 GB"),
+        (Some(5 * gib), ACTION_CAP_5GB, "5 GB"),
+        (Some(10 * gib), ACTION_CAP_10GB, "10 GB"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chip_button(
+            &view,
+            lbl,
+            rect(
+                PANEL_PAD + 14. + idx as f64 * (cchip_w + 5.),
+                y + 56.,
+                cchip_w,
+                24.,
+            ),
+            tag,
+            target,
+            snapshot.cellular_daily_limit_bytes == limit_bytes,
+            theme,
+        );
+    }
+    y += c2_h + 10.;
+
+    // Card 3: Top Apps (Session)
+    let apps: &[TopAppStat] = snapshot
+        .status
+        .as_ref()
+        .and_then(|s| s.telemetry.as_ref())
+        .map(|t| t.top_apps.as_slice())
+        .unwrap_or(&[]);
+    let visible_apps: Vec<&TopAppStat> = apps.iter().take(6).collect();
+    let row_count = visible_apps.len().max(1);
+    let c3_h = 38. + row_count as f64 * 28. + 10.;
+    card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c3_h), theme, 12.);
+    symbol(
+        &view,
+        "app.badge.checkmark",
+        rect(PANEL_PAD + 14., y + 12., 14., 14.),
+        &theme.brand,
+    );
+    single_label(
+        &view,
+        l.rules_apps_title,
+        rect(PANEL_PAD + 34., y + 11., 240., 16.),
+        11.5,
+        true,
+        false,
+    );
+    if visible_apps.is_empty() {
+        single_label(
+            &view,
+            l.rules_apps_empty,
+            rect(PANEL_PAD + 14., y + 40., CONTENT_WIDTH - 28., 16.),
+            10.5,
+            false,
+            true,
+        );
+    } else {
+        for (idx, app_stat) in visible_apps.iter().enumerate() {
+            let ry = y + 38. + idx as f64 * 28.;
+            single_label(
+                &view,
+                &app_stat.app,
+                rect(PANEL_PAD + 14., ry + 3., 128., 16.),
+                11.,
+                true,
+                false,
+            );
+            let stat_str = if app_stat.cellular_bytes > 0 {
+                format!(
+                    "{} (5G {})",
+                    bytes(app_stat.total_bytes),
+                    bytes(app_stat.cellular_bytes)
+                )
+            } else {
+                bytes(app_stat.total_bytes)
+            };
+            let st_lbl = single_label(
+                &view,
+                &stat_str,
+                rect(PANEL_PAD + 146., ry + 4., 118., 15.),
+                10.,
+                false,
+                true,
+            );
+            st_lbl.setFont(Some(&mono_num_font(10., false)));
+            st_lbl.setAlignment(NSTextAlignment::Right);
+            let blocked = snapshot
+                .blocked_cellular_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&app_stat.app));
+            chip_button(
+                &view,
+                if blocked {
+                    l.rules_block_cellular
+                } else {
+                    l.rules_allow_cellular
+                },
+                rect(PANEL_WIDTH - PANEL_PAD - 14. - 74., ry + 1., 74., 22.),
+                30000 + idx as isize,
+                target,
+                blocked,
+                theme,
+            );
+        }
+    }
+    y += c3_h + 10.;
     view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
     view
 }
@@ -3549,6 +4319,22 @@ pub fn jobs_view(
                 true,
             ));
         }
+        if job.hedged_chunks > 0 || job.resumed_bytes > 0 {
+            let mut extra = vec![];
+            if job.resumed_bytes > 0 {
+                extra.push(match lang {
+                    Lang::It => format!("Ripresi {}", bytes(job.resumed_bytes)),
+                    Lang::En => format!("Resumed {}", bytes(job.resumed_bytes)),
+                });
+            }
+            if job.hedged_chunks > 0 {
+                extra.push(match lang {
+                    Lang::It => format!("{} chunk hedged", job.hedged_chunks),
+                    Lang::En => format!("{} hedged chunks", job.hedged_chunks),
+                });
+            }
+            rows.push((extra.join(" · "), 10., true));
+        }
         if let Some(error) = job.error.as_ref() {
             rows.push((error.clone(), 11., false));
         }
@@ -3590,20 +4376,44 @@ pub fn jobs_view(
             false,
             true,
         );
-        if !job.finished() || job.state == "completed" {
+        if job.state == "completed" {
             let control = button(
                 &view,
-                if job.state == "completed" {
-                    l.dl_show_finder
-                } else {
-                    l.dl_cancel
-                },
+                l.dl_show_finder,
                 rect(width - 158., y + 15., 144., 26.),
                 10000 + index as isize,
                 target,
-                !matches!(job.state.as_str(), "publishing" | "cancelling"),
+                true,
             );
             control.setControlSize(NSControlSize::Small);
+        } else if !job.finished() {
+            let busy = matches!(job.state.as_str(), "publishing" | "cancelling" | "pausing");
+            let pause_title = if job.state == "paused" {
+                l.dl_resume
+            } else {
+                l.dl_pause
+            };
+            let pause_btn = button(
+                &view,
+                pause_title,
+                rect(width - 158., y + 15., 72., 26.),
+                20000 + index as isize,
+                target,
+                !matches!(
+                    job.state.as_str(),
+                    "verifying" | "publishing" | "cancelling" | "pausing"
+                ),
+            );
+            pause_btn.setControlSize(NSControlSize::Small);
+            let cancel_btn = button(
+                &view,
+                l.dl_cancel,
+                rect(width - 82., y + 15., 68., 26.),
+                10000 + index as isize,
+                target,
+                !busy,
+            );
+            cancel_btn.setControlSize(NSControlSize::Small);
         }
         let progress = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
@@ -3793,6 +4603,7 @@ pub fn run() -> i32 {
         return 2;
     }
     let mtm = MainThreadMarker::new().expect("SmartLB starts on main thread");
+    let _stderr_guard = crate::control::logfile::install_stderr_rotation_from_env();
     let paths = Paths::discover();
     let Some(lock) = lock(&paths) else {
         eprintln!(

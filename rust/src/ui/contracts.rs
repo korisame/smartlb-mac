@@ -64,6 +64,16 @@ pub struct IfaceStatus {
     pub cellular: bool,
     #[serde(default)]
     pub used_bytes: Option<u64>,
+    #[serde(default)]
+    pub idle_rtt_ms: f64,
+    #[serde(default)]
+    pub loaded_rtt_ms: f64,
+    #[serde(default)]
+    pub bufferbloat_ms: f64,
+    #[serde(default)]
+    pub rpm: u32,
+    #[serde(default)]
+    pub bufferbloat_grade: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -105,6 +115,7 @@ pub enum PanelTab {
     #[default]
     Overview,
     Links,
+    Rules,
     Settings,
 }
 
@@ -304,6 +315,24 @@ impl IfaceStatus {
     }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TopAppStat {
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub up_bytes: u64,
+    #[serde(default)]
+    pub down_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub cellular_bytes: u64,
+    #[serde(default)]
+    pub connections: u64,
+    #[serde(default)]
+    pub blocked: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Telemetry {
     pub started_at: String,
     pub window_seconds: u64,
@@ -315,6 +344,100 @@ pub struct Telemetry {
     pub cancelled: u64,
     pub blocked: u64,
     pub last_recovery_ms: Option<f64>,
+    #[serde(default)]
+    pub top_apps: Vec<TopAppStat>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CallShieldView {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub effective_mode: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub detected_apps: Vec<String>,
+    #[serde(default)]
+    pub mic_active: bool,
+    #[serde(default)]
+    pub preferred_iface: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BudgetIfaceView {
+    #[serde(default)]
+    pub matched_key: Option<String>,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub hard_pause_bulk: bool,
+    #[serde(default)]
+    pub daily_used_bytes: u64,
+    #[serde(default)]
+    pub daily_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub daily_pct: Option<f64>,
+    #[serde(default)]
+    pub period_used_bytes: u64,
+    #[serde(default)]
+    pub monthly_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub monthly_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BudgetSummaryView {
+    #[serde(default)]
+    pub day: Option<String>,
+    #[serde(default)]
+    pub interfaces: BTreeMap<String, BudgetIfaceView>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SpeedtestLinkView {
+    #[serde(default)]
+    pub iface: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub cellular: bool,
+    #[serde(default)]
+    pub single_mbps: f64,
+    #[serde(default)]
+    pub aggregate_mbps: f64,
+    #[serde(default)]
+    pub idle_rtt_ms: f64,
+    #[serde(default)]
+    pub loaded_rtt_ms: f64,
+    #[serde(default)]
+    pub rpm: u32,
+    #[serde(default)]
+    pub bufferbloat_grade: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SpeedtestView {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub current_iface: Option<String>,
+    #[serde(default)]
+    pub sum_single_mbps: f64,
+    #[serde(default)]
+    pub aggregate_mbps: f64,
+    #[serde(default)]
+    pub speedup_factor: Option<f64>,
+    #[serde(default)]
+    pub markdown_card: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub links: Vec<SpeedtestLinkView>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RouteProtectionStatus {
@@ -340,6 +463,24 @@ pub struct Status {
     pub strategy: Option<String>,
     #[serde(default)]
     pub route_protection: Option<RouteProtectionStatus>,
+    #[serde(default)]
+    pub socks_proxy: Option<String>,
+    #[serde(default)]
+    pub http_proxy: Option<String>,
+    #[serde(default)]
+    pub ssid: Option<String>,
+    #[serde(default)]
+    pub active_profile_preset: Option<String>,
+    #[serde(default)]
+    pub cellular_policy: Option<String>,
+    #[serde(default)]
+    pub call_shield: Option<CallShieldView>,
+    #[serde(default)]
+    pub budgets: Option<BudgetSummaryView>,
+    #[serde(default)]
+    pub recovered_today: u64,
+    #[serde(default)]
+    pub hedge_wins_today: u64,
 }
 impl Status {
     pub fn active(&self) -> Vec<IfaceStatus> {
@@ -742,6 +883,10 @@ pub struct DownloadJob {
     pub error: Option<String>,
     pub sha256: Option<String>,
     pub transfer_mode: String,
+    #[serde(default)]
+    pub hedged_chunks: u64,
+    #[serde(default)]
+    pub resumed_bytes: u64,
 }
 impl DownloadJob {
     pub fn finished(&self) -> bool {
@@ -770,6 +915,8 @@ impl DownloadJob {
             (Lang::It, "running") => "Download in corso",
             (Lang::It, "verifying") => "Verifico il file",
             (Lang::It, "publishing") => "Salvo il file verificato",
+            (Lang::It, "pausing") => "Sospensione",
+            (Lang::It, "paused") => "In pausa",
             (Lang::It, "cancelling") => "Annullamento",
             (Lang::It, "completed") => "Completato e verificato",
             (Lang::It, "cancelled") => "Annullato",
@@ -779,6 +926,8 @@ impl DownloadJob {
             (Lang::En, "running") => "Downloading",
             (Lang::En, "verifying") => "Verifying integrity",
             (Lang::En, "publishing") => "Saving verified file",
+            (Lang::En, "pausing") => "Pausing",
+            (Lang::En, "paused") => "Paused",
             (Lang::En, "cancelling") => "Cancelling",
             (Lang::En, "completed") => "Completed & verified",
             (Lang::En, "cancelled") => "Cancelled",

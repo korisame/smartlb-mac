@@ -1,7 +1,9 @@
 //! Flow rules compatible with the former Go rules.json format.
-use serde::Deserialize;
+use crate::control;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    io,
     net::SocketAddr,
     path::Path,
     sync::Mutex,
@@ -12,7 +14,7 @@ use tokio::process::Command;
 #[cfg(target_os = "macos")]
 mod mac_classifier;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {
     #[serde(default)]
     pub app: String,
@@ -20,21 +22,135 @@ pub struct Rule {
     pub host: String,
     #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub strategy: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub block_on_cellular: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_iface: Option<String>,
 }
-#[derive(Clone, Default, Deserialize)]
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuleSet {
     #[serde(default)]
     pub default: String,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleDecision {
+    pub strategy: String,
+    pub category: String,
+    pub block_on_cellular: bool,
+    pub pin_iface: Option<String>,
+}
+
 fn valid_strategy(s: &str) -> bool {
     matches!(s, "latency" | "bandwidth" | "stability" | "balanced")
 }
+
+fn normalize_pin_iface(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_user_ruleset(mut user: RuleSet) -> RuleSet {
+    user.rules.retain_mut(|r| {
+        r.app = r.app.trim().to_lowercase();
+        r.host = r.host.trim().to_lowercase();
+        r.strategy = r.strategy.trim().to_lowercase();
+        r.category = r.category.trim().to_lowercase();
+        r.pin_iface = normalize_pin_iface(r.pin_iface.as_deref());
+        valid_strategy(&r.strategy)
+            || (r.strategy.is_empty() && (r.block_on_cellular || r.pin_iface.is_some()))
+    });
+    user.default = user.default.trim().to_lowercase();
+    if !valid_strategy(&user.default) {
+        user.default.clear();
+    }
+    user
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+fn valid_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 impl RuleSet {
     pub fn load(dir: &Path) -> Self {
         Self::load_with_mtime(dir).0
+    }
+    pub fn load_user_only(dir: &Path) -> Self {
+        let path = dir.join("rules.json");
+        let user: Self = std::fs::read(&path)
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        normalize_user_ruleset(user)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rules.len() > 128 {
+            return Err("rules list exceeds 128 entries".into());
+        }
+        let default = self.default.trim().to_lowercase();
+        if !default.is_empty() && !valid_strategy(&default) {
+            return Err("invalid default rule strategy".into());
+        }
+        for (idx, r) in self.rules.iter().enumerate() {
+            let app = r.app.trim();
+            let host = r.host.trim();
+            let strat = r.strategy.trim().to_lowercase();
+            let cat = r.category.trim();
+            if app.len() > 128 || host.len() > 128 || cat.len() > 64 {
+                return Err(format!("rule {idx}: string field exceeds max length"));
+            }
+            if has_control_chars(app) || has_control_chars(host) || has_control_chars(cat) {
+                return Err(format!("rule {idx}: control characters are not allowed"));
+            }
+            if app.is_empty() && host.is_empty() && r.port == 0 {
+                return Err(format!(
+                    "rule {idx}: at least one matcher (app, host, or port) is required"
+                ));
+            }
+            if !strat.is_empty() && !valid_strategy(&strat) {
+                return Err(format!("rule {idx}: invalid strategy {strat:?}"));
+            }
+            if let Some(pin) = r
+                .pin_iface
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !valid_iface_name(pin)
+            {
+                return Err(format!("rule {idx}: invalid pin_iface {pin:?}"));
+            }
+            if strat.is_empty()
+                && !r.block_on_cellular
+                && r.pin_iface.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(format!(
+                    "rule {idx}: must specify strategy, block_on_cellular, or pin_iface"
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn save_user(dir: &Path, user: &RuleSet) -> io::Result<()> {
+        user.validate()
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        let normalized = normalize_user_ruleset(user.clone());
+        control::write_private_json_atomic(dir, "rules.json", &normalized)
     }
     pub fn rules_mtime(dir: &Path) -> Option<std::time::SystemTime> {
         std::fs::metadata(dir.join("rules.json"))
@@ -46,27 +162,21 @@ impl RuleSet {
         let mtime = std::fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok());
-        let mut user: Self = std::fs::read(&path)
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default();
-        user.rules.retain(|r| valid_strategy(&r.strategy));
-        for rule in &mut user.rules {
-            rule.app = rule.app.to_lowercase();
-            rule.host = rule.host.to_lowercase();
-            rule.strategy = rule.strategy.to_lowercase();
-        }
-        if valid_strategy(&user.default) {
-            user.default = user.default.to_lowercase();
-        } else {
-            user.default.clear();
-        }
-        let mut add = |app: &str, host: &str, port, strategy: &str| {
+        let mut user = normalize_user_ruleset(
+            std::fs::read(&path)
+                .ok()
+                .and_then(|v| serde_json::from_slice(&v).ok())
+                .unwrap_or_default(),
+        );
+        let mut add = |app: &str, host: &str, port, strategy: &str, category: &str| {
             user.rules.push(Rule {
                 app: app.to_lowercase(),
                 host: host.to_lowercase(),
                 port,
                 strategy: strategy.to_owned(),
+                category: category.to_owned(),
+                block_on_cellular: false,
+                pin_iface: None,
             })
         };
         for h in [
@@ -78,7 +188,7 @@ impl RuleSet {
             "measurementlab",
             "nperf",
         ] {
-            add("", h, 0, "bandwidth");
+            add("", h, 0, "bandwidth", "speedtest");
         }
         for a in [
             "zoom",
@@ -90,12 +200,12 @@ impl RuleSet {
             "meet",
             "callservice",
         ] {
-            add(a, "", 0, "latency");
+            add(a, "", 0, "latency", "call");
         }
         for h in ["zoom.us", "whatsapp"] {
-            add("", h, 0, "latency");
+            add("", h, 0, "latency", "call");
         }
-        add("", "", 3478, "latency");
+        add("", "", 3478, "latency", "call");
         for a in [
             "transmission",
             "steam",
@@ -105,35 +215,44 @@ impl RuleSet {
             "com.apple.appstored",
             "softwareupdated",
         ] {
-            add(a, "", 0, "bandwidth");
+            add(a, "", 0, "bandwidth", "bulk");
         }
         for h in ["cdn", "download", "dl."] {
-            add("", h, 0, "bandwidth");
+            add("", h, 0, "bandwidth", "bulk");
         }
-        add("ssh", "", 0, "stability");
+        add("ssh", "", 0, "stability", "critical");
         for p in [22, 993] {
-            add("", "", p, "stability");
+            add("", "", p, "stability", "critical");
         }
         for h in ["icloud", "push.apple", "bank"] {
-            add("", h, 0, "stability");
+            add("", h, 0, "stability", "critical");
         }
         (user, mtime)
     }
-    /// Missing rule/default preserves the live profile's base strategy.
-    pub fn select(&self, app: &str, host: &str, port: u16, base: &str) -> String {
+    /// Evaluate matching flow rule and preserve base strategy when rule leaves strategy blank.
+    pub fn evaluate(&self, app: &str, host: &str, port: u16, base: &str) -> RuleDecision {
         let app = app.to_lowercase();
         let host = host.to_lowercase();
-        self.rules
-            .iter()
-            .find(|r| {
-                (r.app.is_empty() || app.contains(&r.app))
-                    && (r.host.is_empty() || host.contains(&r.host))
-                    && (r.port == 0 || r.port == port)
-            })
-            .map(|r| r.strategy.as_str())
+        let matched = self.rules.iter().find(|r| {
+            (r.app.is_empty() || app.contains(&r.app))
+                && (r.host.is_empty() || host.contains(&r.host))
+                && (r.port == 0 || r.port == port)
+        });
+        let strategy = matched
+            .and_then(|r| (!r.strategy.is_empty()).then_some(r.strategy.as_str()))
             .or_else(|| (!self.default.is_empty()).then_some(self.default.as_str()))
             .unwrap_or(base)
-            .to_owned()
+            .to_owned();
+        RuleDecision {
+            strategy,
+            category: matched.map(|r| r.category.clone()).unwrap_or_default(),
+            block_on_cellular: matched.is_some_and(|r| r.block_on_cellular),
+            pin_iface: matched.and_then(|r| r.pin_iface.clone()),
+        }
+    }
+    /// Missing rule/default preserves the live profile's base strategy.
+    pub fn select(&self, app: &str, host: &str, port: u16, base: &str) -> String {
+        self.evaluate(app, host, port, base).strategy
     }
 }
 
@@ -552,5 +671,69 @@ mod tests {
             set.select("Safari", "example.org", 443, "latency"),
             "latency"
         );
+    }
+
+    #[test]
+    fn evaluate_supports_cellular_block_and_pin_iface_and_persists_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let user = RuleSet {
+            default: String::new(),
+            rules: vec![
+                Rule {
+                    app: "backup".into(),
+                    host: String::new(),
+                    port: 0,
+                    strategy: String::new(),
+                    category: "bulk".into(),
+                    block_on_cellular: true,
+                    pin_iface: Some(" en0 ".into()),
+                },
+                Rule {
+                    app: "meet".into(),
+                    host: String::new(),
+                    port: 0,
+                    strategy: "latency".into(),
+                    category: "call".into(),
+                    block_on_cellular: false,
+                    pin_iface: None,
+                },
+            ],
+        };
+        RuleSet::save_user(dir.path(), &user).unwrap();
+        let mode = std::fs::metadata(dir.path().join("rules.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded_only = RuleSet::load_user_only(dir.path());
+        assert_eq!(loaded_only.rules.len(), 2);
+        assert_eq!(loaded_only.rules[0].pin_iface.as_deref(), Some("en0"));
+
+        let loaded = RuleSet::load(dir.path());
+        let decision = loaded.evaluate("BackupAgent", "cdn.example.com", 443, "balanced");
+        assert_eq!(decision.strategy, "balanced");
+        assert!(decision.block_on_cellular);
+        assert_eq!(decision.pin_iface.as_deref(), Some("en0"));
+
+        let bad = RuleSet {
+            default: "bogus".into(),
+            rules: vec![],
+        };
+        assert!(bad.validate().is_err());
+
+        let empty_rule = RuleSet {
+            default: String::new(),
+            rules: vec![Rule {
+                app: String::new(),
+                host: String::new(),
+                port: 0,
+                strategy: "balanced".into(),
+                ..Rule::default()
+            }],
+        };
+        assert!(empty_rule.validate().is_err());
     }
 }

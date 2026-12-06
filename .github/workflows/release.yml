@@ -63,9 +63,10 @@ jobs:
           cp -R bin SmartLB.app menubar README.md LICENSE "stage-arm64/smartlb-${TAG}/"
           tar -C stage-arm64 -czf "dist/smartlb-${TAG}-macos-arm64.tar.gz" "smartlb-${TAG}"
 
-      - name: Package universal tarball & checksums
+      - name: Package universal tarball, DMG, extension zip & checksums
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
           mkdir -p dist stage-uni/"smartlb-${TAG}"
           for bin in smartlb-dl-rust smartlb-guard smartlb-maintenance smartlb-native-supervisor smartlb-portal-proxy smartlb-route-helper smartlb-service-launcher smartlb-ui smartlbctl smartlbd-rust; do
             lipo -create \
@@ -74,9 +75,11 @@ jobs:
               -output "rust/target/release/${bin}"
           done
           rust/target/release/smartlb-maintenance bundle
-          cp -R bin SmartLB.app menubar README.md LICENSE "stage-uni/smartlb-${TAG}/"
+          cp -R bin SmartLB.app menubar extensions integrations scripts README.md LICENSE "stage-uni/smartlb-${TAG}/"
           tar -C stage-uni -czf "dist/smartlb-${TAG}-macos-universal.tar.gz" "smartlb-${TAG}"
-          (cd dist && shasum -a 256 "smartlb-${TAG}-macos-universal.tar.gz" "smartlb-${TAG}-macos-arm64.tar.gz" > checksums-sha256.txt)
+          bash scripts/package-dmg.sh --version "${VER}" --out "dist/SmartLB-${TAG}.dmg"
+          (cd extensions/browser && zip -qr "../../dist/smartlb-${TAG}-browser-extension.zip" .)
+          (cd dist && shasum -a 256 "smartlb-${TAG}-macos-universal.tar.gz" "smartlb-${TAG}-macos-arm64.tar.gz" "SmartLB-${TAG}.dmg" "smartlb-${TAG}-browser-extension.zip" > checksums-sha256.txt)
           cat dist/checksums-sha256.txt
 
       - name: Extract release notes
@@ -105,4 +108,6 @@ jobs:
           files: |
             dist/smartlb-${{ steps.meta.outputs.tag }}-macos-universal.tar.gz
             dist/smartlb-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz
+            dist/SmartLB-${{ steps.meta.outputs.tag }}.dmg
+            dist/smartlb-${{ steps.meta.outputs.tag }}-browser-extension.zip
             dist/checksums-sha256.txt

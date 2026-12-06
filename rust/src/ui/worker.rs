@@ -2,6 +2,7 @@
 use super::contracts::*;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::PathBuf,
     sync::{
@@ -70,6 +71,9 @@ pub struct Snapshot {
     pub wifi_state: String,
     pub wifi_pending: bool,
     pub message: Option<String>,
+    pub speedtest: Option<SpeedtestView>,
+    pub blocked_cellular_apps: Vec<String>,
+    pub cellular_daily_limit_bytes: Option<u64>,
 }
 impl Snapshot {
     pub fn line(&self) -> &str {
@@ -175,7 +179,18 @@ pub enum Request {
         output: String,
         hash: String,
     },
+    PauseDownload(String),
+    ResumeDownload(String),
     Cancel(String),
+    SetCallShieldMode(String),
+    StartSpeedtest,
+    CancelSpeedtest,
+    SetSsidPreset {
+        ssid: String,
+        preset: Option<String>,
+    },
+    SetCellularBudgetBytes(Option<u64>),
+    ToggleBlockCellular(String),
     Quit,
     Panic,
     MigratePreference(Option<String>),
@@ -545,9 +560,32 @@ async fn wifi(
     );
     (candidate.key, candidate.device, state, pending)
 }
+fn read_local_policy_summary(state_dir: &std::path::Path) -> (Vec<String>, Option<u64>) {
+    let rules = crate::rules::RuleSet::load_user_only(state_dir);
+    let mut blocked = BTreeSet::new();
+    for rule in rules.rules {
+        if rule.block_on_cellular && !rule.app.is_empty() {
+            blocked.insert(rule.app);
+        }
+    }
+    let limit = fs::read(state_dir.join("budgets.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::budgets::BudgetConfig>(&bytes).ok())
+        .and_then(|cfg| cfg.rules.get("cellular").and_then(|r| r.daily_limit_bytes));
+    (blocked.into_iter().collect(), limit)
+}
+
 async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Snapshot {
     let coord_paths = paths.clone();
-    let (coord, daemon, status, mut proxy) = tokio::join!(
+    let policy_dir = paths.state.clone();
+    let (
+        coord,
+        daemon,
+        status,
+        speedtest,
+        (blocked_cellular_apps, cellular_daily_limit_bytes),
+        mut proxy,
+    ) = tokio::join!(
         async move {
             tokio::task::spawn_blocking(move || coordinator_state_from_paths(&coord_paths))
                 .await
@@ -565,6 +603,23 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
                 Ok(r) if r.status().is_success() => r.json::<Status>().await.ok(),
                 _ => None,
             }
+        },
+        async {
+            match clients
+                .api
+                .get("http://127.0.0.1:8473/speedtest")
+                .timeout(Duration::from_secs(1))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r.json::<SpeedtestView>().await.ok(),
+                _ => None,
+            }
+        },
+        async move {
+            tokio::task::spawn_blocking(move || read_local_policy_summary(&policy_dir))
+                .await
+                .unwrap_or_default()
         },
         socks_enabled()
     );
@@ -744,11 +799,15 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         wifi_state,
         wifi_pending: captive,
         message: h.snapshot.message.take(),
+        speedtest,
+        blocked_cellular_apps,
+        cellular_daily_limit_bytes,
     }
 }
-async fn api_request(
+async fn api_send_json(
     paths: &Paths,
     client: &reqwest::Client,
+    method: reqwest::Method,
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, String> {
@@ -756,12 +815,7 @@ async fn api_request(
         .await
         .map_err(|e| e.to_string())?;
     let url = format!("http://127.0.0.1:8473{path}");
-    let mut req = if body.is_some() {
-        client.post(url)
-    } else {
-        client.get(url)
-    }
-    .bearer_auth(token.trim());
+    let mut req = client.request(method, url).bearer_auth(token.trim());
     if let Some(body) = body {
         req = req.json(&body);
     }
@@ -776,6 +830,27 @@ async fn api_request(
             .into());
     }
     Ok(data)
+}
+async fn api_request(
+    paths: &Paths,
+    client: &reqwest::Client,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let method = if body.is_some() {
+        reqwest::Method::POST
+    } else {
+        reqwest::Method::GET
+    };
+    api_send_json(paths, client, method, path, body).await
+}
+async fn api_put_request(
+    paths: &Paths,
+    client: &reqwest::Client,
+    path: &str,
+    body: Value,
+) -> Result<Value, String> {
+    api_send_json(paths, client, reqwest::Method::PUT, path, Some(body)).await
 }
 async fn jobs(paths: &Paths, client: &reqwest::Client) -> Result<Vec<DownloadJob>, String> {
     let value = api_request(paths, client, "/downloads", None).await?;
@@ -1245,12 +1320,44 @@ pub fn start(paths: Paths) -> Worker {
                                                 .into(),
                                         );
                                     }
-                                    let mut payload =
-                                        json!({"url":url.trim(),"output":output,"streams":8});
+                                    let mut payload = json!({
+                                        "url": url.trim(),
+                                        "output": output,
+                                        "streams": 8,
+                                        "resumable": true
+                                    });
                                     if !hash.trim().is_empty() {
                                         payload["sha256"] = json!(hash.trim());
                                     }
                                     api_request(&paths, client, "/downloads", Some(payload)).await?;
+                                    jobs(&paths, client).await
+                                }
+                                .await;
+                                let _ = events.send(Event::Downloads(result));
+                            }
+                            Request::PauseDownload(id) => {
+                                let result = async {
+                                    api_request(
+                                        &paths,
+                                        client,
+                                        &format!("/downloads/{id}/pause"),
+                                        Some(json!({})),
+                                    )
+                                    .await?;
+                                    jobs(&paths, client).await
+                                }
+                                .await;
+                                let _ = events.send(Event::Downloads(result));
+                            }
+                            Request::ResumeDownload(id) => {
+                                let result = async {
+                                    api_request(
+                                        &paths,
+                                        client,
+                                        &format!("/downloads/{id}/resume"),
+                                        Some(json!({})),
+                                    )
+                                    .await?;
                                     jobs(&paths, client).await
                                 }
                                 .await;
@@ -1269,6 +1376,157 @@ pub fn start(paths: Paths) -> Worker {
                                 }
                                 .await;
                                 let _ = events.send(Event::Downloads(result));
+                            }
+                            Request::SetCallShieldMode(mode) => {
+                                let result = api_request(
+                                    &paths,
+                                    client,
+                                    "/call-shield",
+                                    Some(json!({"mode": mode})),
+                                )
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::StartSpeedtest => {
+                                let result = api_request(
+                                    &paths,
+                                    client,
+                                    "/speedtest",
+                                    Some(json!({})),
+                                )
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::CancelSpeedtest => {
+                                let result = api_request(
+                                    &paths,
+                                    client,
+                                    "/speedtest/cancel",
+                                    Some(json!({})),
+                                )
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::SetSsidPreset { ssid, preset } => {
+                                let result = async {
+                                    let key = ssid.trim().to_string();
+                                    if key.is_empty() {
+                                        return Err("Connettiti a una rete Wi-Fi per salvare il profilo.".to_string());
+                                    }
+                                    let mut profiles = api_request(&paths, client, "/profiles", None).await?;
+                                    let obj = profiles
+                                        .as_object_mut()
+                                        .ok_or_else(|| "Profili Wi-Fi non validi.".to_string())?;
+                                    match preset {
+                                        Some(p) => {
+                                            obj.insert(key, json!({"preset": p}));
+                                        }
+                                        None => {
+                                            obj.remove(&key);
+                                        }
+                                    }
+                                    api_put_request(&paths, client, "/profiles", profiles).await
+                                }
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::SetCellularBudgetBytes(limit_bytes) => {
+                                let result = async {
+                                    let current = api_request(&paths, client, "/budgets", None).await?;
+                                    let mut cfg: crate::budgets::BudgetConfig = current
+                                        .get("config")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_default();
+                                    if let Some(limit) = limit_bytes.filter(|&b| b > 0) {
+                                        let rule = cfg.rules.entry("cellular".into()).or_default();
+                                        rule.daily_limit_bytes = Some(limit);
+                                    } else if let Some(rule) = cfg.rules.get_mut("cellular") {
+                                        rule.daily_limit_bytes = None;
+                                        if rule.monthly_limit_bytes.is_none() && !rule.hard_pause_bulk {
+                                            cfg.rules.remove("cellular");
+                                        }
+                                    }
+                                    let payload = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
+                                    api_put_request(&paths, client, "/budgets", payload).await
+                                }
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::ToggleBlockCellular(app) => {
+                                let result = async {
+                                    let clean = app.trim().to_ascii_lowercase();
+                                    if clean.is_empty() {
+                                        return Err("Nome app mancante.".to_string());
+                                    }
+                                    let current = api_request(&paths, client, "/rules", None).await?;
+                                    let mut rules: crate::rules::RuleSet =
+                                        serde_json::from_value(current).map_err(|e| e.to_string())?;
+                                    if let Some(idx) = rules
+                                        .rules
+                                        .iter()
+                                        .position(|r| r.app == clean && r.host.is_empty() && r.port == 0)
+                                    {
+                                        rules.rules[idx].block_on_cellular = !rules.rules[idx].block_on_cellular;
+                                        if rules.rules[idx].strategy.is_empty()
+                                            && !rules.rules[idx].block_on_cellular
+                                            && rules.rules[idx].pin_iface.is_none()
+                                        {
+                                            rules.rules.remove(idx);
+                                        }
+                                    } else {
+                                        rules.rules.push(crate::rules::Rule {
+                                            app: clean,
+                                            block_on_cellular: true,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    let payload = serde_json::to_value(&rules).map_err(|e| e.to_string())?;
+                                    api_put_request(&paths, client, "/rules", payload).await
+                                }
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
                             }
                             Request::MigratePreference(legacy) => {
                                 let ok =

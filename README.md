@@ -53,14 +53,16 @@ Most multi-WAN tools on macOS force a frustrating trade-off: pay a monthly subsc
 
 ## Key Features
 
-- **Native macOS Menu Bar UI (AppKit, Zero Electron/Swift Bloat)**: Instant 3-tab popover (`Overview | Links | Settings`), clickable proxy mode hero toggle, horizontal stats strip, proportional multi-link split bar, bilingual runtime toggle (`Auto | EN | IT`), and adaptive Dark/Light appearance.
-- **Parallel Byte-Range Downloader (`SmartLB.app` UI & `smartlb-dl`)**: Splits large HTTPS downloads into verified HTTP `Range` chunks across **all active interfaces simultaneously** (`Wi-Fi + iPhone USB + Ethernet`) with per-link speed tracking and optional SHA-256 verification before committing the file.
-- **Cellular & Hotspot Quota Intelligence**: Supports standby preservation mode (keeps metered mobile tethering ready for instant failover or parallel burst downloads without needlessly draining hotspot data during casual browsing).
-- **Quarantine, Fast Failover & Happy-Eyeballs Racing**: Measures live `RTT +- jitter`, packet loss, and HTTPS transfer speed; automatically quarantines degraded links, skips refused addresses immediately, and recovers stalled handshakes across backup uplinks.
-- **Loopback Web Dashboard (`http://127.0.0.1:8473/`)**: Self-contained live telemetry console with 60-sample aggregate throughput sparkline, multi-link split bar, per-interface cards, EN/IT toggle, and strict CSP.
+- **Native macOS Menu Bar UI (AppKit, Zero Electron/Swift Bloat)**: Instant 4-tab popover (`Overview | Links | Rules | Settings`), clickable proxy mode hero toggle, Call Shield switcher (`Auto | On | Off`), 1-click Aggregate Speedtest + Markdown card copy, SSID presets, cellular caps, per-app cellular blocks, bilingual runtime toggle (`Auto | EN | IT`), and adaptive Dark/Light appearance.
+- **HTTP CONNECT (`:8080`), SOCKS5 (`:1080`), `/proxy.pac` & Terminal Helpers**: Automatic `smartlbctl shell-env` exports and `smartlbctl run <cmd>` wrapper route CLI/dev tools across all links cleanly alongside system SOCKS5.
+- **Downloader v5 & Upload Turbo (`SmartLB.app` UI & `smartlb-dl`)**: Splits large HTTPS downloads into verified HTTP `Range` chunks across **all active interfaces simultaneously** (`Wi-Fi + iPhone USB + Ethernet`) with tail chunk-stealing, resumable pause/resume, optional SHA-256 verification, and parallel multipart or resumable `tus` (`v1.0.0`) uploads via `smartlb-dl upload`.
+- **Bufferbloat & Call Shield Intelligence**: Scores real idle vs. loaded HTTPS RTT into `RPM` and `A+..F` grades; automatically detects active microphones or conferencing apps to protect call uplinks from bulk saturation.
+- **Anti-TripMode Budgets, App Rules & SSID Profiles**: Enforce daily/monthly cellular caps (`80%` warn / `90%` pause bulk), 1-click per-app cellular blocking, and automatic `home` / `office` / `travel` / `roaming` presets per Wi-Fi SSID.
+- **MV3 Browser Extension, Raycast & Shortcuts**: Local loopback companion extension (`extensions/browser/`) paired via `smartlbctl extension allow <origin>`, plus 5 Raycast Script Commands (`integrations/raycast/`) and Apple Shortcuts recipes (`integrations/shortcuts/`).
+- **Loopback Web Dashboard (`http://127.0.0.1:8473/`)**: Self-contained live telemetry console with 60-sample aggregate throughput sparkline, 30-minute recovery timeline, per-interface RPM/budget cards, Call Shield, Speedtest, EN/IT toggle, and strict CSP.
 - **Built-in Captive Portal Assistant**: Embedded `WKWebView` flow with scoped interface routing for hotel, airport, and train Wi-Fi login portals while keeping other links untouched.
-- **Fail-Open Route Guard**: Continuous `smartlb-guard` watchdog automatically disables the macOS SOCKS proxy if the engine exits or stalls, preventing accidental offline lockouts.
-- **GitHub Auto-Update & 1-Click Quick-Update**: Checks GitHub Releases daily (and on Mac wake), lights up a subtle menu bar dot (`•`), fires a once-per-tag macOS notification, and supports 1-click self-update (`Install` button or `smartlbctl update`) via Homebrew or SHA-256-verified tarball replacement.
+- **Fail-Open Route Guard & Bounded Logging**: Continuous `smartlb-guard` watchdog disables the macOS SOCKS proxy if the engine exits, while `smartlb-maintenance` rotates LaunchAgent logs at 8 MiB.
+- **GitHub Auto-Update & 1-Click Quick-Update**: Checks GitHub Releases daily (and on Mac wake), lights up a subtle menu bar dot (`•`), fires a once-per-tag macOS notification, and supports 1-click self-update (`Install` button or `smartlbctl update`) via Homebrew or SHA-256-verified release archives.
 
 ---
 
@@ -118,16 +120,17 @@ SmartLB deliberately optimizes for **local transparency, privacy, and zero month
 <a id="how-smartlb-compares"></a>
 ## How SmartLB Compares
 
-| Capability | **SmartLB v4.1** | **Speedify** | **Netwich** | **OpenMPTCProuter** | **TripMode** |
+| Capability | **SmartLB v5.0** | **Speedify** | **Netwich** | **OpenMPTCProuter** | **TripMode** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **License & Cost** | **MIT Open Source (Free)** | Proprietary SaaS subscription | MIT Open Source | GPL Open Source + cloud VPS | Proprietary paid app |
 | **Cloud Relay Required** | **No (100% local)** | Yes (third-party VPN) | No | Yes (self-hosted VPS) | N/A (per-app firewall) |
 | **Native macOS UI** | **Pure Rust + AppKit** | Electron/desktop client | SwiftUI app | Web admin on router | Native macOS menu bar |
-| **Multi-Link Balancing** | **Adaptive + Fast Failover** | Packet-level channel bonding | Basic SOCKS5 dispatch | MPTCP packet bonding | No (blocks/allows only) |
-| **Parallel Download Aggregator** | **Built-in UI + CLI + SHA-256** | Combined VPN tunnel | Browser extension + CLI | Combined LAN tunnel | No |
-| **Cellular Standby Protection** | **Yes (quota/standby aware)** | Redundant / secondary mode | Manual toggle | Failover weight | Per-app metered rules |
+| **Multi-Link Balancing** | **Adaptive + Call Shield + RPM** | Packet-level channel bonding | Basic SOCKS5 dispatch | MPTCP packet bonding | No (blocks/allows only) |
+| **Parallel Download & Upload** | **Tail-hedged + Pause/Resume + Tus** | Combined VPN tunnel | Browser extension + CLI | Combined LAN tunnel | No |
+| **Cellular Standby & Budgets** | **Yes (Daily/Monthly Caps + App Block)** | Redundant / secondary mode | Manual toggle | Failover weight | Per-app metered rules |
 | **Single-Flow / UDP Bonding** | Single flow pinned; `smartlb-dl` bonds HTTP | Yes (via VPN) | No | Yes (via MPTCP + VPS) | No |
 | **macOS Captive Portal UI** | **Built-in scoped WKWebView** | Standard OS handling | Manual | Router-side | None |
+| **HTTP CONNECT & PAC / Raycast** | **Built-in `:8080`, `/proxy.pac`, MV3, Raycast** | GUI only | Basic proxy | Router WebUI | Menu bar only |
 
 ---
 
@@ -138,7 +141,7 @@ SmartLB runs cleanly as modular unprivileged binaries written 100% in Rust (`rus
 
 | Binary / Component | Role |
 | :--- | :--- |
-| `smartlbd` | Adaptive multi-link SOCKS5 engine (`127.0.0.1:1080`), loopback status API & live web dashboard (`127.0.0.1:8473`), per-interface probe scheduler, and fail-over racing. |
+| `smartlbd` | Adaptive multi-link SOCKS5 (`127.0.0.1:1080`) & HTTP CONNECT (`127.0.0.1:8080`) engine, loopback API, `/proxy.pac`, Call Shield, budgets, speedtest, and dashboard (`127.0.0.1:8473`). |
 | `SmartLB.app` (`smartlb-ui`) | Pure Rust `objc2` AppKit menu bar popover, `Downloads` parallel range window, and `WKWebView` captive portal coordinator. |
 | `smartlbctl` | Control CLI: status, traffic verification, proxy mode toggles, route protection checks, update checks, and panic reset. |
 | `smartlb-dl` | CLI parallel HTTPS Byte-Range downloader across verified uplinks with per-link stats and SHA-256 validation. |
@@ -149,14 +152,18 @@ SmartLB runs cleanly as modular unprivileged binaries written 100% in Rust (`rus
 ### Common CLI Commands
 
 ```bash
-smartlbctl                                  # Live interface & SOCKS5 status table
-smartlbctl proxy-pref automatic             # Preference: automatic | on | off
-smartlbctl check-connectivity --route socks # Verify real HTTPS connectivity via SOCKS5
-smartlbctl recheck-networks                 # Re-probe all interfaces immediately
+smartlbctl                                  # Live interface, RPM grade & proxy status table
+smartlbctl call-shield auto                 # Protect calls via mic/app detection (auto|on|off)
+smartlbctl budgets set cellular --daily-gb 3 --pause-bulk 90
+smartlbctl profiles set "MyWiFi" --preset travel
+smartlbctl speedtest --markdown             # Run local per-link + aggregate HTTPS benchmark
+smartlbctl extension allow chrome-extension://<id>
+eval "$(smartlbctl shell-env)"              # Export ALL_PROXY/HTTPS_PROXY for current shell
+smartlbctl run -- git clone ...             # Run any command routed through SmartLB
 smartlbctl update --check                   # Check GitHub Releases for a newer version
-smartlbctl update                           # Install the latest release cleanly
 smartlbctl panic                            # Kill switch: stop + restore direct routes
-smartlb-dl https://example.com/file.iso --out ~/Downloads/file.iso
+smartlb-dl https://example.com/file.iso --out ~/Downloads/file.iso --resumable
+smartlb-dl upload --tus https://upload.example.test/files --file ./archive.tar.gz
 ```
 
 ### Auto-Updates & Notifications

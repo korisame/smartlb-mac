@@ -196,6 +196,38 @@ const LEGACY_USER_LABELS: &[&str] = &[
     "com.shaun.smartlbd",
 ];
 
+fn render_agent_plist(
+    label: &str,
+    arguments: &[String],
+    keep_alive: bool,
+    exit_timeout: u32,
+    stdout: &str,
+    stderr: &str,
+    rotate_stderr: Option<&str>,
+) -> String {
+    let arguments_xml: String = arguments
+        .iter()
+        .map(|a| format!("<string>{}</string>", xml(a)))
+        .collect();
+    let keep = if keep_alive {
+        "<true/>"
+    } else {
+        "<dict><key>SuccessfulExit</key><false/></dict>"
+    };
+    let env_xml = match rotate_stderr {
+        Some(path) => format!(
+            "<key>EnvironmentVariables</key><dict><key>SMARTLB_ROTATE_STDERR</key><string>{}</string></dict>",
+            xml(path)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>AssociatedBundleIdentifiers</key><array><string>{label}.named</string></array><key>ProgramArguments</key><array>{arguments_xml}</array><key>RunAtLoad</key><true/><key>KeepAlive</key>{keep}<key>ThrottleInterval</key><integer>5</integer><key>ExitTimeOut</key><integer>{exit_timeout}</integer>{env_xml}<key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
+        xml(stdout),
+        xml(stderr),
+    )
+}
+
 fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<()> {
     if !base.is_absolute() || !applications.is_absolute() || !agents.is_absolute() {
         return Err("service preparation requires absolute paths".into());
@@ -279,15 +311,6 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
             base,
         )?;
         arguments.insert(0, executable.display().to_string());
-        let arguments_xml: String = arguments
-            .iter()
-            .map(|a| format!("<string>{}</string>", xml(a)))
-            .collect();
-        let keep = if keep_alive {
-            "<true/>"
-        } else {
-            "<dict><key>SuccessfulExit</key><false/></dict>"
-        };
         // Both guard and menubar may run an emergency/quit proxy rollback on exit:
         // lock 8s + mutation 30s + teardown margin.
         let exit_timeout = if matches!(label, USER_GUARD_LABEL | USER_MENUBAR_LABEL) {
@@ -295,12 +318,18 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
         } else {
             20
         };
+        let rotate_stderr =
+            matches!(label, USER_DAEMON_LABEL | USER_MENUBAR_LABEL).then_some(stderr.as_str());
         write_file(
             &agents.join(format!("{label}.plist")),
-            &format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>AssociatedBundleIdentifiers</key><array><string>{label}.named</string></array><key>ProgramArguments</key><array>{arguments_xml}</array><key>RunAtLoad</key><true/><key>KeepAlive</key>{keep}<key>ThrottleInterval</key><integer>5</integer><key>ExitTimeOut</key><integer>{exit_timeout}</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
-                xml(&stdout),
-                xml(&stderr),
+            &render_agent_plist(
+                label,
+                &arguments,
+                keep_alive,
+                exit_timeout,
+                &stdout,
+                &stderr,
+                rotate_stderr,
             ),
         )?;
     }
@@ -938,5 +967,32 @@ mod tests {
             .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .collect();
         assert_eq!(visible_files.len(), 1);
+    }
+
+    #[test]
+    fn render_agent_plist_adds_stderr_rotation_only_when_requested() {
+        let with_env = render_agent_plist(
+            USER_DAEMON_LABEL,
+            &["/opt/smartlb/bin/smartlbd".into()],
+            true,
+            20,
+            "/tmp/out.log",
+            "/tmp/err&1.log",
+            Some("/tmp/err&1.log"),
+        );
+        assert!(with_env.contains("<key>EnvironmentVariables</key><dict><key>SMARTLB_ROTATE_STDERR</key><string>/tmp/err&amp;1.log</string></dict>"));
+        assert_eq!(plist_exit_timeout(&with_env), Some(20));
+
+        let without_env = render_agent_plist(
+            USER_GUARD_LABEL,
+            &["/opt/smartlb/bin/smartlb-guard".into()],
+            true,
+            45,
+            "/tmp/guard.log",
+            "/tmp/guard.log",
+            None,
+        );
+        assert!(!without_env.contains("SMARTLB_ROTATE_STDERR"));
+        assert_eq!(plist_exit_timeout(&without_env), Some(45));
     }
 }

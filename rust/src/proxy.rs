@@ -1,5 +1,7 @@
 //! SOCKS5 CONNECT relay with bounded, staggered, interface-bound failover.
 use crate::{
+    budgets::BudgetManager,
+    callshield::CallShield,
     dns,
     model::Interface,
     network::{FlowDirection, Network, PathLease},
@@ -15,11 +17,13 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
     task::JoinSet,
@@ -36,6 +40,36 @@ const ADDRESS_STAGGER: Duration = Duration::from_millis(60);
 const BULK_UPLOAD_WINDOW: Duration = Duration::from_secs(1);
 const BULK_UPLOAD_BYTES: u64 = 256 * 1024;
 const HALF_CLOSE_DRAIN: Duration = Duration::from_secs(30);
+const MAX_CONNECT_HEADER_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyProtocol {
+    Socks5,
+    HttpConnect,
+}
+
+struct PrefixedReader<R> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
 
 fn configure_tcp_keepalive(stream: &TcpStream) {
     let sock = socket2::SockRef::from(stream);
@@ -46,16 +80,43 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
+#[derive(Debug)]
+struct PolicyBlocked(&'static str);
+
+impl std::fmt::Display for PolicyBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PolicyBlocked {}
+
+fn is_policy_blocked(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|e| e.downcast_ref::<PolicyBlocked>().is_some())
+}
+
+#[derive(Clone, Default)]
+struct FlowPolicy {
+    hard_excluded: Vec<String>,
+    soft_avoid: Vec<String>,
+    preferred_pin: Option<String>,
+}
+
 pub struct ProxyConfig {
     pub bind: SocketAddr,
     pub network: Arc<Network>,
     pub config_dir: PathBuf,
     pub stats: Arc<Telemetry>,
+    pub call_shield: Option<Arc<CallShield>>,
+    pub budgets: Option<Arc<BudgetManager>>,
 }
 struct Server {
     network: Arc<Network>,
     config_dir: PathBuf,
     stats: Arc<Telemetry>,
+    call_shield: Option<Arc<CallShield>>,
+    budgets: Option<Arc<BudgetManager>>,
     classifier: Classifier,
     rules: Mutex<(Instant, Option<std::time::SystemTime>, Arc<RuleSet>)>,
     traffic: Arc<TrafficMemory>,
@@ -81,6 +142,8 @@ impl Server {
             network: c.network,
             config_dir: c.config_dir,
             stats: c.stats,
+            call_shield: c.call_shield,
+            budgets: c.budgets,
             classifier: Classifier::default(),
             rules: Mutex::new((Instant::now(), mtime, Arc::new(rules))),
             traffic: Arc::new(TrafficMemory::default()),
@@ -109,8 +172,27 @@ impl Server {
 }
 pub async fn serve(config: ProxyConfig, cancel: CancellationToken) -> io::Result<()> {
     let listener = TcpListener::bind(config.bind).await?;
+    serve_socks_listener(listener, config, cancel).await
+}
+pub async fn serve_socks_listener(
+    listener: TcpListener,
+    config: ProxyConfig,
+    cancel: CancellationToken,
+) -> io::Result<()> {
     let server = Arc::new(Server::new(config));
-    serve_listener(listener, server, cancel).await
+    serve_listener_with_protocol(listener, server, ProxyProtocol::Socks5, cancel).await
+}
+pub async fn serve_http_connect(config: ProxyConfig, cancel: CancellationToken) -> io::Result<()> {
+    let listener = TcpListener::bind(config.bind).await?;
+    serve_http_connect_listener(listener, config, cancel).await
+}
+pub async fn serve_http_connect_listener(
+    listener: TcpListener,
+    config: ProxyConfig,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let server = Arc::new(Server::new(config));
+    serve_listener_with_protocol(listener, server, ProxyProtocol::HttpConnect, cancel).await
 }
 fn active_flow_limit() -> usize {
     let mut limit = libc::rlimit {
@@ -139,16 +221,27 @@ async fn accept_reserved(
     let (stream, peer) = listener.accept().await?;
     Ok((stream, peer, permit))
 }
+#[cfg_attr(not(test), allow(dead_code))]
 async fn serve_listener(
     listener: TcpListener,
     server: Arc<Server>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
+    serve_listener_with_protocol(listener, server, ProxyProtocol::Socks5, cancel).await
+}
+async fn serve_listener_with_protocol(
+    listener: TcpListener,
+    server: Arc<Server>,
+    protocol: ProxyProtocol,
+    cancel: CancellationToken,
+) -> io::Result<()> {
     let flow_limit = active_flow_limit();
-    eprintln!(
-        "smartlbd-rust ev=proxy_resource_budget active_flows={flow_limit} pending_connects={}",
-        flow_limit.min(MAX_PENDING_CONNECTS)
-    );
+    if protocol == ProxyProtocol::Socks5 {
+        eprintln!(
+            "smartlbd-rust ev=proxy_resource_budget active_flows={flow_limit} pending_connects={}",
+            flow_limit.min(MAX_PENDING_CONNECTS)
+        );
+    }
     let slots = Arc::new(Semaphore::new(flow_limit));
     let mut tasks = JoinSet::new();
     let mut accept_backoff = ACCEPT_BACKOFF_MIN;
@@ -161,7 +254,7 @@ async fn serve_listener(
                     Ok((stream,peer,permit)) => {
                         accept_backoff=ACCEPT_BACKOFF_MIN;
                         let server=server.clone();let cancel=cancel.clone();
-                        tasks.spawn(async move {let _permit=permit;let _=server.handle(stream,peer,cancel).await;});
+                        tasks.spawn(async move {let _permit=permit;let _=server.handle_protocol(stream,peer,protocol,cancel).await;});
                     }
                     Err(error) if matches!(error.raw_os_error(),Some(libc::EMFILE | libc::ENFILE)) => {
                         eprintln!("smartlbd-rust ev=proxy_accept_resource_pressure errno={} retry_ms={}",error.raw_os_error().unwrap_or(0),accept_backoff.as_millis());
@@ -398,6 +491,133 @@ async fn reply<S: AsyncWrite + Unpin>(
     b.extend_from_slice(&bound.port().to_be_bytes());
     s.write_all(&b).await
 }
+fn parse_connect_authority(target: &str) -> Option<(String, u16)> {
+    let (host, port_str) = if let Some(rest) = target.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let port_str = after.strip_prefix(':')?;
+        (addr, port_str)
+    } else {
+        let (host, port_str) = target.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        (host, port_str)
+    };
+    if host.is_empty()
+        || host.contains('[')
+        || host.contains(']')
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok().filter(|p| *p > 0)?;
+    Some((host.to_string(), port))
+}
+async fn write_http_status(stream: &mut TcpStream, status: &str) {
+    let payload = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(payload.as_bytes()).await;
+}
+async fn http_connect_handshake(client: &mut TcpStream) -> io::Result<(Destination, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_CONNECT_HEADER_BYTES {
+                write_http_status(client, "431 Request Header Fields Too Large").await;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CONNECT headers exceed limit",
+                ));
+            }
+            break pos;
+        }
+        if buf.len() >= MAX_CONNECT_HEADER_BYTES {
+            write_http_status(client, "431 Request Header Fields Too Large").await;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CONNECT headers exceed limit",
+            ));
+        }
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during HTTP CONNECT",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let header_text = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP CONNECT header"))?;
+    let request_line = header_text.split("\r\n").next().unwrap_or("");
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() != 3 {
+        write_http_status(client, "400 Bad Request").await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "malformed HTTP CONNECT request line",
+        ));
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        let status = if version.starts_with("HTTP/") {
+            "505 HTTP Version Not Supported"
+        } else {
+            "400 Bad Request"
+        };
+        write_http_status(client, status).await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported HTTP version",
+        ));
+    }
+    if method != "CONNECT" {
+        write_http_status(client, "405 Method Not Allowed").await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only CONNECT is supported",
+        ));
+    }
+    let Some((host, port)) = parse_connect_authority(target) else {
+        write_http_status(client, "400 Bad Request").await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid CONNECT target",
+        ));
+    };
+    let leftover = buf[header_end + 4..].to_vec();
+    Ok((Destination { host, port }, leftover))
+}
+async fn send_reply(
+    protocol: ProxyProtocol,
+    client: &mut TcpStream,
+    code: u8,
+    timed_out: bool,
+    bound: Option<SocketAddr>,
+) -> io::Result<()> {
+    match protocol {
+        ProxyProtocol::Socks5 => reply(client, code, bound).await,
+        ProxyProtocol::HttpConnect => {
+            if code == 0 {
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+            } else {
+                let status = if code == 2 {
+                    "403 Forbidden"
+                } else if timed_out {
+                    "504 Gateway Timeout"
+                } else {
+                    "502 Bad Gateway"
+                };
+                write_http_status(client, status).await;
+                Ok(())
+            }
+        }
+    }
+}
 fn probe_app(app: &str) -> bool {
     let app = app.trim().to_lowercase();
     matches!(
@@ -408,14 +628,40 @@ fn probe_app(app: &str) -> bool {
         || app.contains("smartlbctl")
 }
 impl Server {
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn handle(
         &self,
-        mut client: TcpStream,
+        client: TcpStream,
         peer: SocketAddr,
         cancel: CancellationToken,
     ) -> io::Result<()> {
+        self.handle_protocol(client, peer, ProxyProtocol::Socks5, cancel)
+            .await
+    }
+
+    async fn handle_protocol(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        protocol: ProxyProtocol,
+        cancel: CancellationToken,
+    ) -> io::Result<()> {
         configure_tcp_keepalive(&client);
-        let request = tokio::select! {_=cancel.cancelled()=>return Ok(()),r=tokio::time::timeout(Duration::from_secs(5),handshake(&mut client))=>r.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"SOCKS handshake deadline"))??};
+        let (request, leftover) = match protocol {
+            ProxyProtocol::Socks5 => {
+                let req = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    r = tokio::time::timeout(Duration::from_secs(5), handshake(&mut client)) =>
+                        r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS handshake deadline"))??
+                };
+                (req, Vec::new())
+            }
+            ProxyProtocol::HttpConnect => tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                r = tokio::time::timeout(Duration::from_secs(5), http_connect_handshake(&mut client)) =>
+                    r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CONNECT handshake deadline"))??
+            },
+        };
         let listener = if peer.ip().is_loopback() && !self.network.allow_loopback_tests() {
             Some(client.local_addr()?)
         } else {
@@ -427,9 +673,11 @@ impl Server {
                 None => String::new(),
             }
         };
-        self.handle_request(
+        self.handle_request_with_protocol(
             client,
             &request,
+            protocol,
+            leftover,
             cancel,
             classify,
             self.system_addresses(&request),
@@ -437,10 +685,38 @@ impl Server {
         .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn handle_request<C, R>(
+        &self,
+        client: TcpStream,
+        request: &Destination,
+        cancel: CancellationToken,
+        classify: C,
+        resolve: R,
+    ) -> io::Result<()>
+    where
+        C: Future<Output = String>,
+        R: Future<Output = io::Result<Vec<SocketAddr>>>,
+    {
+        self.handle_request_with_protocol(
+            client,
+            request,
+            ProxyProtocol::Socks5,
+            Vec::new(),
+            cancel,
+            classify,
+            resolve,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_request_with_protocol<C, R>(
         &self,
         mut client: TcpStream,
         request: &Destination,
+        protocol: ProxyProtocol,
+        leftover: Vec<u8>,
         cancel: CancellationToken,
         classify: C,
         resolve: R,
@@ -454,7 +730,14 @@ impl Server {
             && !self.is_legacy_loopback_wan_fixture(ip)
         {
             return self
-                .handle_direct_lan(client, canonical_ip(ip), request.port, cancel)
+                .handle_direct_lan_addrs_with_protocol(
+                    client,
+                    &[SocketAddr::new(canonical_ip(ip), request.port)],
+                    None,
+                    protocol,
+                    leftover,
+                    cancel,
+                )
                 .await;
         }
         // The app decides the strategy, and DNS can veto a connection. Run
@@ -473,10 +756,73 @@ impl Server {
             } => preflight,
         };
         let probe = probe_app(&app);
-        let strategy =
+        let decision =
             self.rules()
-                .select(&app, &request.host, request.port, &self.network.strategy());
+                .evaluate(&app, &request.host, request.port, &self.network.strategy());
+        let strategy = decision.strategy;
         let bulk = strategy == "bandwidth";
+        let is_critical = !probe
+            && (matches!(strategy.as_str(), "latency" | "stability")
+                || matches!(decision.category.as_str(), "call" | "critical")
+                || matches!(request.port, 22 | 993 | 3478));
+        let policy = if probe {
+            FlowPolicy::default()
+        } else {
+            let mut hard_excluded = Vec::new();
+            let mut soft_avoid = Vec::new();
+            let mut preferred_pin = None;
+            let links = self.network.snapshot();
+            if decision.block_on_cellular {
+                for l in &links {
+                    if l.iface.cellular {
+                        hard_excluded.push(l.iface.name.clone());
+                    }
+                }
+            }
+            if let Some(budgets) = &self.budgets {
+                let ssid = self.network.ssid();
+                let cell_policy = self.network.cellular_policy();
+                let (hard, soft) =
+                    budgets.exclusions_for(&links, &ssid, cell_policy, bulk, is_critical);
+                for h in hard {
+                    if !hard_excluded.contains(&h) {
+                        hard_excluded.push(h);
+                    }
+                }
+                for s in soft {
+                    if !soft_avoid.contains(&s) && !hard_excluded.contains(&s) {
+                        soft_avoid.push(s);
+                    }
+                }
+            }
+            if let Some(pin) = decision.pin_iface
+                && !hard_excluded.contains(&pin)
+            {
+                preferred_pin = Some(pin);
+            }
+            if let Some(cs) = &self.call_shield
+                && let Some(pref) = cs.preferred_call_iface()
+            {
+                if preferred_pin.is_none()
+                    && (strategy == "latency" || decision.category == "call")
+                    && !hard_excluded.contains(&pref)
+                {
+                    preferred_pin = Some(pref.clone());
+                }
+                if bulk
+                    && preferred_pin.as_deref() != Some(pref.as_str())
+                    && !hard_excluded.contains(&pref)
+                    && !soft_avoid.contains(&pref)
+                {
+                    soft_avoid.push(pref);
+                }
+            }
+            FlowPolicy {
+                hard_excluded,
+                soft_avoid,
+                preferred_pin,
+            }
+        };
         let direction = self.traffic.direction(&app, &request.host, request.port);
         self.stats.begin(probe, &strategy);
         let started = Instant::now();
@@ -509,17 +855,20 @@ impl Server {
                     }) =>
             {
                 return self
-                    .handle_direct_lan_addrs(
+                    .handle_direct_lan_addrs_with_protocol(
                         client,
                         &addrs,
                         Some((probe, credited + started.elapsed())),
+                        protocol,
+                        leftover,
                         cancel,
                     )
                     .await;
             }
             Ok(addrs) => {
                 let budget = Duration::from_secs(5).saturating_sub(credited + started.elapsed());
-                let dial = self.dial_resolved(request, &strategy, direction, bulk, probe, &addrs);
+                let dial =
+                    self.dial_resolved(request, &strategy, direction, bulk, probe, &policy, &addrs);
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         self.stats.outcome(probe, Outcome::Cancelled, None, credited + started.elapsed());
@@ -535,9 +884,10 @@ impl Server {
         let (mut upstream, lease, outcome) = match result {
             Ok(ok) => ok,
             Err(e) => {
+                let blocked = dns::is_sinkhole(&e) || is_policy_blocked(&e);
                 self.stats.outcome(
                     probe,
-                    if dns::is_sinkhole(&e) {
+                    if blocked {
                         Outcome::Blocked
                     } else {
                         Outcome::Failure
@@ -545,18 +895,30 @@ impl Server {
                     None,
                     credited + started.elapsed(),
                 );
+                if blocked && !probe && !app.is_empty() {
+                    self.stats.record_app_blocked(&app);
+                }
                 let code = if e.kind() == io::ErrorKind::ConnectionRefused {
                     5
-                } else if dns::is_sinkhole(&e) {
+                } else if blocked {
                     2
                 } else {
                     4
                 };
-                let _ = reply(&mut client, code, None).await;
+                let _ = send_reply(
+                    protocol,
+                    &mut client,
+                    code,
+                    e.kind() == io::ErrorKind::TimedOut,
+                    None,
+                )
+                .await;
                 return Err(e);
             }
         };
-        if let Err(error) = reply(&mut client, 0, upstream.local_addr().ok()).await {
+        if let Err(error) =
+            send_reply(protocol, &mut client, 0, false, upstream.local_addr().ok()).await
+        {
             self.stats.outcome(
                 probe,
                 Outcome::Cancelled,
@@ -571,18 +933,23 @@ impl Server {
             Some(&lease.iface.name),
             credited + started.elapsed(),
         );
+        if !probe && !app.is_empty() {
+            self.stats.record_app_connection(&app);
+        }
         self.network.connected(&lease.iface);
         // The owning lease remains here until BOTH copy directions complete.
         // A FIN from the client must not release the path while its response
         // is still downloading, or terminate that response prematurely.
         let observation = (!probe).then(|| self.traffic.observe(&app, &request.host, request.port));
-        relay(
+        relay_with_prefix(
             &mut client,
+            leftover,
             &mut upstream,
             &lease.iface,
             &self.network,
             &self.stats,
             probe,
+            &app,
             observation.as_ref(),
             cancel,
         )
@@ -604,22 +971,13 @@ impl Server {
         }
     }
 
-    async fn handle_direct_lan(
-        &self,
-        client: TcpStream,
-        ip: IpAddr,
-        port: u16,
-        cancel: CancellationToken,
-    ) -> io::Result<()> {
-        self.handle_direct_lan_addrs(client, &[SocketAddr::new(ip, port)], None, cancel)
-            .await
-    }
-
-    async fn handle_direct_lan_addrs(
+    async fn handle_direct_lan_addrs_with_protocol(
         &self,
         mut client: TcpStream,
         addrs: &[SocketAddr],
         telemetry: Option<(bool, Duration)>,
+        protocol: ProxyProtocol,
+        leftover: Vec<u8>,
         cancel: CancellationToken,
     ) -> io::Result<()> {
         let target_addrs: Vec<_> = addrs.iter().copied().map(canonical_address).collect();
@@ -664,11 +1022,20 @@ impl Server {
                 } else {
                     4
                 };
-                let _ = reply(&mut client, code, None).await;
+                let _ = send_reply(
+                    protocol,
+                    &mut client,
+                    code,
+                    error.kind() == io::ErrorKind::TimedOut,
+                    None,
+                )
+                .await;
                 return Err(error);
             }
         };
-        if let Err(error) = reply(&mut client, 0, upstream.local_addr().ok()).await {
+        if let Err(error) =
+            send_reply(protocol, &mut client, 0, false, upstream.local_addr().ok()).await
+        {
             if let Some((probe, elapsed)) = telemetry {
                 self.stats.outcome(probe, Outcome::Cancelled, None, elapsed);
             }
@@ -677,7 +1044,12 @@ impl Server {
         if let Some((probe, elapsed)) = telemetry {
             self.stats.outcome(probe, Outcome::Success, None, elapsed);
         }
-        let (mut cr, mut cw) = client.split();
+        let (cr, mut cw) = client.split();
+        let mut cr = PrefixedReader {
+            prefix: leftover,
+            offset: 0,
+            inner: cr,
+        };
         let (mut ur, mut uw) = upstream.split();
         let upload = async {
             tokio::io::copy(&mut cr, &mut uw).await?;
@@ -722,10 +1094,19 @@ impl Server {
         bulk: bool,
     ) -> io::Result<(TcpStream, PathLease, Outcome)> {
         let system = self.system_addresses(dst).await?;
-        self.dial_resolved(dst, strategy, direction, bulk, false, &system)
-            .await
+        self.dial_resolved(
+            dst,
+            strategy,
+            direction,
+            bulk,
+            false,
+            &FlowPolicy::default(),
+            &system,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dial_resolved(
         &self,
         dst: &Destination,
@@ -733,21 +1114,49 @@ impl Server {
         direction: FlowDirection,
         bulk: bool,
         probe: bool,
+        policy: &FlowPolicy,
         system: &[SocketAddr],
     ) -> io::Result<(TcpStream, PathLease, Outcome)> {
         let mut excluded = Vec::new();
         let acquire = |excluded: &[String]| {
-            if probe {
-                self.network.acquire_probe(strategy, direction, excluded)
-            } else {
-                self.network.acquire_for(strategy, direction, excluded)
+            if !probe
+                && let Some(ref pin) = policy.preferred_pin
+                && !excluded.contains(pin)
+                && !policy.hard_excluded.contains(pin)
+                && let Some(pinned) = self.network.acquire_named(pin, bulk)
+            {
+                return Some(pinned);
             }
+            let mut combined: Vec<String> = excluded.to_vec();
+            combined.extend(policy.hard_excluded.iter().cloned());
+            let try_acquire = |exc: &[String]| {
+                if probe {
+                    self.network.acquire_probe(strategy, direction, exc)
+                } else {
+                    self.network.acquire_for(strategy, direction, exc)
+                }
+            };
+            if !policy.soft_avoid.is_empty() {
+                let mut with_soft = combined.clone();
+                with_soft.extend(policy.soft_avoid.iter().cloned());
+                if let Some(lease) = try_acquire(&with_soft) {
+                    return Some(lease);
+                }
+            }
+            try_acquire(&combined)
         };
         let primary = acquire(&excluded).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NetworkUnreachable,
-                "no admitted network path",
-            )
+            if !probe && !policy.hard_excluded.is_empty() && self.network.has_usable_interface() {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    PolicyBlocked("blocked by cellular or budget policy"),
+                )
+            } else {
+                io::Error::new(
+                    io::ErrorKind::NetworkUnreachable,
+                    "no admitted network path",
+                )
+            }
         })?;
         let primary_name = primary.iface.name.clone();
         excluded.push(primary_name.clone());
@@ -955,6 +1364,7 @@ where
         }
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn relay(
     client: &mut TcpStream,
@@ -966,10 +1376,63 @@ async fn relay(
     observation: Option<&Observation>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
+    relay_with_prefix(
+        client,
+        Vec::new(),
+        upstream,
+        iface,
+        network,
+        stats,
+        probe,
+        "",
+        observation,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_with_prefix(
+    client: &mut TcpStream,
+    leftover: Vec<u8>,
+    upstream: &mut TcpStream,
+    iface: &Interface,
+    network: &Network,
+    stats: &Telemetry,
+    probe: bool,
+    app: &str,
+    observation: Option<&Observation>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
     let (cr, cw) = client.split();
+    let prefixed = PrefixedReader {
+        prefix: leftover,
+        offset: 0,
+        inner: cr,
+    };
     let (ur, uw) = upstream.split();
-    let upload = copy_direction(cr, uw, iface, network, stats, probe, true, observation);
-    let download = copy_direction(ur, cw, iface, network, stats, probe, false, observation);
+    let upload = copy_direction(
+        prefixed,
+        uw,
+        iface,
+        network,
+        stats,
+        probe,
+        true,
+        app,
+        observation,
+    );
+    let download = copy_direction(
+        ur,
+        cw,
+        iface,
+        network,
+        stats,
+        probe,
+        false,
+        app,
+        observation,
+    );
     drive_half_close_relay(upload, download, cancel).await
 }
 
@@ -1038,6 +1501,7 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin + AsRef<TcpS
     stats: &Telemetry,
     probe: bool,
     upload: bool,
+    app: &str,
     observation: Option<&Observation>,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
@@ -1100,7 +1564,7 @@ async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin + AsRef<TcpS
                     observation.add(upload, written as u64);
                 }
             }
-            stats.add_bytes(probe, &iface.name, up, down);
+            stats.add_bytes_for_app(probe, &iface.name, iface.cellular, app, up, down);
             if let Some(policy) = &mut tuning
                 && let Some(nodelay) = policy.after_write(written as u64, Instant::now())
             {
@@ -1641,6 +2105,8 @@ mod tests {
             network: network.clone(),
             config_dir: dir.path().into(),
             stats: stats.clone(),
+            call_shield: None,
+            budgets: None,
         }));
         // Existing routing tests use host loopback as a stand-in for WAN
         // interfaces. Opt that fixture into the legacy route path explicitly.
@@ -1728,6 +2194,8 @@ mod tests {
             network: network.clone(),
             config_dir: dir.path().into(),
             stats,
+            call_shield: None,
+            budgets: None,
         }));
         (dir, network, server)
     }
@@ -2052,6 +2520,7 @@ mod tests {
             &stats,
             false,
             true,
+            "",
             None,
         );
         let client = async {
@@ -2951,5 +3420,380 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn http_connect_relays_traffic_and_pipelined_bytes() {
+        let (_dir, _network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        server
+            .legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            let (mut s, _) = backend.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PING");
+            s.write_all(b"PONG").await.unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let proxy_task = tokio::spawn(serve_listener_with_protocol(
+            listener,
+            server,
+            ProxyProtocol::HttpConnect,
+            cancel.clone(),
+        ));
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{backend_port} HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\r\nPING"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            assert_eq!(client.read(&mut byte).await.unwrap(), 1);
+            resp.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 "),
+            "{}",
+            String::from_utf8_lossy(&resp)
+        );
+        let mut pong = [0u8; 4];
+        client.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"PONG");
+        echo.await.unwrap();
+        cancel.cancel();
+        proxy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_non_connect_with_405() {
+        let (_dir, _network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let proxy_task = tokio::spawn(serve_listener_with_protocol(
+            listener,
+            server,
+            ProxyProtocol::HttpConnect,
+            cancel.clone(),
+        ));
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 405 "), "{resp}");
+        cancel.cancel();
+        proxy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_supports_bracketed_ipv6_and_direct_lan() {
+        let (_dir, _network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let backend = TcpListener::bind("[::1]:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            let (mut s, _) = backend.accept().await.unwrap();
+            let mut buf = [0u8; 2];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"v6");
+            s.write_all(b"ok").await.unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let proxy_task = tokio::spawn(serve_listener_with_protocol(
+            listener,
+            server,
+            ProxyProtocol::HttpConnect,
+            cancel.clone(),
+        ));
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "CONNECT [::1]:{backend_port} HTTP/1.1\r\nHost: [::1]:{backend_port}\r\n\r\nv6"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            assert_eq!(client.read(&mut byte).await.unwrap(), 1);
+            resp.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 "));
+        let mut ok = [0u8; 2];
+        client.read_exact(&mut ok).await.unwrap();
+        assert_eq!(&ok, b"ok");
+        echo.await.unwrap();
+        cancel.cancel();
+        proxy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_returns_403_on_sinkhole() {
+        let mut iface = loopback_iface("fixture");
+        iface.dns = vec![];
+        let (_dir, _network, _stats, server) = fixture(vec![iface]);
+        server
+            .legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (s_stream, _) = sink_listener.accept().await.unwrap();
+            let dst = Destination {
+                host: "sinkhole.example".into(),
+                port: 443,
+            };
+            server
+                .handle_request_with_protocol(
+                    s_stream,
+                    &dst,
+                    ProxyProtocol::HttpConnect,
+                    Vec::new(),
+                    CancellationToken::new(),
+                    std::future::ready(String::new()),
+                    std::future::ready(Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        dns::Sinkhole,
+                    ))),
+                )
+                .await
+        });
+        let mut client = TcpStream::connect(sink_addr).await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+        assert!(server_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn block_on_cellular_and_pin_iface_enforce_policy() {
+        let lo_idx = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let mut cell = Interface {
+            name: "cell0".into(),
+            hardware_port: "iPhone USB".into(),
+            index: lo_idx,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: true,
+        };
+        cell.index = lo_idx;
+        let dir1 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir1.path().join("rules.json"),
+            r#"{"rules":[{"app":"heavyapp","strategy":"bandwidth","block_on_cellular":true}]}"#,
+        )
+        .unwrap();
+        let mut cfg1 = crate::model::NetworkConfig::new(dir1.path().into());
+        cfg1.allow_loopback_tests = true;
+        cfg1.fixed_interfaces = Some(vec![cell]);
+        let network = Network::new(cfg1).unwrap();
+        network.set_fixture_admitted("cell0", true);
+        let stats = Telemetry::new();
+        let server = Arc::new(Server::new(ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            network: network.clone(),
+            config_dir: dir1.path().into(),
+            stats: stats.clone(),
+            call_shield: None,
+            budgets: None,
+        }));
+        server
+            .legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let srv = server.clone();
+        let blocked_task = tokio::spawn(async move {
+            let (s_stream, _) = sink_listener.accept().await.unwrap();
+            let dst = Destination {
+                host: "example.com".into(),
+                port: 443,
+            };
+            srv.handle_request_with_protocol(
+                s_stream,
+                &dst,
+                ProxyProtocol::HttpConnect,
+                Vec::new(),
+                CancellationToken::new(),
+                std::future::ready("heavyapp".into()),
+                std::future::ready(Ok(vec!["203.0.113.1:443".parse().unwrap()])),
+            )
+            .await
+        });
+        let mut client = TcpStream::connect(sink_addr).await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+        assert!(blocked_task.await.unwrap().is_err());
+        let snap = stats.snapshot();
+        assert_eq!(snap["blocked"], 1);
+        assert_eq!(snap["top_apps"][0]["app"], "heavyapp");
+        assert_eq!(snap["top_apps"][0]["blocked"], 1);
+
+        // Now add a non-cellular interface pinned by rule and confirm policy permits and selects pin_iface.
+        let wifi = Interface {
+            name: "wifi0".into(),
+            hardware_port: "Wi-Fi".into(),
+            index: lo_idx,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: "SSID : Home".into(),
+            epoch: 0,
+            cellular: false,
+        };
+        let mut cfg = crate::model::NetworkConfig::new(network.config_dir().to_path_buf());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![
+            Interface {
+                name: "cell0".into(),
+                hardware_port: "iPhone USB".into(),
+                index: lo_idx,
+                ipv4: "127.0.0.1".into(),
+                ipv6: vec![],
+                gateway: String::new(),
+                dns: vec![],
+                network: String::new(),
+                epoch: 0,
+                cellular: true,
+            },
+            wifi,
+        ]);
+        let dir2 = tempfile::tempdir().unwrap();
+        cfg.config_dir = dir2.path().to_path_buf();
+        let net2 = Network::new(cfg).unwrap();
+        net2.set_fixture_admitted("cell0", true);
+        net2.set_fixture_admitted("wifi0", true);
+        std::fs::write(
+            dir2.path().join("rules.json"),
+            r#"{"rules":[{"app":"pinapp","strategy":"balanced","pin_iface":"cell0"}]}"#,
+        )
+        .unwrap();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let server2 = Arc::new(Server::new(ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            network: net2.clone(),
+            config_dir: dir2.path().into(),
+            stats: Telemetry::new(),
+            call_shield: None,
+            budgets: None,
+        }));
+        server2
+            .legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let policy = FlowPolicy {
+            hard_excluded: vec![],
+            soft_avoid: vec![],
+            preferred_pin: Some("cell0".into()),
+        };
+        let (_stream, lease, _outcome) = server2
+            .dial_resolved(
+                &Destination {
+                    host: "example.com".into(),
+                    port: backend_addr.port(),
+                },
+                "balanced",
+                FlowDirection::Download,
+                false,
+                false,
+                &policy,
+                &[backend_addr],
+            )
+            .await
+            .unwrap();
+        assert_eq!(lease.iface.name, "cell0");
+    }
+
+    #[tokio::test]
+    async fn call_shield_softly_steers_bulk_away_from_call_link_with_single_link_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let lo_idx = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let mk = |name: &str| Interface {
+            name: name.into(),
+            hardware_port: name.into(),
+            index: lo_idx,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: false,
+        };
+        let mut cfg = crate::model::NetworkConfig::new(dir.path().to_path_buf());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![mk("en0"), mk("en1")]);
+        let net = Network::new(cfg).unwrap();
+        net.set_fixture_admitted("en0", true);
+        net.set_fixture_admitted("en1", true);
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let srv = Arc::new(Server::new(ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            network: net.clone(),
+            config_dir: dir.path().into(),
+            stats: Telemetry::new(),
+            call_shield: None,
+            budgets: None,
+        }));
+        srv.legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let soft_policy = FlowPolicy {
+            hard_excluded: vec![],
+            soft_avoid: vec!["en0".into()],
+            preferred_pin: None,
+        };
+        let (_s1, lease1, _) = srv
+            .dial_resolved(
+                &Destination {
+                    host: "cdn.example.com".into(),
+                    port: backend_addr.port(),
+                },
+                "bandwidth",
+                FlowDirection::Download,
+                true,
+                false,
+                &soft_policy,
+                &[backend_addr],
+            )
+            .await
+            .unwrap();
+        assert_eq!(lease1.iface.name, "en1");
+
+        // When only en0 is admitted, soft_avoid must fall back to en0 rather than failing.
+        net.set_fixture_admitted("en1", false);
+        let (_s2, lease2, _) = srv
+            .dial_resolved(
+                &Destination {
+                    host: "cdn.example.com".into(),
+                    port: backend_addr.port(),
+                },
+                "bandwidth",
+                FlowDirection::Download,
+                true,
+                false,
+                &soft_policy,
+                &[backend_addr],
+            )
+            .await
+            .unwrap();
+        assert_eq!(lease2.iface.name, "en0");
     }
 }

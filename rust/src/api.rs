@@ -1,6 +1,11 @@
 use crate::{
+    budgets::{BudgetConfig, BudgetManager},
+    callshield::{CallShield, CallShieldMode, CallShieldStatus},
+    control,
     download::{DownloadManager, DownloadRequest},
-    network::Network,
+    network::{Network, SsidProfile, validate_profiles},
+    rules::RuleSet,
+    speedtest::{SpeedtestManager, StartError},
     telemetry::Telemetry,
 };
 use axum::{
@@ -13,6 +18,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
@@ -27,6 +33,11 @@ pub struct ApiState {
     pub stats: Arc<Telemetry>,
     pub token: Arc<String>,
     pub config_dir: PathBuf,
+    pub socks_addr: Option<SocketAddr>,
+    pub http_proxy_addr: Option<SocketAddr>,
+    pub call_shield: Option<Arc<CallShield>>,
+    pub budgets: Option<Arc<BudgetManager>>,
+    pub speedtest: Option<Arc<SpeedtestManager>>,
 }
 
 pub fn load_token(dir: &FsPath) -> io::Result<String> {
@@ -65,16 +76,74 @@ pub fn load_token(dir: &FsPath) -> io::Result<String> {
     }
 }
 
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
-    if headers.contains_key(header::ORIGIN) {
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ExtensionOriginsFile {
+    #[serde(default)]
+    origins: Vec<String>,
+}
+
+pub fn is_extension_origin(raw: &str) -> bool {
+    let origin = raw.trim();
+    if origin.is_empty() || origin.len() > 128 {
         return false;
     }
-    if let Some(site) = headers.get("sec-fetch-site")
-        && site != "none"
-        && site != "same-origin"
-    {
+    if origin.chars().any(char::is_control) {
         return false;
     }
+    let Some(id) = origin
+        .strip_prefix("chrome-extension://")
+        .or_else(|| origin.strip_prefix("moz-extension://"))
+        .or_else(|| origin.strip_prefix("safari-web-extension://"))
+    else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub fn load_extension_origins(dir: &FsPath) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(dir.join("extension-origins.json")) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<ExtensionOriginsFile>(&bytes) else {
+        return Vec::new();
+    };
+    parsed
+        .origins
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| is_extension_origin(s))
+        .collect()
+}
+
+pub fn save_extension_origins(dir: &FsPath, origins: &[String]) -> io::Result<()> {
+    let mut set = std::collections::BTreeSet::new();
+    for origin in origins {
+        let trimmed = origin.trim();
+        if !is_extension_origin(trimmed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid extension origin: {origin:?}"),
+            ));
+        }
+        set.insert(trimmed.to_owned());
+    }
+    if set.len() > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at most 16 extension origins may be allowlisted",
+        ));
+    }
+    let clean = ExtensionOriginsFile {
+        origins: set.into_iter().collect(),
+    };
+    control::write_private_json_atomic(dir, "extension-origins.json", &clean)
+}
+
+fn has_valid_bearer(headers: &HeaderMap, token: &str) -> bool {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -93,6 +162,96 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
         .zip(token.as_bytes())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b))
         == 0
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    if headers.contains_key(header::ORIGIN) {
+        return false;
+    }
+    if let Some(site) = headers.get("sec-fetch-site")
+        && site != "none"
+        && site != "same-origin"
+    {
+        return false;
+    }
+    has_valid_bearer(headers, token)
+}
+
+fn authorized_request(headers: &HeaderMap, state: &ApiState) -> bool {
+    if !has_valid_bearer(headers, &state.token) {
+        return false;
+    }
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin) = raw_origin.to_str().map(str::trim) else {
+            return false;
+        };
+        if is_extension_origin(origin)
+            && load_extension_origins(&state.config_dir)
+                .iter()
+                .any(|allowed| allowed == origin)
+        {
+            return true;
+        }
+        if site == Some("same-origin")
+            && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            && allowed_host_header(host)
+            && origin.eq_ignore_ascii_case(&format!("http://{}", host.trim()))
+        {
+            return true;
+        }
+        return false;
+    }
+    matches!(site, None | Some("none") | Some("same-origin"))
+}
+
+async fn extension_cors(State(state): State<ApiState>, req: Request, next: Next) -> Response {
+    let allow_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|origin| {
+            is_extension_origin(origin)
+                && load_extension_origins(&state.config_dir)
+                    .iter()
+                    .any(|allowed| allowed == origin)
+        })
+        .map(str::to_owned);
+    if req.method() == axum::http::Method::OPTIONS {
+        if let Some(origin) = allow_origin
+            && let Ok(val) = origin.parse::<header::HeaderValue>()
+        {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let h = resp.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            h.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                header::HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                header::HeaderValue::from_static("Authorization, Content-Type"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                header::HeaderValue::from_static("600"),
+            );
+            return resp;
+        }
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut resp = next.run(req).await;
+    if let Some(origin) = allow_origin
+        && let Ok(val) = origin.parse::<header::HeaderValue>()
+    {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        h.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    }
+    resp
 }
 
 fn allowed_host_header(raw: &str) -> bool {
@@ -137,6 +296,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/", get(dashboard))
         .route("/dashboard", get(dashboard))
         .route("/status", get(status))
+        .route("/timeline", get(get_timeline))
+        .route("/call-shield", get(get_call_shield).post(set_call_shield))
+        .route("/budgets", get(get_budgets).put(put_budgets))
+        .route("/rules", get(get_rules).put(put_rules))
+        .route("/profiles", get(get_profiles).put(put_profiles))
+        .route("/speedtest", get(get_speedtest).post(start_speedtest))
+        .route("/speedtest/cancel", post(cancel_speedtest))
+        .route("/proxy.pac", get(proxy_pac))
         .route("/healthz", get(healthz))
         .route("/networks/recheck", post(recheck_networks))
         .route("/downloads", get(list_downloads).post(start_download))
@@ -144,8 +311,14 @@ pub fn router(state: ApiState) -> Router {
         // treat an ignored JSON field as a verified representation contract.
         .route("/verified-downloads", post(start_verified_download))
         .route("/downloads/{id}", get(get_download))
+        .route("/downloads/{id}/pause", post(pause_download))
+        .route("/downloads/{id}/resume", post(resume_download))
         .route("/downloads/{id}/cancel", post(cancel_download))
         .layer(DefaultBodyLimit::max(8192))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            extension_cors,
+        ))
         .layer(middleware::from_fn(validate_host_header))
         .with_state(state)
 }
@@ -167,8 +340,33 @@ async fn healthz() -> Json<Value> {
     Json(json!({"ok":true,"engine":"rust","version":env!("CARGO_PKG_VERSION")}))
 }
 
+async fn proxy_pac(State(state): State<ApiState>) -> Response {
+    let socks = state
+        .socks_addr
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1080)));
+    let fallback_route = match state.http_proxy_addr {
+        Some(http) => format!("SOCKS5 {socks}; PROXY {http}; DIRECT"),
+        None => format!("SOCKS5 {socks}; DIRECT"),
+    };
+    let pac = format!(
+        "function FindProxyForURL(url, host) {{\n  var h = (host || '').toLowerCase();\n  var u = h.replace(/^\\[|\\]$/g, '');\n  if (\n    isPlainHostName(h) ||\n    h === 'localhost' ||\n    shExpMatch(h, '*.local') ||\n    shExpMatch(h, '*.internal') ||\n    isInNet(h, '127.0.0.0', '255.0.0.0') ||\n    isInNet(h, '10.0.0.0', '255.0.0.0') ||\n    isInNet(h, '172.16.0.0', '255.240.0.0') ||\n    isInNet(h, '192.168.0.0', '255.255.0.0') ||\n    isInNet(h, '169.254.0.0', '255.255.0.0') ||\n    u === '::1' ||\n    (u.indexOf(':') !== -1 && (u.indexOf('fe80:') === 0 || u.indexOf('fc') === 0 || u.indexOf('fd') === 0))\n  ) {{\n    return 'DIRECT';\n  }}\n  return '{fallback_route}';\n}}\n"
+    );
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/x-ns-proxy-autoconfig; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        pac,
+    )
+        .into_response()
+}
+
 async fn recheck_networks(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &state.token) {
+    if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let scheduled = state.network.request_recheck();
@@ -193,7 +391,20 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
         }
     }
     let telemetry = state.stats.snapshot();
-    let mut links = serde_json::to_value(state.network.snapshot()).unwrap_or_else(|_| json!([]));
+    let link_structs = state.network.snapshot();
+    let ssid = state.network.ssid();
+    let cell_policy = state.network.cellular_policy();
+    let (recovered_today, hedge_wins_today) = state.stats.daily_recovery_counts();
+    let call_shield_status = state
+        .call_shield
+        .as_ref()
+        .map(|cs| cs.status())
+        .unwrap_or_default();
+    let budgets_snap = state
+        .budgets
+        .as_ref()
+        .map(|b| b.snapshot_for(&link_structs, &ssid, cell_policy));
+    let mut links = serde_json::to_value(&link_structs).unwrap_or_else(|_| json!([]));
     if let Some(rows) = links.as_array_mut() {
         for link in rows {
             let name = link
@@ -229,17 +440,237 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
     }
     Json(json!({
         "engine":"rust", "version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
+        "socks_proxy":state.socks_addr.map(|a| a.to_string()),
+        "http_proxy":state.http_proxy_addr.map(|a| a.to_string()),
         "rtt_metric":"https_data_transfer", "route_protection":route,
-        "time":chrono::Local::now().to_rfc3339(), "ssid":state.network.ssid(),
+        "time":chrono::Local::now().to_rfc3339(), "ssid":ssid,
         "strategy":state.network.strategy(), "scheduler":"directional_load_with_bounded_exploration", "month":state.network.month(),
+        "active_profile_preset":state.network.active_profile_preset(),
+        "cellular_policy":cell_policy,
+        "call_shield":call_shield_status,
+        "budgets":budgets_snap,
+        "recovered_today":recovered_today,
+        "hedge_wins_today":hedge_wins_today,
+        "recent_events_count":telemetry.get("recent_events_count").and_then(Value::as_u64).unwrap_or(0),
         "telemetry_scope":"socks_user_payload", "probe_scope":"socks_monitoring_clients; per-family internal proof state is in ifaces",
         "dns_fallback":telemetry.get("dns_fallback").and_then(Value::as_bool).unwrap_or(false), "ifaces":links, "telemetry":telemetry,
-        "capabilities":{"parallel_downloads":true,"automatic_tcp_distribution":true,"automatic_upload_distribution":true,"directional_capacity":true,"system_wide_capture":false,"single_flow_bonding":false,"ipv4":true,"ipv6":true,"udp":false,"native_ui":true}
+        "capabilities":{"parallel_downloads":true,"automatic_tcp_distribution":true,"automatic_upload_distribution":true,"directional_capacity":true,"http_connect_proxy":state.http_proxy_addr.is_some(),"proxy_pac":true,"bufferbloat_rpm":true,"call_shield":true,"metered_budgets":true,"aggregate_speedtest":true,"system_wide_capture":false,"single_flow_bonding":false,"ipv4":true,"ipv6":true,"udp":false,"native_ui":true}
     }))
 }
 
+async fn get_timeline(State(state): State<ApiState>) -> Json<Value> {
+    Json(json!(state.stats.timeline()))
+}
+
+async fn get_call_shield(State(state): State<ApiState>) -> Json<CallShieldStatus> {
+    Json(
+        state
+            .call_shield
+            .as_ref()
+            .map(|cs| cs.status())
+            .unwrap_or_default(),
+    )
+}
+
+async fn set_call_shield(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(mode) = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(CallShieldMode::parse)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"mode must be auto, on, or off"})),
+        )
+            .into_response();
+    };
+    let Some(cs) = &state.call_shield else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"call shield unavailable"})),
+        )
+            .into_response();
+    };
+    match cs.set_mode(mode) {
+        Ok(st) => Json(st).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_budgets(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let links = state.network.snapshot();
+    let ssid = state.network.ssid();
+    let policy = state.network.cellular_policy();
+    match &state.budgets {
+        Some(b) => Json(b.snapshot_for(&links, &ssid, policy)).into_response(),
+        None => Json(json!({"day":null,"config":{"rules":{}},"interfaces":{}})).into_response(),
+    }
+}
+
+async fn put_budgets(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(cfg): Json<BudgetConfig>,
+) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(b) = &state.budgets else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"budgets unavailable"})),
+        )
+            .into_response();
+    };
+    if let Err(err) = b.replace_config(cfg) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": err}))).into_response();
+    }
+    let links = state.network.snapshot();
+    let ssid = state.network.ssid();
+    let policy = state.network.cellular_policy();
+    Json(b.snapshot_for(&links, &ssid, policy)).into_response()
+}
+
+async fn get_rules(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(RuleSet::load_user_only(&state.config_dir)).into_response()
+}
+
+async fn put_rules(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(rules): Json<RuleSet>,
+) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match RuleSet::save_user(&state.config_dir, &rules) {
+        Ok(()) => Json(RuleSet::load_user_only(&state.config_dir)).into_response(),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_profiles(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let map: BTreeMap<String, Value> = tokio::fs::read(state.config_dir.join("profiles.json"))
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    Json(map).into_response()
+}
+
+async fn put_profiles(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(profiles): Json<BTreeMap<String, SsidProfile>>,
+) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Err(err) = validate_profiles(&profiles) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": err}))).into_response();
+    }
+    if let Err(err) =
+        control::write_private_json_atomic(&state.config_dir, "profiles.json", &profiles)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response();
+    }
+    state.network.reload_configuration();
+    if let Some(cs) = &state.call_shield {
+        cs.refresh_now();
+    }
+    Json(profiles).into_response()
+}
+
+async fn get_speedtest(State(state): State<ApiState>) -> Response {
+    match &state.speedtest {
+        Some(st) => Json(st.snapshot()).into_response(),
+        None => Json(json!({"state":"idle","stage":"idle","links":[]})).into_response(),
+    }
+}
+
+async fn start_speedtest(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(st) = &state.speedtest else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"speedtest unavailable"})),
+        )
+            .into_response();
+    };
+    match st.start() {
+        Ok(snap) => (StatusCode::ACCEPTED, Json(snap)).into_response(),
+        Err(StartError::AlreadyRunning) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"speedtest already running"})),
+        )
+            .into_response(),
+        Err(StartError::NoAdmittedLinks) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"no admitted links available for speedtest"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn cancel_speedtest(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(st) = &state.speedtest else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"speedtest unavailable"})),
+        )
+            .into_response();
+    };
+    if st.cancel() {
+        Json(json!({"cancelled":true})).into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"no running speedtest"})),
+        )
+            .into_response()
+    }
+}
+
 async fn list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &state.token) {
+    if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(state.downloads.list()).into_response()
@@ -249,7 +680,7 @@ async fn start_download(
     headers: HeaderMap,
     Json(request): Json<DownloadRequest>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
+    if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.downloads.start(request).await {
@@ -262,7 +693,7 @@ async fn start_verified_download(
     headers: HeaderMap,
     Json(request): Json<DownloadRequest>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
+    if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if request.expected_representation.is_none() {
@@ -282,7 +713,7 @@ async fn get_download(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
+    if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.downloads.get(&id) {
@@ -290,12 +721,49 @@ async fn get_download(
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
+async fn pause_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if state.downloads.get(&id).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if state.downloads.pause(&id) {
+        Json(json!({"paused": true})).into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "download cannot be paused in its current state"})),
+        )
+            .into_response()
+    }
+}
+async fn resume_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if state.downloads.get(&id).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.downloads.resume(&id).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response(),
+    }
+}
 async fn cancel_download(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
+    if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if state.downloads.cancel(&id) {
@@ -324,21 +792,21 @@ const DASHBOARD: &str = r##"<!doctype html>
 :root{
   --bg:#0b1018;--surface:#121926;--surface-2:#172030;--border:rgba(255,255,255,.09);
   --text:#f0f4fa;--muted:#93a4bc;--dim:#6f8099;--accent:#3b82f6;--accent-2:#38bdf8;
-  --good:#22c55e;--warn:#f59e0b;--bad:#ef4444;--kofi:#ff5e5b;
+  --good:#22c55e;--warn:#f59e0b;--bad:#ef4444;--violet:#a78bfa;--kofi:#ff5e5b;
   --up:#38bdf8;--down:#3b82f6;
 }
 @media (prefers-color-scheme:light){
   :root{
     --bg:#f5f7fb;--surface:#ffffff;--surface-2:#eef2f8;--border:rgba(15,23,42,.10);
     --text:#0f172a;--muted:#475569;--dim:#64748b;--accent:#0d6efd;--accent-2:#0284c7;
-    --good:#15803d;--warn:#b45309;--bad:#dc2626;--kofi:#e11d48;
+    --good:#15803d;--warn:#b45309;--bad:#dc2626;--violet:#6d28d9;--kofi:#e11d48;
     --up:#0284c7;--down:#0d6efd;
   }
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
-.wrap{max-width:1120px;margin:0 auto;padding:24px 20px 44px}
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding-bottom:18px;border-bottom:1px solid var(--border);margin-bottom:20px}
+.wrap{max-width:1160px;margin:0 auto;padding:24px 20px 44px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding-bottom:16px;border-bottom:1px solid var(--border);margin-bottom:14px}
 .brand{display:flex;align-items:center;gap:12px}
 .logo{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,#0d6efd,#38bdf8);display:grid;place-items:center;color:#fff;flex-shrink:0}
 .title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -348,20 +816,32 @@ h1{font-size:20px;line-height:1.2;margin:0;font-weight:700;letter-spacing:-.02em
 .pill.good{color:var(--good);border-color:color-mix(in srgb,var(--good) 35%,transparent)}
 .pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 35%,transparent)}
 .pill.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
+.pill.violet{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 40%,transparent)}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.lang-btn{appearance:none;border:1px solid var(--border);background:var(--surface);color:var(--text);padding:5px 10px;border-radius:8px;font:600 12px/1 inherit;cursor:pointer}
-.lang-btn:hover{border-color:var(--accent)}
-.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.btn,.lang-btn{appearance:none;border:1px solid var(--border);background:var(--surface);color:var(--text);padding:6px 10px;border-radius:8px;font:600 12px/1 inherit;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn:hover,.lang-btn:hover{border-color:var(--accent)}
+.btn.primary{background:color-mix(in srgb,var(--accent) 18%,var(--surface));border-color:color-mix(in srgb,var(--accent) 45%,transparent);color:var(--accent-2)}
+.btn.danger{background:color-mix(in srgb,var(--bad) 14%,var(--surface));border-color:color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad)}
+.btn.sm{padding:4px 8px;font-size:11px;border-radius:6px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.ep-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-radius:10px;background:var(--surface);border:1px solid var(--border);margin-bottom:14px;font-size:12px}
+.ep-list{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.mono-tag{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;padding:3px 8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:var(--text)}
+.drawer{display:none;padding:12px 14px;border-radius:10px;background:var(--surface);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--border));margin-bottom:14px}
+.drawer-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+.tok-input{flex:1;min-width:220px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
 @media (max-width:860px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:480px){.kpis{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
 .kpi-label{font-size:11.5px;color:var(--muted);font-weight:600;margin-bottom:6px}
-.kpi-val{font-size:22px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;line-height:1.15}
+.kpi-val{font-size:21px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;line-height:1.18}
 .kpi-sub{font-size:12px;color:var(--dim);margin-top:5px;font-variant-numeric:tabular-nums}
-.panels{display:grid;grid-template-columns:1.45fr 1fr;gap:12px;margin-bottom:16px}
-@media (max-width:860px){.panels{grid-template-columns:1fr}}
-.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.panels{display:grid;grid-template-columns:1.45fr 1fr;gap:12px;margin-bottom:14px}
+.panels-eq{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+@media (max-width:860px){.panels,.panels-eq{grid-template-columns:1fr}}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}
 .panel-title{font-size:13.5px;font-weight:700}
 .panel-meta{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 .spark-box{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:8px 10px}
@@ -371,21 +851,43 @@ h1{font-size:20px;line-height:1.2;margin:0;font-weight:700;letter-spacing:-.02em
 .swatch{width:10px;height:10px;border-radius:3px;display:inline-block}
 .split-track{height:14px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);overflow:hidden;display:flex;margin:10px 0 12px}
 .split-seg{height:100%;transition:width .25s ease}
-.ifaces-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:18px 0 10px}
-.ifaces-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px}
-.iface-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
+.ifaces-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:16px 0 10px}
+.ifaces-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.iface-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px}
 .iface-name{font-size:15px;font-weight:700;line-height:1.25}
 .iface-dev{font-size:12px;color:var(--dim);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.iface-reason{font-size:12px;color:var(--muted);margin-bottom:12px;min-height:18px}
+.iface-reason{font-size:12px;color:var(--muted);margin-bottom:10px;min-height:18px}
 .stats-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;border-top:1px solid var(--border);padding-top:10px;font-variant-numeric:tabular-nums}
 .stat-k{font-size:11px;color:var(--dim)}
 .stat-v{font-size:13px;font-weight:600;color:var(--text)}
+.budget-box{margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
+.budget-row{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px;font-variant-numeric:tabular-nums}
+.bar-bg{height:6px;border-radius:999px;background:var(--surface-2);overflow:hidden}
+.bar-fg{height:100%;border-radius:999px;background:var(--accent)}
+.bar-fg.warn{background:var(--warn)}
+.bar-fg.bad{background:var(--bad)}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border)}
+th{font-size:11px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+.tl-list{display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto}
+.tl-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:8px;background:var(--surface-2);font-size:12px}
+.tl-left{display:flex;align-items:center;gap:8px;min-width:0}
+.tl-detail{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tl-time{color:var(--dim);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.action-strip{display:none;margin-top:14px}
+.dl-list{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.dl-item{padding:10px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border)}
+.dl-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 .banner{display:none;padding:11px 14px;border-radius:10px;margin-bottom:14px;border:1px solid color-mix(in srgb,var(--bad) 45%,transparent);background:color-mix(in srgb,var(--bad) 12%,var(--surface));color:var(--text);font-size:13px}
 footer{margin-top:24px;padding-top:16px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--muted)}
 .foot-links{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 a{color:var(--accent-2);text-decoration:none;font-weight:600}
 a:hover{text-decoration:underline}
 .kofi{color:var(--kofi)}
+.grade{display:inline-block;padding:1px 6px;border-radius:5px;font-size:11px;font-weight:700;margin-left:4px;background:color-mix(in srgb,var(--good) 18%,transparent);color:var(--good)}
+.grade.warn{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+.grade.bad{background:color-mix(in srgb,var(--bad) 18%,transparent);color:var(--bad)}
 </style>
 </head>
 <body>
@@ -402,15 +904,39 @@ a:hover{text-decoration:underline}
           <h1>SmartLB</h1>
           <span class="pill" id="version-pill">v-</span>
           <span class="pill" id="guard-pill"><span class="dot"></span><span id="guard-text">Route Guard</span></span>
+          <span class="pill" id="cs-pill"><span class="dot"></span><span id="cs-text">Call Shield</span></span>
         </div>
         <div class="subtitle" id="subtitle">Connecting to local engine...</div>
       </div>
     </div>
     <div class="controls">
       <span class="pill good" id="live-pill"><span class="dot"></span><span id="live-text">Live · 3s</span></span>
+      <button type="button" class="btn" id="unlock-btn">Unlock Controls</button>
       <button type="button" class="lang-btn" id="lang-btn">EN / IT</button>
     </div>
   </header>
+
+  <div class="drawer" id="unlock-drawer">
+    <div id="unlock-help" style="font-size:12px;color:var(--muted)"></div>
+    <div class="drawer-row">
+      <input type="password" class="tok-input" id="tok-input" placeholder="~/.config/smartlb/api-token">
+      <button type="button" class="btn primary" id="tok-save">Save (Session)</button>
+      <button type="button" class="btn" id="tok-clear">Lock</button>
+    </div>
+  </div>
+
+  <div class="ep-bar">
+    <div class="ep-list">
+      <span class="mono-tag" id="ep-socks">SOCKS5 :1080</span>
+      <span class="mono-tag" id="ep-http">HTTP :8080</span>
+      <a href="/proxy.pac" target="_blank" class="mono-tag" id="ep-pac">/proxy.pac</a>
+      <span class="pill" id="preset-pill" style="display:none"></span>
+    </div>
+    <div class="ep-list">
+      <button type="button" class="btn sm" id="copy-env-btn">Copy shell-env</button>
+      <button type="button" class="btn sm" id="copy-pac-btn">Copy PAC URL</button>
+    </div>
+  </div>
 
   <div class="banner" id="err-banner"></div>
 
@@ -431,9 +957,9 @@ a:hover{text-decoration:underline}
       <div class="kpi-sub" id="kpi-rel">0 succeeded · 0 failed</div>
     </div>
     <div class="card">
-      <div class="kpi-label" id="lbl-strat">Scheduler & Policy</div>
+      <div class="kpi-label" id="lbl-strat">Resilience Today & Policy</div>
       <div class="kpi-val" id="kpi-strat">-</div>
-      <div class="kpi-sub" id="kpi-hedge">0 hedge wins · 0 recovered</div>
+      <div class="kpi-sub" id="kpi-hedge">0 recovered · 0 hedge wins today</div>
     </div>
   </section>
 
@@ -462,14 +988,70 @@ a:hover{text-decoration:underline}
     </div>
   </section>
 
+  <section class="card" style="margin-bottom:14px">
+    <div class="panel-head">
+      <div>
+        <span class="panel-title" id="lbl-speedtest">Aggregate Speedtest & RPM</span>
+        <span class="panel-meta" id="st-meta" style="margin-left:8px"></span>
+      </div>
+      <div class="ep-list">
+        <button type="button" class="btn sm" id="cs-auto-btn" style="display:none">Call Shield: Auto</button>
+        <button type="button" class="btn sm" id="cs-on-btn" style="display:none">Call Shield: On</button>
+        <button type="button" class="btn sm" id="cs-off-btn" style="display:none">Call Shield: Off</button>
+        <button type="button" class="btn sm" id="recheck-btn" style="display:none">Recheck</button>
+        <button type="button" class="btn sm primary" id="st-run-btn" style="display:none">Run Speedtest</button>
+        <button type="button" class="btn sm danger" id="st-cancel-btn" style="display:none">Cancel</button>
+        <button type="button" class="btn sm" id="st-copy-btn" style="display:none">Copy Markdown</button>
+      </div>
+    </div>
+    <div id="st-body" class="panel-meta">No speedtest run in this session.</div>
+  </section>
+
   <div class="ifaces-head">
     <div class="panel-title" id="lbl-ifaces">Network Interfaces</div>
     <div class="panel-meta" id="iface-count">0 detected</div>
   </div>
   <section class="ifaces-grid" id="ifaces-grid"></section>
 
+  <section class="panels-eq">
+    <div class="card">
+      <div class="panel-head">
+        <div class="panel-title" id="lbl-timeline">Live Events (Last 30 Min)</div>
+        <div class="panel-meta" id="tl-count">0 events</div>
+      </div>
+      <div class="tl-list" id="tl-list"></div>
+    </div>
+    <div class="card">
+      <div class="panel-head">
+        <div class="panel-title" id="lbl-apps">Top Apps (Session RAM Only)</div>
+        <div class="panel-meta" id="apps-count">0 apps</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th id="th-app">App</th>
+              <th id="th-vol">Traffic</th>
+              <th id="th-cell">Cellular</th>
+              <th id="th-flows">Flows</th>
+            </tr>
+          </thead>
+          <tbody id="apps-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="card action-strip" id="dl-panel">
+    <div class="panel-head">
+      <div class="panel-title" id="lbl-dls">Active Parallel Downloads</div>
+      <div class="panel-meta" id="dl-count">0</div>
+    </div>
+    <div class="dl-list" id="dl-list"></div>
+  </section>
+
   <footer>
-    <div id="foot-note">A single encrypted flow stays pinned to its chosen uplink. Raw UDP/QUIC and non-proxy apps bypass SmartLB.</div>
+    <div id="foot-note">100% local on-device routing. Zero external servers or cloud relays. Raw UDP/QUIC stays direct for stability.</div>
     <div class="foot-links">
       <a href="https://github.com/korisame/smartlb-mac" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a class="kofi" href="https://ko-fi.com/shaungori" target="_blank" rel="noopener noreferrer" id="kofi-link">Support on Ko-fi</a>
@@ -483,9 +1065,14 @@ const I18N = {
     subtitle: (s) => "Engine " + s.engine + " · pid " + s.pid + (s.ssid ? " · Wi-Fi " + s.ssid : ""),
     guardOn: "Route Guard active",
     guardOff: "Route Guard off",
+    csActive: (p) => "Call Shield ON" + (p ? " (" + p + ")" : ""),
+    csIdle: (m) => "Call Shield " + m,
     live: "Live · 3s",
     offline: "Disconnected",
     err: "Engine unreachable. Route protection keeps your direct native route usable.",
+    unlock: "Unlock Controls",
+    unlocked: "Controls Unlocked",
+    unlockHelp: "Optional: paste your local api-token (~/.config/smartlb/api-token). Held in sessionStorage for this tab only.",
     lblSpeed: "Live Aggregate Throughput",
     cap: (d, u) => "Observed cap: " + d + " / " + u,
     measuring: "measuring",
@@ -493,8 +1080,8 @@ const I18N = {
     flows: (n) => n + (n === 1 ? " active flow" : " active flows"),
     lblVol: "Session Traffic",
     rel: (ok, fail) => ok + " succeeded · " + fail + " failed",
-    lblStrat: "Scheduler & Policy",
-    hedge: (h, r) => h + " hedge wins · " + r + " recovered",
+    lblStrat: "Resilience Today & Policy",
+    hedge: (r, h) => r + " recovered · " + h + " hedge wins today",
     lblSpark: "Aggregate Throughput (Last 60 Samples)",
     peak: (p) => "Peak: " + p.toFixed(1) + " Mbps",
     legDown: "Download Mbps",
@@ -502,36 +1089,53 @@ const I18N = {
     lblSplit: "Multi-Link Traffic Split",
     splitMode: "Share by bytes",
     splitEmpty: "Waiting for routed traffic...",
+    lblSpeedtest: "Aggregate Speedtest & RPM",
+    stIdle: "No speedtest run in this session (unlock controls or run smartlbctl speedtest).",
+    stRunning: (s) => "Running (" + (s.stage || "single") + (s.current_iface ? " on " + s.current_iface : "") + ")...",
     lblIfaces: "Network Interfaces",
     detected: (n) => n + " detected",
     ready: "Eligible for automatic traffic",
     standby: "Standby failover uplink",
     quarantined: "Temporarily quarantined",
     rttJitter: "RTT / Jitter",
-    loss: "Packet Loss",
+    bloatRpm: "Idle / Loaded · RPM",
     capObs: "Observed Cap ↓ / ↑",
     loadNow: "Recent Load ↓ / ↑",
     flowsVol: "Flows · Volume",
-    shareRetry: "Traffic Share · Retry",
-    foot: "A single encrypted flow stays pinned to its chosen uplink. Raw UDP/QUIC and non-proxy apps bypass SmartLB.",
+    shareLoss: "Share · Loss",
+    lblTimeline: "Live Events (Last 30 Min)",
+    noEvents: "No events in the last 30 minutes.",
+    lblApps: "Top Apps (Session RAM Only)",
+    noApps: "No per-app traffic observed yet.",
+    lblDls: "Parallel Downloads",
+    pause: "Pause",
+    resume: "Resume",
+    cancel: "Cancel",
+    copied: "Copied",
+    foot: "100% local on-device routing. Zero external servers or cloud relays. Raw UDP/QUIC stays direct for stability.",
     kofi: "Support on Ko-fi"
   },
   it: {
     subtitle: (s) => "Motore " + s.engine + " · pid " + s.pid + (s.ssid ? " · Wi-Fi " + s.ssid : ""),
     guardOn: "Protezione rotta attiva",
     guardOff: "Protezione disattiva",
+    csActive: (p) => "Call Shield ATTIVO" + (p ? " (" + p + ")" : ""),
+    csIdle: (m) => "Call Shield " + m,
     live: "Live · 3s",
     offline: "Disconnesso",
     err: "Motore non raggiungibile. La protezione mantiene disponibile la rotta diretta.",
+    unlock: "Sblocca Controlli",
+    unlocked: "Controlli Attivi",
+    unlockHelp: "Opzionale: incolla il tuo api-token locale (~/.config/smartlb/api-token). Salvato solo in sessionStorage per questa scheda.",
     lblSpeed: "Velocità Aggregata Attuale",
     cap: (d, u) => "Capacità osservata: " + d + " / " + u,
     measuring: "in misura",
-    lblLinks: "Rete Idonee",
+    lblLinks: "Reti Idonee",
     flows: (n) => n + (n === 1 ? " flusso attivo" : " flussi attivi"),
     lblVol: "Traffico Sessione",
     rel: (ok, fail) => ok + " riuscite · " + fail + " fallite",
-    lblStrat: "Strategia e Scheduler",
-    hedge: (h, r) => h + " hedge vinti · " + r + " recuperi",
+    lblStrat: "Protezione Oggi e Strategia",
+    hedge: (r, h) => r + " recuperi · " + h + " hedge vinti oggi",
     lblSpark: "Andamento Velocità (Ultimi 60 Campioni)",
     peak: (p) => "Picco: " + p.toFixed(1) + " Mbps",
     legDown: "Download Mbps",
@@ -539,18 +1143,30 @@ const I18N = {
     lblSplit: "Ripartizione Multi-Link",
     splitMode: "Quota per byte",
     splitEmpty: "In attesa di traffico instradato...",
+    lblSpeedtest: "Speedtest Aggregato e RPM",
+    stIdle: "Nessuno speedtest eseguito in questa sessione (sblocca controlli o usa smartlbctl speedtest).",
+    stRunning: (s) => "In corso (" + (s.stage || "single") + (s.current_iface ? " su " + s.current_iface : "") + ")...",
     lblIfaces: "Interfacce di Rete",
     detected: (n) => n + " rilevate",
     ready: "Idonea per traffico automatico",
     standby: "Standby per failover",
     quarantined: "In quarantena temporanea",
     rttJitter: "RTT / Jitter",
-    loss: "Perdita Pacchetti",
+    bloatRpm: "Idle / Carico · RPM",
     capObs: "Capacità Osservata ↓ / ↑",
     loadNow: "Carico Recente ↓ / ↑",
     flowsVol: "Flussi · Volume",
-    shareRetry: "Quota · Retry",
-    foot: "Una singola connessione cifrata resta sulla propria rete. UDP/QUIC e app che ignorano il proxy restano diretti.",
+    shareLoss: "Quota · Perdita",
+    lblTimeline: "Eventi Reali (Ultimi 30 Min)",
+    noEvents: "Nessun evento negli ultimi 30 minuti.",
+    lblApps: "Top App (Solo RAM Sessione)",
+    noApps: "Nessun traffico per app ancora rilevato.",
+    lblDls: "Download Paralleli",
+    pause: "Pausa",
+    resume: "Riprendi",
+    cancel: "Annulla",
+    copied: "Copiato",
+    foot: "Routing 100% locale sul Mac. Zero server esterni o relay cloud. UDP/QUIC resta diretto per stabilità.",
     kofi: "Supporta su Ko-fi"
   }
 };
@@ -558,27 +1174,47 @@ const PALETTE = ["#3b82f6","#22c55e","#f59e0b","#38bdf8","#a855f7","#ec4899"];
 const MAX_PTS = 60;
 const historyDown = [];
 const historyUp = [];
+const TOKEN_KEY = "smartlb_session_token";
 let lang = localStorage.getItem("smartlb_dash_lang") || ((navigator.language || "").toLowerCase().startsWith("it") ? "it" : "en");
 let lastStatus = null;
+let lastTimeline = [];
+let lastSpeedtest = null;
+let lastDownloads = [];
 
+function sessionToken() {
+  return sessionStorage.getItem(TOKEN_KEY) || "";
+}
 function fmtBytes(b) {
   const n = Number(b || 0);
-  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GiB";
-  return (n / 1048576).toFixed(1) + " MiB";
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  return (n / 1024).toFixed(0) + " KB";
 }
 function fmtCap(val, known, t) {
   return known ? Number(val || 0).toFixed(1) + " Mbps" : t.measuring;
 }
 function healthClass(i) {
-  if (i.quarantined || i.health === "down") return "bad";
-  if (i.standby || i.health !== "healthy") return "warn";
+  if (i.quarantined || i.health === "quarantined" || i.health === "down" || i.health === "unavailable") return "bad";
+  if (i.standby || (i.health !== "active" && i.health !== "healthy")) return "warn";
   return "good";
+}
+function gradeClass(g) {
+  if (!g) return "";
+  if (g === "A+" || g === "A") return "grade";
+  if (g === "B" || g === "C") return "grade warn";
+  return "grade bad";
 }
 function el(tag, cls, txt) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
   if (txt !== undefined) node.textContent = txt;
   return node;
+}
+function flashCopy(btn, value, t) {
+  const prev = btn.textContent;
+  navigator.clipboard?.writeText(value).catch(() => {});
+  btn.textContent = t.copied;
+  setTimeout(() => { btn.textContent = prev; }, 1200);
 }
 function drawSparkline(t) {
   const svg = document.getElementById("spark-svg");
@@ -633,6 +1269,8 @@ function drawSparkline(t) {
 function applyStaticText(t) {
   document.documentElement.lang = lang;
   document.getElementById("lang-btn").textContent = lang === "en" ? "IT" : "EN";
+  document.getElementById("unlock-btn").textContent = sessionToken() ? t.unlocked : t.unlock;
+  document.getElementById("unlock-help").textContent = t.unlockHelp;
   document.getElementById("lbl-speed").textContent = t.lblSpeed;
   document.getElementById("lbl-links").textContent = t.lblLinks;
   document.getElementById("lbl-vol").textContent = t.lblVol;
@@ -642,9 +1280,118 @@ function applyStaticText(t) {
   document.getElementById("leg-up").textContent = t.legUp;
   document.getElementById("lbl-split").textContent = t.lblSplit;
   document.getElementById("split-mode").textContent = t.splitMode;
+  document.getElementById("lbl-speedtest").textContent = t.lblSpeedtest;
   document.getElementById("lbl-ifaces").textContent = t.lblIfaces;
+  document.getElementById("lbl-timeline").textContent = t.lblTimeline;
+  document.getElementById("lbl-apps").textContent = t.lblApps;
+  document.getElementById("lbl-dls").textContent = t.lblDls;
   document.getElementById("foot-note").textContent = t.foot;
   document.getElementById("kofi-link").textContent = t.kofi;
+}
+function renderSpeedtest(t) {
+  const st = lastSpeedtest;
+  const unlocked = Boolean(sessionToken());
+  const running = st && st.state === "running";
+  document.getElementById("cs-auto-btn").style.display = unlocked ? "inline-flex" : "none";
+  document.getElementById("cs-on-btn").style.display = unlocked ? "inline-flex" : "none";
+  document.getElementById("cs-off-btn").style.display = unlocked ? "inline-flex" : "none";
+  document.getElementById("recheck-btn").style.display = unlocked ? "inline-flex" : "none";
+  document.getElementById("st-run-btn").style.display = unlocked && !running ? "inline-flex" : "none";
+  document.getElementById("st-cancel-btn").style.display = unlocked && running ? "inline-flex" : "none";
+  document.getElementById("st-copy-btn").style.display = st && st.markdown_card ? "inline-flex" : "none";
+
+  const body = document.getElementById("st-body");
+  const meta = document.getElementById("st-meta");
+  body.replaceChildren();
+  if (!st || st.state === "idle") {
+    meta.textContent = "";
+    body.textContent = t.stIdle;
+    return;
+  }
+  if (running) {
+    meta.textContent = t.stRunning(st);
+    body.textContent = st.links.map((l) => l.iface + ": " + Number(l.single_mbps || 0).toFixed(1) + " Mbps").join(" | ");
+    return;
+  }
+  meta.textContent = st.state + (st.speedup_factor ? " · " + Number(st.speedup_factor).toFixed(2) + "x" : "");
+  const head = el("div", "", Number(st.aggregate_mbps || 0).toFixed(1) + " Mbps combined (single sum " + Number(st.sum_single_mbps || 0).toFixed(1) + " Mbps)");
+  head.style.fontWeight = "700";
+  head.style.color = "var(--text)";
+  head.style.marginBottom = "6px";
+  body.appendChild(head);
+  const rowWrap = el("div", "legend");
+  (st.links || []).forEach((l) => {
+    const tag = (l.label || l.iface) + ": " + Number(l.single_mbps || 0).toFixed(1) + " -> " + Number(l.aggregate_mbps || 0).toFixed(1) + " Mbps · " + (l.rpm || 0) + " RPM" + (l.bufferbloat_grade ? " (" + l.bufferbloat_grade + ")" : "");
+    rowWrap.appendChild(el("span", "mono-tag", tag));
+  });
+  body.appendChild(rowWrap);
+}
+function renderTimeline(t) {
+  const list = document.getElementById("tl-list");
+  list.replaceChildren();
+  const events = Array.isArray(lastTimeline) ? [...lastTimeline].reverse() : [];
+  document.getElementById("tl-count").textContent = events.length + " events";
+  if (events.length === 0) {
+    list.appendChild(el("div", "panel-meta", t.noEvents));
+    return;
+  }
+  const nowS = Math.floor(Date.now() / 1000);
+  events.slice(0, 60).forEach((ev) => {
+    const row = el("div", "tl-row");
+    const left = el("div", "tl-left");
+    const cls = ev.kind === "quarantined" || ev.kind === "blocked" ? "pill bad" : (ev.kind === "call_shield" ? "pill violet" : (ev.kind === "budget_stage" || ev.kind === "dns_fallback" ? "pill warn" : "pill good"));
+    left.appendChild(el("span", cls, ev.kind));
+    if (ev.iface) left.appendChild(el("span", "mono-tag", ev.iface));
+    const msTxt = ev.elapsed_ms != null ? " (" + ev.elapsed_ms + "ms)" : "";
+    left.appendChild(el("span", "tl-detail", (ev.detail || "") + msTxt));
+    row.appendChild(left);
+    const ago = Math.max(0, nowS - Number(ev.ts_unix || nowS));
+    const agoTxt = ago >= 60 ? Math.floor(ago / 60) + "m" : ago + "s";
+    row.appendChild(el("span", "tl-time", agoTxt));
+    list.appendChild(row);
+  });
+}
+function renderDownloads(t) {
+  const panel = document.getElementById("dl-panel");
+  const list = document.getElementById("dl-list");
+  if (!sessionToken()) {
+    panel.style.display = "none";
+    return;
+  }
+  panel.style.display = "block";
+  const jobs = Array.isArray(lastDownloads) ? lastDownloads : [];
+  document.getElementById("dl-count").textContent = String(jobs.length);
+  list.replaceChildren();
+  if (jobs.length === 0) {
+    list.appendChild(el("div", "panel-meta", "-"));
+    return;
+  }
+  jobs.slice(0, 8).forEach((job) => {
+    const item = el("div", "dl-item");
+    const top = el("div", "dl-top");
+    const name = (job.output || "").split("/").pop() || job.url_host || job.id;
+    top.appendChild(el("strong", "", name + " · " + job.state));
+    const btns = el("div", "ep-list");
+    if (job.state === "running" || job.state === "queued") {
+      const pBtn = el("button", "btn sm", t.pause);
+      pBtn.addEventListener("click", () => authedAction("/downloads/" + job.id + "/pause", "POST"));
+      btns.appendChild(pBtn);
+    } else if (job.state === "paused") {
+      const rBtn = el("button", "btn sm primary", t.resume);
+      rBtn.addEventListener("click", () => authedAction("/downloads/" + job.id + "/resume", "POST"));
+      btns.appendChild(rBtn);
+    }
+    if (!["completed","failed","cancelled"].includes(job.state)) {
+      const cBtn = el("button", "btn sm danger", t.cancel);
+      cBtn.addEventListener("click", () => authedAction("/downloads/" + job.id + "/cancel", "POST"));
+      btns.appendChild(cBtn);
+    }
+    top.appendChild(btns);
+    item.appendChild(top);
+    const meta = fmtBytes(job.completed_bytes) + (job.total_bytes ? " / " + fmtBytes(job.total_bytes) : "") + " · " + Number(job.speed_mbps || 0).toFixed(1) + " Mbps";
+    item.appendChild(el("div", "panel-meta", meta));
+    list.appendChild(item);
+  });
 }
 function render(s) {
   const t = I18N[lang] || I18N.en;
@@ -660,6 +1407,21 @@ function render(s) {
   const gp = document.getElementById("guard-pill");
   gp.className = "pill " + (rp.active ? "good" : (rp.enabled ? "warn" : ""));
   document.getElementById("guard-text").textContent = rp.active ? t.guardOn : (rp.reason || t.guardOff);
+
+  const cs = s.call_shield || {};
+  const csp = document.getElementById("cs-pill");
+  csp.className = "pill " + (cs.active ? "violet" : "");
+  document.getElementById("cs-text").textContent = cs.active ? t.csActive(cs.preferred_iface) : t.csIdle(cs.effective_mode || cs.mode || "auto");
+
+  document.getElementById("ep-socks").textContent = "SOCKS5 " + (s.socks_proxy || "off");
+  document.getElementById("ep-http").textContent = "HTTP " + (s.http_proxy || "off");
+  const pp = document.getElementById("preset-pill");
+  if (s.active_profile_preset) {
+    pp.style.display = "inline-flex";
+    pp.textContent = "Profile: " + s.active_profile_preset;
+  } else {
+    pp.style.display = "none";
+  }
 
   const ifaces = Array.isArray(s.ifaces) ? s.ifaces : [];
   let sumDown = 0, sumUp = 0, capDown = 0, capUp = 0, anyCapD = false, anyCapU = false, flows = 0, elig = 0;
@@ -679,8 +1441,8 @@ function render(s) {
   const totBytes = Number(tel.down_bytes || 0) + Number(tel.up_bytes || 0);
   document.getElementById("kpi-vol").textContent = fmtBytes(totBytes);
   document.getElementById("kpi-rel").textContent = t.rel(tel.successes || 0, tel.failures || 0);
-  document.getElementById("kpi-strat").textContent = (s.strategy || "-") + " · " + (s.scheduler || "-");
-  document.getElementById("kpi-hedge").textContent = t.hedge(tel.hedge_wins || 0, tel.recovered || 0);
+  document.getElementById("kpi-strat").textContent = (s.strategy || "-") + (s.cellular_policy && s.cellular_policy !== "normal" ? " · " + s.cellular_policy : "");
+  document.getElementById("kpi-hedge").textContent = t.hedge(s.recovered_today || 0, s.hedge_wins_today || 0);
 
   drawSparkline(t);
 
@@ -713,12 +1475,13 @@ function render(s) {
   document.getElementById("iface-count").textContent = t.detected(ifaces.length);
   const grid = document.getElementById("ifaces-grid");
   grid.replaceChildren();
+  const bIfaces = (s.budgets && s.budgets.interfaces) || {};
   ifaces.forEach((i) => {
     const card = el("div", "card");
     const top = el("div", "iface-top");
     const left = el("div");
     left.appendChild(el("div", "iface-name", i.hardware_port || i.name));
-    left.appendChild(el("div", "iface-dev", i.name));
+    left.appendChild(el("div", "iface-dev", i.name + (i.cellular ? " · cellular" : "")));
     const badge = el("span", "pill " + healthClass(i));
     badge.appendChild(el("span", "dot"));
     badge.appendChild(el("span", "", String(i.health || "unknown")));
@@ -730,23 +1493,83 @@ function render(s) {
     card.appendChild(el("div", "iface-reason", reasonText));
 
     const stats = el("div", "stats-grid");
+    const rpmVal = Number(i.rpm || 0);
+    const bloatTxt = (Number(i.idle_rtt_ms || 0).toFixed(0)) + " -> " + (Number(i.loaded_rtt_ms || i.rtt_ms || 0).toFixed(0)) + " ms" + (rpmVal > 0 ? " · " + rpmVal : "");
     const pairs = [
-      [t.rttJitter, Number(i.rtt_ms || 0).toFixed(1) + " ± " + Number(i.jitter_ms || 0).toFixed(1) + " ms"],
-      [t.loss, (Number(i.loss || 0) * 100).toFixed(1) + "%"],
+      [t.rttJitter, Number(i.rtt_ms || 0).toFixed(1) + " +- " + Number(i.jitter_ms || 0).toFixed(1) + " ms"],
+      [t.bloatRpm, bloatTxt, i.bufferbloat_grade || ""],
       [t.capObs, fmtCap(i.down_bw_mbps, i.down_bandwidth_known, t) + " / " + fmtCap(i.up_bw_mbps, i.up_bandwidth_known, t)],
       [t.loadNow, Number(i.down_mbps || 0).toFixed(1) + " / " + Number(i.up_mbps || 0).toFixed(1) + " Mbps"],
       [t.flowsVol, (i.active_flows || 0) + " · " + fmtBytes(Number(i.down_bytes || 0) + Number(i.up_bytes || 0))],
-      [t.shareRetry, Number(i.bytes_share_pct || 0).toFixed(0) + "% (" + Number(i.conn_share_pct || 0).toFixed(0) + "% conn)" + (Number(i.retry_after_ms || 0) > 0 ? " · " + (i.retry_after_ms / 1000).toFixed(0) + "s" : "")]
+      [t.shareLoss, Number(i.bytes_share_pct || 0).toFixed(0) + "% (" + (Number(i.loss || 0) * 100).toFixed(1) + "% loss)"]
     ];
-    for (const [k, v] of pairs) {
+    for (const [k, v, grd] of pairs) {
       const cell = el("div");
       cell.appendChild(el("div", "stat-k", k));
-      cell.appendChild(el("div", "stat-v", v));
+      const valEl = el("div", "stat-v", v);
+      if (grd) {
+        valEl.appendChild(el("span", gradeClass(grd), grd));
+      }
+      cell.appendChild(valEl);
       stats.appendChild(cell);
     }
     card.appendChild(stats);
+
+    const b = bIfaces[i.name];
+    if (b && (b.daily_limit_bytes || b.monthly_limit_bytes)) {
+      const lim = b.daily_limit_bytes || b.monthly_limit_bytes;
+      const used = b.daily_limit_bytes ? b.daily_used_bytes : b.period_used_bytes;
+      const pct = Math.min(100, Math.max(0, Number(b.daily_pct ?? b.monthly_pct ?? 0)));
+      const box = el("div", "budget-box");
+      const row = el("div", "budget-row");
+      row.appendChild(el("span", "", "Budget (" + b.stage + ")"));
+      row.appendChild(el("span", "", fmtBytes(used) + " / " + fmtBytes(lim)));
+      box.appendChild(row);
+      const bg = el("div", "bar-bg");
+      const fg = el("div", "bar-fg" + (b.stage === "critical_only" ? " bad" : (b.stage !== "ok" ? " warn" : "")));
+      fg.style.width = pct.toFixed(1) + "%";
+      bg.appendChild(fg);
+      box.appendChild(bg);
+      card.appendChild(box);
+    }
     grid.appendChild(card);
   });
+
+  const apps = Array.isArray(tel.top_apps) ? tel.top_apps : [];
+  document.getElementById("apps-count").textContent = apps.length + " apps";
+  const tbody = document.getElementById("apps-tbody");
+  tbody.replaceChildren();
+  if (apps.length === 0) {
+    const tr = document.createElement("tr");
+    const td = el("td", "panel-meta", t.noApps);
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  } else {
+    apps.slice(0, 12).forEach((a) => {
+      const tr = document.createElement("tr");
+      tr.appendChild(el("td", "", a.app));
+      tr.appendChild(el("td", "", fmtBytes(a.total_bytes)));
+      tr.appendChild(el("td", "", fmtBytes(a.cellular_bytes)));
+      tr.appendChild(el("td", "", String(a.connections || 0) + (a.blocked ? " (" + a.blocked + " blk)" : "")));
+      tbody.appendChild(tr);
+    });
+  }
+
+  renderSpeedtest(t);
+  renderTimeline(t);
+  renderDownloads(t);
+}
+async function authedAction(path, method, payload) {
+  const tok = sessionToken();
+  if (!tok) return;
+  const opts = { method, headers: { "Authorization": "Bearer " + tok } };
+  if (payload !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(payload);
+  }
+  await fetch(path, opts).catch(() => {});
+  update();
 }
 document.getElementById("lang-btn").addEventListener("click", () => {
   lang = lang === "en" ? "it" : "en";
@@ -754,13 +1577,60 @@ document.getElementById("lang-btn").addEventListener("click", () => {
   if (lastStatus) render(lastStatus);
   else applyStaticText(I18N[lang]);
 });
+document.getElementById("unlock-btn").addEventListener("click", () => {
+  const d = document.getElementById("unlock-drawer");
+  d.style.display = d.style.display === "block" ? "none" : "block";
+});
+document.getElementById("tok-save").addEventListener("click", () => {
+  const v = document.getElementById("tok-input").value.trim();
+  if (v.length >= 16) {
+    sessionStorage.setItem(TOKEN_KEY, v);
+    document.getElementById("unlock-drawer").style.display = "none";
+    update();
+  }
+});
+document.getElementById("tok-clear").addEventListener("click", () => {
+  sessionStorage.removeItem(TOKEN_KEY);
+  document.getElementById("tok-input").value = "";
+  document.getElementById("unlock-drawer").style.display = "none";
+  if (lastStatus) render(lastStatus);
+});
+document.getElementById("copy-env-btn").addEventListener("click", (e) => {
+  flashCopy(e.target, 'eval "$(smartlbctl shell-env)"', I18N[lang] || I18N.en);
+});
+document.getElementById("copy-pac-btn").addEventListener("click", (e) => {
+  flashCopy(e.target, location.origin + "/proxy.pac", I18N[lang] || I18N.en);
+});
+document.getElementById("cs-auto-btn").addEventListener("click", () => authedAction("/call-shield", "POST", { mode: "auto" }));
+document.getElementById("cs-on-btn").addEventListener("click", () => authedAction("/call-shield", "POST", { mode: "on" }));
+document.getElementById("cs-off-btn").addEventListener("click", () => authedAction("/call-shield", "POST", { mode: "off" }));
+document.getElementById("recheck-btn").addEventListener("click", () => authedAction("/networks/recheck", "POST", {}));
+document.getElementById("st-run-btn").addEventListener("click", () => authedAction("/speedtest", "POST", {}));
+document.getElementById("st-cancel-btn").addEventListener("click", () => authedAction("/speedtest/cancel", "POST", {}));
+document.getElementById("st-copy-btn").addEventListener("click", (e) => {
+  if (lastSpeedtest && lastSpeedtest.markdown_card) {
+    flashCopy(e.target, lastSpeedtest.markdown_card, I18N[lang] || I18N.en);
+  }
+});
 async function update() {
   const t = I18N[lang] || I18N.en;
   try {
-    const r = await fetch("/status", { cache: "no-store" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const s = await r.json();
+    const tok = sessionToken();
+    const reqs = [
+      fetch("/status", { cache: "no-store" }),
+      fetch("/timeline", { cache: "no-store" }),
+      fetch("/speedtest", { cache: "no-store" })
+    ];
+    if (tok) {
+      reqs.push(fetch("/downloads", { cache: "no-store", headers: { "Authorization": "Bearer " + tok } }));
+    }
+    const [rStatus, rTl, rSt, rDl] = await Promise.all(reqs);
+    if (!rStatus.ok) throw new Error("HTTP " + rStatus.status);
+    const s = await rStatus.json();
     lastStatus = s;
+    if (rTl && rTl.ok) lastTimeline = await rTl.json();
+    if (rSt && rSt.ok) lastSpeedtest = await rSt.json();
+    if (rDl && rDl.ok) lastDownloads = await rDl.json();
     const ifaces = Array.isArray(s.ifaces) ? s.ifaces : [];
     const sumD = ifaces.reduce((a, i) => a + Number(i.down_mbps || 0), 0);
     const sumU = ifaces.reduce((a, i) => a + Number(i.up_mbps || 0), 0);
@@ -827,6 +1697,11 @@ mod tests {
             stats: Telemetry::new(),
             token: Arc::new("test-only-private-token".into()),
             config_dir: dir.path().into(),
+            socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
+            http_proxy_addr: Some("127.0.0.1:8080".parse().unwrap()),
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -935,6 +1810,35 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert!(downloads.list().is_empty());
+        assert_eq!(
+            client
+                .post(format!("{base}/downloads/missing-id/pause"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/downloads/missing-id/pause"))
+                .bearer_auth("test-only-private-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/downloads/missing-id/resume"))
+                .bearer_auth("test-only-private-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         server.abort();
     }
     #[tokio::test]
@@ -971,6 +1875,11 @@ mod tests {
             stats: Telemetry::new(),
             token: Arc::new("test-only-private-token".into()),
             config_dir: dir.path().into(),
+            socks_addr: None,
+            http_proxy_addr: None,
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -985,6 +1894,325 @@ mod tests {
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
         let ok = client.get(format!("{base}/healthz")).send().await.unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_pac_returns_autoconfig_with_socks_http_and_direct_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![]);
+        let network = Network::new(config).unwrap();
+        let state = ApiState {
+            network: network.clone(),
+            downloads: DownloadManager::new(network),
+            stats: Telemetry::new(),
+            token: Arc::new("test-only-private-token".into()),
+            config_dir: dir.path().into(),
+            socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
+            http_proxy_addr: Some("127.0.0.1:8080".parse().unwrap()),
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("{base}/proxy.pac"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("application/x-ns-proxy-autoconfig"))
+        );
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("FindProxyForURL"));
+        assert!(body.contains("SOCKS5 127.0.0.1:1080; PROXY 127.0.0.1:8080; DIRECT"));
+        assert!(body.contains("u.indexOf(':') !== -1"));
+        assert!(body.contains("return 'DIRECT';"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn phase_b_intelligence_endpoints_enforce_auth_and_persist_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![]);
+        let stats = Telemetry::new();
+        let network = Network::new(config).unwrap();
+        let budgets = BudgetManager::load(dir.path().into(), Some(stats.clone()));
+        network.attach_telemetry(stats.clone());
+        network.attach_budgets(budgets.clone());
+        let call_shield = CallShield::new(dir.path().into(), network.clone(), Some(stats.clone()));
+        let speedtest = SpeedtestManager::new(network.clone());
+        let downloads = DownloadManager::new(network.clone());
+        let state = ApiState {
+            network,
+            downloads,
+            stats,
+            token: Arc::new("test-only-private-token".into()),
+            config_dir: dir.path().into(),
+            socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
+            http_proxy_addr: Some("127.0.0.1:8080".parse().unwrap()),
+            call_shield: Some(call_shield),
+            budgets: Some(budgets),
+            speedtest: Some(speedtest),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tok = "test-only-private-token";
+
+        // Unauthenticated read endpoints succeed.
+        assert_eq!(
+            client
+                .get(format!("{base}/timeline"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/call-shield"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/speedtest"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Mutations & private config GETs require Bearer auth and reject untrusted Origin.
+        for path in ["/rules", "/budgets", "/profiles"] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            client
+                .post(format!("{base}/call-shield"))
+                .bearer_auth(tok)
+                .header("Origin", "https://untrusted.test")
+                .json(&json!({"mode":"on"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Authenticated Call Shield toggle works and records timeline event.
+        let cs: Value = client
+            .post(format!("{base}/call-shield"))
+            .bearer_auth(tok)
+            .json(&json!({"mode":"on"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cs["active"], true);
+        let tl: Value = client
+            .get(format!("{base}/timeline"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!tl.as_array().unwrap().is_empty());
+
+        // PUT/GET rules, budgets, profiles round-trip cleanly.
+        assert_eq!(
+            client
+                .put(format!("{base}/rules"))
+                .bearer_auth(tok)
+                .json(&json!({"rules":[{"app":"steam","strategy":"bandwidth","block_on_cellular":true}]}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let got_rules: Value = client
+            .get(format!("{base}/rules"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(got_rules["rules"][0]["block_on_cellular"], true);
+
+        assert_eq!(
+            client
+                .put(format!("{base}/budgets"))
+                .bearer_auth(tok)
+                .json(&json!({"rules":{"cellular":{"daily_limit_bytes":5000000}}}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .put(format!("{base}/profiles"))
+                .bearer_auth(tok)
+                .json(&json!({"HotelWiFi":{"preset":"travel"}}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let got_profiles: Value = client
+            .get(format!("{base}/profiles"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(got_profiles["HotelWiFi"]["preset"], "travel");
+
+        // POST /speedtest returns 400 when 0 admitted links exist.
+        assert_eq!(
+            client
+                .post(format!("{base}/speedtest"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn extension_allowlist_and_same_origin_auth_enforce_strict_origin_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![]);
+        let network = Network::new(config).unwrap();
+        let downloads = DownloadManager::new(network.clone());
+        let state = ApiState {
+            network,
+            downloads,
+            stats: Telemetry::new(),
+            token: Arc::new("test-only-private-token".into()),
+            config_dir: dir.path().into(),
+            socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
+            http_proxy_addr: Some("127.0.0.1:8080".parse().unwrap()),
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
+        };
+        let allowed_ext = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let unlisted_ext = "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        save_extension_origins(dir.path(), &[allowed_ext.into()]).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_port = listener.local_addr().unwrap();
+        let base = format!("http://{host_port}");
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tok = "test-only-private-token";
+
+        // Allowlisted extension preflight and Bearer POST succeed with matching CORS header.
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/downloads"))
+            .header("Origin", allowed_ext)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed_ext)
+        );
+        let ext_list = client
+            .get(format!("{base}/downloads"))
+            .bearer_auth(tok)
+            .header("Origin", allowed_ext)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ext_list.status(), StatusCode::OK);
+        assert_eq!(
+            ext_list
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed_ext)
+        );
+
+        // Unlisted extension, null origin, and web origins are rejected.
+        for bad_origin in [unlisted_ext, "https://evil.test", "null", "file://"] {
+            let r = client
+                .get(format!("{base}/downloads"))
+                .bearer_auth(tok)
+                .header("Origin", bad_origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{bad_origin}");
+            assert!(r.headers().get("access-control-allow-origin").is_none());
+        }
+
+        // Same-origin local dashboard unlock succeeds; cross-site spoof fails.
+        let same_origin = client
+            .get(format!("{base}/downloads"))
+            .bearer_auth(tok)
+            .header("Origin", &base)
+            .header("Sec-Fetch-Site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same_origin.status(), StatusCode::OK);
+
+        let cross_site = client
+            .get(format!("{base}/downloads"))
+            .bearer_auth(tok)
+            .header("Origin", &base)
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::UNAUTHORIZED);
         server.abort();
     }
 }

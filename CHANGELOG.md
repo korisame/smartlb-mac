@@ -2,6 +2,23 @@
 
 All notable changes to SmartLB are documented in this file.
 
+## [5.0.0] - 2026-12-06
+
+### Added
+- **Call Shield (Meeting Mode)**: Automatic microphone and conferencing app detection (`auto`, `on`, `off`, API `/call-shield`, CLI `smartlbctl call-shield`) pins low-jitter latency-first links cleanly for interactive call flows while steering bulk transfers onto alternative links.
+- **Bufferbloat & Responsiveness Scoring (`RPM`, `A+..F`)**: Tracks idle vs. loaded HTTPS RTT, penalizes congested buffers proportionally, and displays live responsiveness grades and RPM in AppKit, the web dashboard, and `smartlbctl status`.
+- **Anti-TripMode Budgets, App Blocking & SSID Profiles**: Enforce daily and monthly cellular/SSID caps (`budgets.json`, `smartlbctl budgets`), per-app cellular blocking (`rules.json`, `smartlbctl rules`), and automatic Wi-Fi location presets (`home`, `office`, `travel`, `roaming` in `profiles.json`).
+- **HTTP CONNECT Proxy (`:8080`), `/proxy.pac` & CLI Wrappers**: First-class `ALL_PROXY`/`HTTPS_PROXY` support (`smartlbctl shell-env` and `smartlbctl run <cmd>`) for developer tools alongside SOCKS5 (`:1080`).
+- **Downloader v5 & Upload Turbo**: Tail chunk-stealing across admitted links, resumable pause/resume with `.part` sidecar ETag validation, bounded job queue (`max 3`), and local multipart / resumable `tus` (`v1.0.0`) uploads via `smartlb-dl upload`.
+- **1-Click Local Aggregate Speedtest**: Benchmarks each admitted uplink individually and simultaneously over HTTPS (`/speedtest`, `smartlbctl speedtest --markdown`) with live RPM measurement and shareable Markdown card copy.
+- **30-Minute Event Timeline & Daily Resilience Counters**: Local ring buffer (`/timeline`, `smartlbctl timeline`) tracking failovers, hedge wins, blocks, and daily recovery totals.
+- **MV3 Browser Extension (`extensions/browser/`)**: Local companion for Chrome, Arc, Brave, Edge, Firefox, and Safari paired via strict loopback `Origin` allowlisting (`smartlbctl extension allow <origin>`) and `Bearer` auth.
+- **4-Tab Native AppKit UI & Loopback Web Dashboard v5**: Added `Rules` tab, live menu bar Call Shield indicator, Call Shield + Speedtest cards on Overview, bufferbloat + budget bars on Links, proxy/PAC copy card in Settings, Pause/Resume download controls, and upgraded loopback dashboard.
+- **Raycast, Shortcuts & DMG Packaging**: Ready-to-use Raycast Script Commands (`integrations/raycast/`), Apple Shortcuts recipes (`integrations/shortcuts/`), and `scripts/package-dmg.sh` drag-to-Applications DMG packager.
+
+### Improved
+- **Bounded Stderr Log Rotation (`smartlb-maintenance`)**: Pipes LaunchAgent stderr through an 8 MiB rotating writer (`SMARTLB_ROTATE_STDERR`) keeping two archives without truncating active daemon file descriptors.
+
 ## [4.1.2] - 2026-12-03
 
 ### Fixed

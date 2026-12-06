@@ -290,6 +290,7 @@ fn request(url: &str, output: &std::path::Path) -> DownloadRequest {
         streams: 2,
         sha256: None,
         expected_representation: None,
+        resumable: false,
     }
 }
 async fn terminal(manager: &DownloadManager, id: &str) -> JobStatus {
@@ -351,6 +352,11 @@ async fn verified_api_requires_authorization_and_downloads_the_original_represen
         stats: Telemetry::new(),
         token: Arc::new("test-only-private-token".into()),
         config_dir: dir.path().into(),
+        socks_addr: None,
+        http_proxy_addr: None,
+        call_shield: None,
+        budgets: None,
+        speedtest: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

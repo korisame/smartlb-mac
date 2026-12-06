@@ -4,7 +4,7 @@ use super::{
     proxyctl::{Controller, Kind, Request},
     sysproxy,
 };
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 use tokio_util::sync::CancellationToken;
 pub fn parse_intent(args: &[String], reason: &str) -> Result<Request, String> {
     let mut r = Request::new(Kind::Manual, reason);
@@ -77,43 +77,192 @@ async fn enough_verified_paths(addr: &str) -> bool {
     sufficient_verified_paths(&value)
 }
 
-async fn recheck_networks(addr: &str) -> i32 {
-    // The private token must never follow a user-supplied remote address or a
-    // redirect. The command only talks to the local authenticated engine API.
-    let endpoint: std::net::SocketAddr = match addr.parse::<std::net::SocketAddr>() {
-        Ok(value) if value.ip().is_loopback() => value,
-        _ => return fail("recheck-networks richiede un indirizzo numerico loopback"),
-    };
-    let result = async {
-        let token =
-            tokio::fs::read_to_string(super::proxyctl::default_dir().join("api-token")).await?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .tls_built_in_root_certs(false)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(std::io::Error::other)?;
-        let response = client
-            .post(format!("http://{endpoint}/networks/recheck"))
-            .bearer_auth(token.trim())
-            .send()
-            .await
-            .map_err(std::io::Error::other)?;
-        if response.status() != reqwest::StatusCode::ACCEPTED {
-            return Err(std::io::Error::other(format!(
-                "verifica non avviata: HTTP {}",
-                response.status()
-            )));
-        }
-        Ok(())
+async fn local_api_call(
+    addr: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    auth: bool,
+    timeout: Duration,
+) -> Result<(reqwest::StatusCode, serde_json::Value), String> {
+    let endpoint: SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("indirizzo daemon non valido: {addr:?}"))?;
+    if !endpoint.ip().is_loopback() {
+        return Err("solo indirizzi loopback sono consentiti per il daemon".into());
     }
-    .await;
-    match result {
-        Ok(()) => {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("client HTTP locale non disponibile: {e}"))?;
+    let mut req = client.request(method, format!("http://{endpoint}{path}"));
+    if auth {
+        let token = tokio::fs::read_to_string(super::proxyctl::default_dir().join("api-token"))
+            .await
+            .map_err(|e| format!("api-token non leggibile: {e}"))?;
+        req = req.bearer_auth(token.trim());
+    }
+    if let Some(json_body) = body {
+        req = req.json(json_body);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("smartlbd non raggiungibile su {addr}: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("lettura risposta fallita: {e}"))?;
+    let parsed = if text.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"raw": text}))
+    };
+    Ok((status, parsed))
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0usize;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.2} {}", units[i])
+    }
+}
+
+fn parse_size_bytes(raw: &str, unit_bytes: u64) -> Result<u64, String> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("valore numerico non valido: {raw:?}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err("il limite deve essere > 0".into());
+    }
+    let scaled = val * unit_bytes as f64;
+    if scaled > u64::MAX as f64 {
+        return Err("valore troppo grande".into());
+    }
+    Ok(scaled.round().max(1.0) as u64)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BudgetSetArgs {
+    key: String,
+    daily_limit_bytes: Option<u64>,
+    monthly_limit_bytes: Option<u64>,
+    rollover_day: u8,
+    warn_pct: u8,
+    pause_bulk_pct: u8,
+    hard_pause_bulk: bool,
+}
+
+fn parse_budget_set_args(rest: &[String]) -> Result<BudgetSetArgs, String> {
+    let Some(key) = rest
+        .first()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("uso: smartlbctl budgets set <chiave> [--daily-gb N|--daily-mb N] [--monthly-gb N|--monthly-mb N] [--rollover DAY] [--warn PCT] [--pause-bulk PCT] [--hard-pause]".into());
+    };
+    let mut args = BudgetSetArgs {
+        key,
+        daily_limit_bytes: None,
+        monthly_limit_bytes: None,
+        rollover_day: 1,
+        warn_pct: 80,
+        pause_bulk_pct: 90,
+        hard_pause_bulk: false,
+    };
+    let mut i = 1;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<&str, String> {
+            *idx += 1;
+            rest.get(*idx)
+                .map(String::as_str)
+                .ok_or_else(|| format!("{name} richiede un valore"))
+        };
+        match flag {
+            "--daily-gb" => {
+                let v = next_val(&mut i, "--daily-gb")?;
+                args.daily_limit_bytes = Some(parse_size_bytes(v, 1024 * 1024 * 1024)?);
+            }
+            "--daily-mb" => {
+                let v = next_val(&mut i, "--daily-mb")?;
+                args.daily_limit_bytes = Some(parse_size_bytes(v, 1024 * 1024)?);
+            }
+            "--monthly-gb" => {
+                let v = next_val(&mut i, "--monthly-gb")?;
+                args.monthly_limit_bytes = Some(parse_size_bytes(v, 1024 * 1024 * 1024)?);
+            }
+            "--monthly-mb" => {
+                let v = next_val(&mut i, "--monthly-mb")?;
+                args.monthly_limit_bytes = Some(parse_size_bytes(v, 1024 * 1024)?);
+            }
+            "--rollover" => {
+                let v = next_val(&mut i, "--rollover")?;
+                args.rollover_day = v
+                    .parse::<u8>()
+                    .map_err(|_| "--rollover deve essere 1..28")?;
+                if !(1..=28).contains(&args.rollover_day) {
+                    return Err("--rollover deve essere 1..28".into());
+                }
+            }
+            "--warn" => {
+                let v = next_val(&mut i, "--warn")?;
+                args.warn_pct = v.parse::<u8>().map_err(|_| "--warn deve essere 1..99")?;
+            }
+            "--pause-bulk" => {
+                let v = next_val(&mut i, "--pause-bulk")?;
+                args.pause_bulk_pct = v
+                    .parse::<u8>()
+                    .map_err(|_| "--pause-bulk deve essere 1..100")?;
+            }
+            "--hard-pause" => {
+                args.hard_pause_bulk = true;
+            }
+            other => return Err(format!("opzione budgets set sconosciuta: {other:?}")),
+        }
+        i += 1;
+    }
+    if args.daily_limit_bytes.is_none()
+        && args.monthly_limit_bytes.is_none()
+        && !args.hard_pause_bulk
+    {
+        return Err(
+            "specifica almeno --daily-gb/--daily-mb, --monthly-gb/--monthly-mb o --hard-pause"
+                .into(),
+        );
+    }
+    Ok(args)
+}
+
+async fn recheck_networks(addr: &str) -> i32 {
+    match local_api_call(
+        addr,
+        reqwest::Method::POST,
+        "/networks/recheck",
+        None,
+        true,
+        Duration::from_secs(3),
+    )
+    .await
+    {
+        Ok((status, _)) if status == reqwest::StatusCode::ACCEPTED => {
             println!("Nuova verifica richiesta; disponibilità Internet ancora da verificare.");
             0
         }
+        Ok((status, body)) => fail(format!("verifica non avviata: HTTP {status} {body}")),
         Err(error) => fail(error),
     }
 }
@@ -124,6 +273,16 @@ fn fail(message: impl std::fmt::Display) -> i32 {
 pub fn help_text() -> &'static str {
     "smartlbctl [comando]\n\n\
 Senza comando: tabella stato live\n\n\
+  status [--json]   Stato live in tabella o JSON\n\
+  call-shield [auto|on|off] [--json]  Protezione chiamate (Meeting Mode)\n\
+  budgets [set|clear] [--json]        Limiti dati giornalieri/mensili\n\
+  rules [block-cellular|clear]        Regole app (blocco rete cellulare)\n\
+  profiles [set|clear] [--json]       Profili automatici per SSID Wi-Fi\n\
+  timeline [--json]                   Ultimi 30 minuti di eventi reali\n\
+  speedtest [--markdown] [--json] [--cancel]  Test aggregato locale HTTPS\n\
+  extension list|allow|remove         Gestisce origini estensioni browser\n\
+  shell-env         Stampa variabili proxy zsh/sh (--unset per rimuoverle)\n\
+  run <cmd> [...]   Esegue un comando CLI instradato attraverso SmartLB\n\
   sysproxy-on       Attiva SOCKS5 di sistema (solo se il daemon e' vivo)\n\
   sysproxy-off      Disattiva il proxy di sistema\n\
   sysproxy-status   Stato proxy per ogni rete\n\
@@ -135,7 +294,7 @@ Senza comando: tabella stato live\n\n\
   update [--check]  Controlla o installa aggiornamenti da GitHub Releases\n\
   version           Mostra la versione installata\n\
   panic             Kill switch: ripristina internet a default\n\
-  help              Questo help\n\n\\
+  help              Questo help\n\n\
 Opzioni sysproxy-on/off:\n\
   --mode manual|auto|safety\n\
   --generation N\n\
@@ -146,7 +305,7 @@ Uscita: 0 fatto, 3 rifiutato, 1 errore"
 pub fn help() {
     println!("{}", help_text());
 }
-async fn status(addr: &str) -> i32 {
+async fn status(addr: &str, json_output: bool) -> i32 {
     let client = match reqwest::Client::builder()
         .no_proxy()
         .tls_built_in_root_certs(false)
@@ -164,6 +323,15 @@ async fn status(addr: &str) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
+    if json_output {
+        match serde_json::to_string_pretty(&s) {
+            Ok(text) => {
+                println!("{text}");
+                return 0;
+            }
+            Err(e) => return fail(e),
+        }
+    }
     let mut interfaces = s["ifaces"].as_array().cloned().unwrap_or_default();
     interfaces.sort_by(|a, b| {
         b["score"]
@@ -277,6 +445,175 @@ async fn panic(ctl: &Controller) -> i32 {
     println!("Proxy spento. Internet ripristinato.");
     0
 }
+const NO_PROXY_BYPASS: &str = "localhost,127.0.0.1,::1,.local,.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16";
+
+fn parse_loopback_proxy_addr(raw: &str) -> Result<SocketAddr, String> {
+    let parsed: SocketAddr = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("indirizzo proxy non valido: {raw:?}"))?;
+    if !parsed.ip().is_loopback() || parsed.port() == 0 {
+        return Err(format!(
+            "l'indirizzo proxy deve essere loopback con porta > 0: {raw:?}"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn proxy_env_pairs(socks: SocketAddr, http: Option<SocketAddr>) -> Vec<(&'static str, String)> {
+    let socks_url = format!("socks5h://{socks}");
+    let mut pairs = vec![("ALL_PROXY", socks_url.clone()), ("all_proxy", socks_url)];
+    if let Some(http_addr) = http {
+        let http_url = format!("http://{http_addr}");
+        pairs.push(("HTTP_PROXY", http_url.clone()));
+        pairs.push(("http_proxy", http_url.clone()));
+        pairs.push(("HTTPS_PROXY", http_url.clone()));
+        pairs.push(("https_proxy", http_url));
+    }
+    pairs.push(("NO_PROXY", NO_PROXY_BYPASS.into()));
+    pairs.push(("no_proxy", NO_PROXY_BYPASS.into()));
+    pairs
+}
+
+fn format_shell_env(unset: bool, socks: SocketAddr, http: Option<SocketAddr>) -> String {
+    if unset {
+        return "unset ALL_PROXY all_proxy HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy".into();
+    }
+    proxy_env_pairs(socks, http)
+        .into_iter()
+        .map(|(k, v)| format!("export {k}={}", shell_quote(&v)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShellEnvArgs {
+    unset: bool,
+    socks: Option<SocketAddr>,
+    http: Option<SocketAddr>,
+}
+
+fn parse_shell_env_args(rest: &[String]) -> Result<ShellEnvArgs, String> {
+    let mut unset = false;
+    let mut socks = None;
+    let mut http = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--unset" {
+            unset = true;
+        } else if arg == "--socks" {
+            i += 1;
+            let val = rest.get(i).ok_or("--socks richiede un valore")?;
+            socks = Some(parse_loopback_proxy_addr(val)?);
+        } else if let Some(val) = arg.strip_prefix("--socks=") {
+            socks = Some(parse_loopback_proxy_addr(val)?);
+        } else if arg == "--http" {
+            i += 1;
+            let val = rest.get(i).ok_or("--http richiede un valore")?;
+            http = Some(parse_loopback_proxy_addr(val)?);
+        } else if let Some(val) = arg.strip_prefix("--http=") {
+            http = Some(parse_loopback_proxy_addr(val)?);
+        } else {
+            return Err("uso: smartlbctl shell-env [--unset] [--socks ADDR] [--http ADDR]".into());
+        }
+        i += 1;
+    }
+    Ok(ShellEnvArgs { unset, socks, http })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunArgs {
+    socks: Option<SocketAddr>,
+    http: Option<SocketAddr>,
+    cmd: String,
+    cmd_args: Vec<String>,
+}
+
+fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
+    let mut socks = None;
+    let mut http = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        } else if arg == "--socks" {
+            i += 1;
+            let val = rest.get(i).ok_or("--socks richiede un valore")?;
+            socks = Some(parse_loopback_proxy_addr(val)?);
+        } else if let Some(val) = arg.strip_prefix("--socks=") {
+            socks = Some(parse_loopback_proxy_addr(val)?);
+        } else if arg == "--http" {
+            i += 1;
+            let val = rest.get(i).ok_or("--http richiede un valore")?;
+            http = Some(parse_loopback_proxy_addr(val)?);
+        } else if let Some(val) = arg.strip_prefix("--http=") {
+            http = Some(parse_loopback_proxy_addr(val)?);
+        } else if arg.starts_with('-') {
+            return Err(format!("opzione sconosciuta per run: {arg:?}"));
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let Some(cmd) = rest.get(i).cloned() else {
+        return Err("uso: smartlbctl run [--socks ADDR] [--http ADDR] [--] <cmd> [args...]".into());
+    };
+    let cmd_args = rest[i + 1..].to_vec();
+    Ok(RunArgs {
+        socks,
+        http,
+        cmd,
+        cmd_args,
+    })
+}
+
+async fn resolve_proxy_endpoints(
+    api_addr: &str,
+    socks_override: Option<SocketAddr>,
+    http_override: Option<SocketAddr>,
+) -> (SocketAddr, Option<SocketAddr>) {
+    let default_socks = SocketAddr::from(([127, 0, 0, 1], 1080));
+    let default_http = SocketAddr::from(([127, 0, 0, 1], 8080));
+    if let (Some(socks), Some(http)) = (socks_override, http_override) {
+        return (socks, Some(http));
+    }
+    let mut detected_socks = None;
+    let mut detected_http = Some(default_http);
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .timeout(Duration::from_millis(400))
+        .build()
+        && let Ok(resp) = client.get(format!("http://{api_addr}/status")).send().await
+        && resp.status().is_success()
+        && let Ok(status) = resp.json::<serde_json::Value>().await
+    {
+        if let Some(s) = status
+            .get("socks_proxy")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_loopback_proxy_addr(s).ok())
+        {
+            detected_socks = Some(s);
+        }
+        if let Some(http_val) = status.get("http_proxy") {
+            detected_http = http_val
+                .as_str()
+                .and_then(|s| parse_loopback_proxy_addr(s).ok());
+        }
+    }
+    (
+        socks_override.unwrap_or_else(|| detected_socks.unwrap_or(default_socks)),
+        http_override.or(detected_http),
+    )
+}
+
 pub async fn run(mut args: Vec<String>) -> i32 {
     let mut addr = "127.0.0.1:8473".to_string();
     if args.first().is_some_and(|s| s == "-addr" || s == "--addr") {
@@ -292,11 +629,58 @@ pub async fn run(mut args: Vec<String>) -> i32 {
         addr = args.remove(0).split_once('=').unwrap().1.into();
     }
     let Some(command) = args.first().cloned() else {
-        return status(&addr).await;
+        return status(&addr, false).await;
     };
     let rest = &args[1..];
     let ctl = Controller::default();
     match command.as_str() {
+        "--json" => {
+            if !rest.is_empty() {
+                return fail("uso: smartlbctl [--json]");
+            }
+            status(&addr, true).await
+        }
+        "status" => match rest {
+            [] => status(&addr, false).await,
+            [flag] if flag == "--json" => status(&addr, true).await,
+            _ => fail("uso: smartlbctl status [--json]"),
+        },
+        "call-shield" => handle_call_shield(&addr, rest).await,
+        "budgets" => handle_budgets(&addr, rest).await,
+        "rules" => handle_rules(&addr, rest).await,
+        "profiles" => handle_profiles(&addr, rest).await,
+        "timeline" => handle_timeline(&addr, rest).await,
+        "speedtest" => handle_speedtest(&addr, rest).await,
+        "extension" => handle_extension(rest),
+        "shell-env" => {
+            let parsed = match parse_shell_env_args(rest) {
+                Ok(parsed) => parsed,
+                Err(err) => return fail(err),
+            };
+            let (socks, http) = if parsed.unset {
+                (SocketAddr::from(([127, 0, 0, 1], 1080)), None)
+            } else {
+                resolve_proxy_endpoints(&addr, parsed.socks, parsed.http).await
+            };
+            println!("{}", format_shell_env(parsed.unset, socks, http));
+            0
+        }
+        "run" => {
+            let parsed = match parse_run_args(rest) {
+                Ok(parsed) => parsed,
+                Err(err) => return fail(err),
+            };
+            let (socks, http) = resolve_proxy_endpoints(&addr, parsed.socks, parsed.http).await;
+            let mut child = std::process::Command::new(&parsed.cmd);
+            child.args(&parsed.cmd_args);
+            for (k, v) in proxy_env_pairs(socks, http) {
+                child.env(k, v);
+            }
+            match child.status() {
+                Ok(exit) => exit.code().unwrap_or(1),
+                Err(err) => fail(format!("impossibile eseguire {}: {err}", parsed.cmd)),
+            }
+        }
         "recheck-networks" => {
             if !rest.is_empty() {
                 return fail("uso: smartlbctl recheck-networks");
@@ -454,6 +838,737 @@ pub async fn run(mut args: Vec<String>) -> i32 {
         }
     }
 }
+fn print_json(value: &serde_json::Value) -> i32 {
+    match serde_json::to_string_pretty(value) {
+        Ok(s) => {
+            println!("{s}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+async fn handle_call_shield(addr: &str, rest: &[String]) -> i32 {
+    let mut json_out = false;
+    let mut mode: Option<&str> = None;
+    for arg in rest {
+        if arg == "--json" {
+            json_out = true;
+        } else if crate::callshield::CallShieldMode::parse(arg).is_some() && mode.is_none() {
+            mode = Some(arg.as_str());
+        } else {
+            return fail("uso: smartlbctl call-shield [auto|on|off] [--json]");
+        }
+    }
+    let res = if let Some(m) = mode {
+        local_api_call(
+            addr,
+            reqwest::Method::POST,
+            "/call-shield",
+            Some(&serde_json::json!({"mode": m.to_ascii_lowercase()})),
+            true,
+            Duration::from_secs(3),
+        )
+        .await
+    } else {
+        local_api_call(
+            addr,
+            reqwest::Method::GET,
+            "/call-shield",
+            None,
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+    };
+    match res {
+        Ok((code, body)) if code.is_success() => {
+            if json_out {
+                return print_json(&body);
+            }
+            println!(
+                "Call Shield: {} (mode={}, effective={}, mic={}, link={}, apps={})",
+                if body["active"].as_bool() == Some(true) {
+                    "ATTIVO"
+                } else {
+                    "inattivo"
+                },
+                body["mode"].as_str().unwrap_or("auto"),
+                body["effective_mode"].as_str().unwrap_or("auto"),
+                body["mic_active"].as_bool().unwrap_or(false),
+                body["preferred_iface"].as_str().unwrap_or("-"),
+                body["detected_apps"]
+                    .as_array()
+                    .map(|a| {
+                        let s: Vec<_> = a.iter().filter_map(|v| v.as_str()).collect();
+                        if s.is_empty() {
+                            "-".into()
+                        } else {
+                            s.join(",")
+                        }
+                    })
+                    .unwrap_or_else(|| "-".into())
+            );
+            0
+        }
+        Ok((code, body)) => fail(format!("call-shield HTTP {code}: {body}")),
+        Err(e) => fail(e),
+    }
+}
+
+async fn handle_budgets(addr: &str, rest: &[String]) -> i32 {
+    if rest.is_empty() || rest == ["--json"] {
+        let json_out = rest == ["--json"];
+        return match local_api_call(
+            addr,
+            reqwest::Method::GET,
+            "/budgets",
+            None,
+            true,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok((code, body)) if code.is_success() => {
+                if json_out {
+                    return print_json(&body);
+                }
+                println!("Budget dati ({}):", body["day"].as_str().unwrap_or("?"));
+                if let Some(ifaces) = body["interfaces"].as_object() {
+                    for (name, st) in ifaces {
+                        println!(
+                            "  {name}: stage={} matched={} day={} month={}",
+                            st["stage"].as_str().unwrap_or("ok"),
+                            st["matched_key"].as_str().unwrap_or("-"),
+                            format_bytes_human(st["daily_used_bytes"].as_u64().unwrap_or(0)),
+                            format_bytes_human(st["period_used_bytes"].as_u64().unwrap_or(0)),
+                        );
+                    }
+                }
+                if let Some(rules) = body["config"]["rules"].as_object()
+                    && !rules.is_empty()
+                {
+                    println!("Regole configurate:");
+                    for (key, r) in rules {
+                        println!(
+                            "  {key}: daily={} monthly={} warn={}% pause_bulk={}% rollover={}",
+                            r["daily_limit_bytes"]
+                                .as_u64()
+                                .map(format_bytes_human)
+                                .unwrap_or_else(|| "-".into()),
+                            r["monthly_limit_bytes"]
+                                .as_u64()
+                                .map(format_bytes_human)
+                                .unwrap_or_else(|| "-".into()),
+                            r["warn_pct"].as_u64().unwrap_or(80),
+                            r["pause_bulk_pct"].as_u64().unwrap_or(90),
+                            r["rollover_day"].as_u64().unwrap_or(1),
+                        );
+                    }
+                }
+                0
+            }
+            Ok((code, body)) => fail(format!("budgets HTTP {code}: {body}")),
+            Err(e) => fail(e),
+        };
+    }
+
+    match rest[0].as_str() {
+        "set" => {
+            let parsed = match parse_budget_set_args(&rest[1..]) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            let current = local_api_call(
+                addr,
+                reqwest::Method::GET,
+                "/budgets",
+                None,
+                true,
+                Duration::from_secs(2),
+            )
+            .await;
+            let mut cfg: crate::budgets::BudgetConfig = match current {
+                Ok((code, body)) if code.is_success() => {
+                    serde_json::from_value(body["config"].clone()).unwrap_or_default()
+                }
+                Ok((code, body)) => return fail(format!("budgets GET HTTP {code}: {body}")),
+                Err(e) => return fail(e),
+            };
+            cfg.rules.insert(
+                parsed.key.clone(),
+                crate::budgets::BudgetLimit {
+                    daily_limit_bytes: parsed.daily_limit_bytes,
+                    monthly_limit_bytes: parsed.monthly_limit_bytes,
+                    rollover_day: parsed.rollover_day,
+                    warn_pct: parsed.warn_pct,
+                    pause_bulk_pct: parsed.pause_bulk_pct,
+                    hard_pause_bulk: parsed.hard_pause_bulk,
+                },
+            );
+            let payload = match serde_json::to_value(&cfg) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            match local_api_call(
+                addr,
+                reqwest::Method::PUT,
+                "/budgets",
+                Some(&payload),
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok((code, _)) if code.is_success() => {
+                    println!("Budget aggiornato per '{}'.", parsed.key);
+                    0
+                }
+                Ok((code, body)) => fail(format!("budgets PUT HTTP {code}: {body}")),
+                Err(e) => fail(e),
+            }
+        }
+        "clear" => {
+            if rest.len() != 2 {
+                return fail("uso: smartlbctl budgets clear <chiave>");
+            }
+            let key = rest[1].trim();
+            let current = local_api_call(
+                addr,
+                reqwest::Method::GET,
+                "/budgets",
+                None,
+                true,
+                Duration::from_secs(2),
+            )
+            .await;
+            let mut cfg: crate::budgets::BudgetConfig = match current {
+                Ok((code, body)) if code.is_success() => {
+                    serde_json::from_value(body["config"].clone()).unwrap_or_default()
+                }
+                Ok((code, body)) => return fail(format!("budgets GET HTTP {code}: {body}")),
+                Err(e) => return fail(e),
+            };
+            cfg.rules.remove(key);
+            let payload = serde_json::to_value(&cfg).unwrap_or_default();
+            match local_api_call(
+                addr,
+                reqwest::Method::PUT,
+                "/budgets",
+                Some(&payload),
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok((code, _)) if code.is_success() => {
+                    println!("Budget rimosso per '{key}'.");
+                    0
+                }
+                Ok((code, body)) => fail(format!("budgets PUT HTTP {code}: {body}")),
+                Err(e) => fail(e),
+            }
+        }
+        _ => fail("uso: smartlbctl budgets [--json] | set ... | clear <chiave>"),
+    }
+}
+
+async fn handle_rules(addr: &str, rest: &[String]) -> i32 {
+    if rest.is_empty() || rest == ["--json"] {
+        let json_out = rest == ["--json"];
+        return match local_api_call(
+            addr,
+            reqwest::Method::GET,
+            "/rules",
+            None,
+            true,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok((code, body)) if code.is_success() => {
+                if json_out {
+                    return print_json(&body);
+                }
+                let rules = body["rules"].as_array().cloned().unwrap_or_default();
+                if rules.is_empty() {
+                    println!("Nessuna regola utente salvata in rules.json.");
+                } else {
+                    for r in rules {
+                        println!(
+                            "app={:?} host={:?} port={} strategy={:?} block_on_cellular={} pin={}",
+                            r["app"].as_str().unwrap_or(""),
+                            r["host"].as_str().unwrap_or(""),
+                            r["port"].as_u64().unwrap_or(0),
+                            r["strategy"].as_str().unwrap_or(""),
+                            r["block_on_cellular"].as_bool().unwrap_or(false),
+                            r["pin_iface"].as_str().unwrap_or("-"),
+                        );
+                    }
+                }
+                0
+            }
+            Ok((code, body)) => fail(format!("rules HTTP {code}: {body}")),
+            Err(e) => fail(e),
+        };
+    }
+
+    match rest[0].as_str() {
+        "block-cellular" => {
+            let Some(app) = rest
+                .get(1)
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
+                return fail("uso: smartlbctl rules block-cellular <app> [--off]");
+            };
+            let enable = !rest[2..].iter().any(|a| a == "--off");
+            if rest[2..].iter().any(|a| a != "--off") {
+                return fail("uso: smartlbctl rules block-cellular <app> [--off]");
+            }
+            let current = local_api_call(
+                addr,
+                reqwest::Method::GET,
+                "/rules",
+                None,
+                true,
+                Duration::from_secs(2),
+            )
+            .await;
+            let mut ruleset: crate::rules::RuleSet = match current {
+                Ok((code, body)) if code.is_success() => {
+                    serde_json::from_value(body).unwrap_or_default()
+                }
+                Ok((code, body)) => return fail(format!("rules GET HTTP {code}: {body}")),
+                Err(e) => return fail(e),
+            };
+            if enable {
+                if let Some(existing) = ruleset
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.app == app && r.host.is_empty() && r.port == 0)
+                {
+                    existing.block_on_cellular = true;
+                } else {
+                    ruleset.rules.insert(
+                        0,
+                        crate::rules::Rule {
+                            app: app.clone(),
+                            block_on_cellular: true,
+                            ..crate::rules::Rule::default()
+                        },
+                    );
+                }
+            } else {
+                for r in &mut ruleset.rules {
+                    if r.app == app {
+                        r.block_on_cellular = false;
+                    }
+                }
+                ruleset.rules.retain(|r| {
+                    !r.strategy.is_empty() || r.block_on_cellular || r.pin_iface.is_some()
+                });
+            }
+            let payload = serde_json::to_value(&ruleset).unwrap_or_default();
+            match local_api_call(
+                addr,
+                reqwest::Method::PUT,
+                "/rules",
+                Some(&payload),
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok((code, _)) if code.is_success() => {
+                    println!(
+                        "Blocco cellulare {} per '{app}'.",
+                        if enable { "attivato" } else { "disattivato" }
+                    );
+                    0
+                }
+                Ok((code, body)) => fail(format!("rules PUT HTTP {code}: {body}")),
+                Err(e) => fail(e),
+            }
+        }
+        "clear" => {
+            if rest.len() != 1 {
+                return fail("uso: smartlbctl rules clear");
+            }
+            let empty = serde_json::json!({"default":"","rules":[]});
+            match local_api_call(
+                addr,
+                reqwest::Method::PUT,
+                "/rules",
+                Some(&empty),
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok((code, _)) if code.is_success() => {
+                    println!("Regole utente azzerate.");
+                    0
+                }
+                Ok((code, body)) => fail(format!("rules PUT HTTP {code}: {body}")),
+                Err(e) => fail(e),
+            }
+        }
+        _ => fail("uso: smartlbctl rules [--json] | block-cellular <app> [--off] | clear"),
+    }
+}
+
+async fn handle_profiles(addr: &str, rest: &[String]) -> i32 {
+    if rest.is_empty() || rest == ["--json"] {
+        let json_out = rest == ["--json"];
+        return match local_api_call(
+            addr,
+            reqwest::Method::GET,
+            "/profiles",
+            None,
+            true,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok((code, body)) if code.is_success() => {
+                if json_out {
+                    return print_json(&body);
+                }
+                let Some(map) = body.as_object() else {
+                    println!("Nessun profilo SSID configurato.");
+                    return 0;
+                };
+                if map.is_empty() {
+                    println!("Nessun profilo SSID configurato.");
+                    return 0;
+                }
+                for (ssid, prof) in map {
+                    println!(
+                        "  {ssid}: preset={} strategy={} cellular={}",
+                        prof["preset"].as_str().unwrap_or("-"),
+                        prof["strategy"].as_str().unwrap_or("-"),
+                        prof["cellular_policy"].as_str().unwrap_or("-")
+                    );
+                }
+                0
+            }
+            Ok((code, body)) => fail(format!("profiles HTTP {code}: {body}")),
+            Err(e) => fail(e),
+        };
+    }
+
+    match rest[0].as_str() {
+        "set" => {
+            if rest.len() != 3 {
+                return fail("uso: smartlbctl profiles set <ssid> <home|office|travel|roaming>");
+            }
+            let ssid = rest[1].trim();
+            let preset = rest[2].trim().to_ascii_lowercase();
+            if ssid.is_empty() || !crate::network::valid_preset(&preset) {
+                return fail("preset validi: home, office, travel, roaming");
+            }
+            let current = local_api_call(
+                addr,
+                reqwest::Method::GET,
+                "/profiles",
+                None,
+                true,
+                Duration::from_secs(2),
+            )
+            .await;
+            let mut map: std::collections::BTreeMap<String, crate::network::SsidProfile> =
+                match current {
+                    Ok((code, body)) if code.is_success() => {
+                        serde_json::from_value(body).unwrap_or_default()
+                    }
+                    Ok((code, body)) => return fail(format!("profiles GET HTTP {code}: {body}")),
+                    Err(e) => return fail(e),
+                };
+            map.insert(
+                ssid.to_owned(),
+                crate::network::SsidProfile {
+                    preset: Some(preset.clone()),
+                    ..crate::network::SsidProfile::default()
+                },
+            );
+            let payload = serde_json::to_value(&map).unwrap_or_default();
+            match local_api_call(
+                addr,
+                reqwest::Method::PUT,
+                "/profiles",
+                Some(&payload),
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok((code, _)) if code.is_success() => {
+                    println!("Profilo SSID '{ssid}' impostato su preset '{preset}'.");
+                    0
+                }
+                Ok((code, body)) => fail(format!("profiles PUT HTTP {code}: {body}")),
+                Err(e) => fail(e),
+            }
+        }
+        "clear" => {
+            if rest.len() != 2 {
+                return fail("uso: smartlbctl profiles clear <ssid>");
+            }
+            let ssid = rest[1].trim();
+            let current = local_api_call(
+                addr,
+                reqwest::Method::GET,
+                "/profiles",
+                None,
+                true,
+                Duration::from_secs(2),
+            )
+            .await;
+            let mut map: std::collections::BTreeMap<String, crate::network::SsidProfile> =
+                match current {
+                    Ok((code, body)) if code.is_success() => {
+                        serde_json::from_value(body).unwrap_or_default()
+                    }
+                    Ok((code, body)) => return fail(format!("profiles GET HTTP {code}: {body}")),
+                    Err(e) => return fail(e),
+                };
+            map.remove(ssid);
+            let payload = serde_json::to_value(&map).unwrap_or_default();
+            match local_api_call(
+                addr,
+                reqwest::Method::PUT,
+                "/profiles",
+                Some(&payload),
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok((code, _)) if code.is_success() => {
+                    println!("Profilo SSID '{ssid}' rimosso.");
+                    0
+                }
+                Ok((code, body)) => fail(format!("profiles PUT HTTP {code}: {body}")),
+                Err(e) => fail(e),
+            }
+        }
+        _ => fail("uso: smartlbctl profiles [--json] | set <ssid> <preset> | clear <ssid>"),
+    }
+}
+
+async fn handle_timeline(addr: &str, rest: &[String]) -> i32 {
+    let json_out = match rest {
+        [] => false,
+        [f] if f == "--json" => true,
+        _ => return fail("uso: smartlbctl timeline [--json]"),
+    };
+    match local_api_call(
+        addr,
+        reqwest::Method::GET,
+        "/timeline",
+        None,
+        false,
+        Duration::from_secs(2),
+    )
+    .await
+    {
+        Ok((code, body)) if code.is_success() => {
+            if json_out {
+                return print_json(&body);
+            }
+            let events = body.as_array().cloned().unwrap_or_default();
+            if events.is_empty() {
+                println!("Nessun evento negli ultimi 30 minuti.");
+                return 0;
+            }
+            for ev in events {
+                let ms = ev["elapsed_ms"]
+                    .as_u64()
+                    .map(|m| format!(" ({m}ms)"))
+                    .unwrap_or_default();
+                println!(
+                    "{}\t{}\t{}\t{}{}",
+                    ev["ts_unix"].as_i64().unwrap_or(0),
+                    ev["kind"].as_str().unwrap_or("?"),
+                    ev["iface"].as_str().unwrap_or("-"),
+                    ev["detail"].as_str().unwrap_or(""),
+                    ms
+                );
+            }
+            0
+        }
+        Ok((code, body)) => fail(format!("timeline HTTP {code}: {body}")),
+        Err(e) => fail(e),
+    }
+}
+
+async fn handle_speedtest(addr: &str, rest: &[String]) -> i32 {
+    let mut markdown = false;
+    let mut json_out = false;
+    let mut cancel = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--markdown" => markdown = true,
+            "--json" => json_out = true,
+            "--cancel" => cancel = true,
+            _ => return fail("uso: smartlbctl speedtest [--markdown] [--json] [--cancel]"),
+        }
+    }
+    if cancel {
+        return match local_api_call(
+            addr,
+            reqwest::Method::POST,
+            "/speedtest/cancel",
+            None,
+            true,
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok((code, body)) if code.is_success() => {
+                if json_out {
+                    print_json(&body)
+                } else {
+                    println!("Speedtest annullato.");
+                    0
+                }
+            }
+            Ok((code, body)) => fail(format!("speedtest cancel HTTP {code}: {body}")),
+            Err(e) => fail(e),
+        };
+    }
+
+    match local_api_call(
+        addr,
+        reqwest::Method::POST,
+        "/speedtest",
+        None,
+        true,
+        Duration::from_secs(3),
+    )
+    .await
+    {
+        Ok((code, _body)) if code == reqwest::StatusCode::ACCEPTED || code.is_success() => {}
+        Ok((code, body)) => return fail(format!("speedtest HTTP {code}: {body}")),
+        Err(e) => return fail(e),
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        match local_api_call(
+            addr,
+            reqwest::Method::GET,
+            "/speedtest",
+            None,
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok((code, body)) if code.is_success() => {
+                let state = body["state"].as_str().unwrap_or("");
+                if matches!(state, "completed" | "cancelled" | "failed") {
+                    if json_out {
+                        return print_json(&body);
+                    }
+                    if markdown {
+                        print!("{}", body["markdown_card"].as_str().unwrap_or(""));
+                        return if state == "completed" { 0 } else { 1 };
+                    }
+                    println!(
+                        "Speedtest ({}): {:.1} Mbps aggregati (somma singoli {:.1} Mbps)",
+                        state,
+                        body["aggregate_mbps"].as_f64().unwrap_or(0.0),
+                        body["sum_single_mbps"].as_f64().unwrap_or(0.0)
+                    );
+                    if let Some(links) = body["links"].as_array() {
+                        for l in links {
+                            println!(
+                                "  {}: singolo {:.1} Mbps | aggregato {:.1} Mbps | RPM {} ({})",
+                                l["iface"].as_str().unwrap_or("?"),
+                                l["single_mbps"].as_f64().unwrap_or(0.0),
+                                l["aggregate_mbps"].as_f64().unwrap_or(0.0),
+                                l["rpm"].as_u64().unwrap_or(0),
+                                l["bufferbloat_grade"].as_str().unwrap_or("-"),
+                            );
+                        }
+                    }
+                    return if state == "completed" { 0 } else { 1 };
+                }
+            }
+            Ok((code, body)) => return fail(format!("speedtest poll HTTP {code}: {body}")),
+            Err(e) => return fail(e),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return fail("timeout attesa completamento speedtest (45s)");
+        }
+    }
+}
+
+fn print_extension_list(dir: &std::path::Path, json_out: bool) -> i32 {
+    let origins = crate::api::load_extension_origins(dir);
+    if json_out {
+        return print_json(&serde_json::json!({"origins": origins}));
+    }
+    if origins.is_empty() {
+        println!("Nessuna estensione browser autorizzata.");
+    } else {
+        for o in origins {
+            println!("{o}");
+        }
+    }
+    0
+}
+
+fn handle_extension(rest: &[String]) -> i32 {
+    let dir = super::proxyctl::default_dir();
+    match rest {
+        [] => print_extension_list(&dir, false),
+        [flag] if flag == "--json" => print_extension_list(&dir, true),
+        [cmd, flag] if cmd == "list" && flag == "--json" => print_extension_list(&dir, true),
+        [cmd] if cmd == "list" => print_extension_list(&dir, false),
+        [cmd, origin] if cmd == "allow" => {
+            let clean = origin.trim().to_owned();
+            if !crate::api::is_extension_origin(&clean) {
+                return fail(
+                    "origine non valida: usa chrome-extension://<id>, moz-extension://<id> o safari-web-extension://<id>",
+                );
+            }
+            let mut origins = crate::api::load_extension_origins(&dir);
+            if !origins.contains(&clean) {
+                origins.push(clean.clone());
+            }
+            match crate::api::save_extension_origins(&dir, &origins) {
+                Ok(()) => {
+                    println!("Estensione autorizzata: {clean}");
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        [cmd, origin] if cmd == "remove" => {
+            let clean = origin.trim();
+            let mut origins = crate::api::load_extension_origins(&dir);
+            let before = origins.len();
+            origins.retain(|o| o != clean);
+            if origins.len() == before {
+                println!("Origine non presente: {clean}");
+                return 0;
+            }
+            match crate::api::save_extension_origins(&dir, &origins) {
+                Ok(()) => {
+                    println!("Estensione rimossa: {clean}");
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        _ => fail("uso: smartlbctl extension [list [--json] | allow <origin> | remove <origin>]"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +1632,116 @@ mod tests {
         let hdr = txt.find("smartlbctl [comando]").unwrap();
         let recheck = txt.find("recheck-networks").unwrap();
         assert!(recheck > hdr);
+        assert!(txt.contains("shell-env"));
+        assert!(txt.contains("run <cmd>"));
+    }
+
+    #[test]
+    fn shell_env_formats_exports_and_unset_safely() {
+        let parsed = parse_shell_env_args(&args(&[
+            "--socks",
+            "127.0.0.1:1080",
+            "--http=127.0.0.1:8080",
+        ]))
+        .unwrap();
+        assert!(!parsed.unset);
+        let exports = format_shell_env(parsed.unset, parsed.socks.unwrap(), parsed.http);
+        assert!(exports.contains("export ALL_PROXY='socks5h://127.0.0.1:1080'"));
+        assert!(exports.contains("export HTTP_PROXY='http://127.0.0.1:8080'"));
+        assert!(exports.contains("export HTTPS_PROXY='http://127.0.0.1:8080'"));
+        assert!(exports.contains("export NO_PROXY='localhost,127.0.0.1"));
+
+        let unset = parse_shell_env_args(&args(&["--unset"])).unwrap();
+        assert!(unset.unset);
+        let unset_out = format_shell_env(true, "127.0.0.1:1080".parse().unwrap(), None);
+        assert!(unset_out.starts_with("unset ALL_PROXY all_proxy HTTP_PROXY"));
+
+        assert!(parse_shell_env_args(&args(&["--socks", "1.2.3.4:1080"])).is_err());
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn run_parses_child_flags_verbatim_and_executes_env() {
+        let parsed = parse_run_args(&args(&[
+            "--socks",
+            "127.0.0.1:1081",
+            "--http",
+            "127.0.0.1:8081",
+            "curl",
+            "-sI",
+            "--max-time",
+            "3",
+            "https://example.com",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.cmd, "curl");
+        assert_eq!(
+            parsed.cmd_args,
+            vec!["-sI", "--max-time", "3", "https://example.com"]
+        );
+        assert_eq!(parsed.socks, Some("127.0.0.1:1081".parse().unwrap()));
+        assert_eq!(parsed.http, Some("127.0.0.1:8081".parse().unwrap()));
+
+        let mut child = std::process::Command::new("/usr/bin/env");
+        for (k, v) in proxy_env_pairs(parsed.socks.unwrap(), parsed.http) {
+            child.env(k, v);
+        }
+        let out = child.output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ALL_PROXY=socks5h://127.0.0.1:1081"));
+        assert!(stdout.contains("HTTPS_PROXY=http://127.0.0.1:8081"));
+    }
+
+    #[test]
+    fn phase_b_cli_parsers_validate_budgets_profiles_and_modes() {
+        assert_eq!(
+            crate::callshield::CallShieldMode::parse("ON"),
+            Some(crate::callshield::CallShieldMode::On)
+        );
+        assert_eq!(crate::callshield::CallShieldMode::parse("bogus"), None);
+
+        let parsed = parse_budget_set_args(&args(&[
+            "cellular",
+            "--daily-gb",
+            "1.5",
+            "--monthly-gb",
+            "20",
+            "--rollover",
+            "15",
+            "--warn",
+            "75",
+            "--pause-bulk",
+            "90",
+            "--hard-pause",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.key, "cellular");
+        assert_eq!(parsed.daily_limit_bytes, Some(1_610_612_736));
+        assert_eq!(parsed.monthly_limit_bytes, Some(20 * 1024 * 1024 * 1024));
+        assert_eq!(parsed.rollover_day, 15);
+        assert!(parsed.hard_pause_bulk);
+
+        assert!(parse_budget_set_args(&args(&["cellular"])).is_err());
+        assert!(
+            parse_budget_set_args(&args(&["cellular", "--rollover", "29", "--hard-pause"]))
+                .is_err()
+        );
+        assert!(crate::network::valid_preset("travel"));
+        assert!(!crate::network::valid_preset("invalid"));
+        assert!(crate::api::is_extension_origin(
+            "chrome-extension://abcdefghijklmnop"
+        ));
+        assert!(crate::api::is_extension_origin(
+            "moz-extension://1234-abcd-5678"
+        ));
+        assert!(crate::api::is_extension_origin(
+            "safari-web-extension://AABB-CCDD"
+        ));
+        assert!(!crate::api::is_extension_origin("https://evil.example"));
+        assert!(!crate::api::is_extension_origin(
+            "chrome-extension://id/path"
+        ));
+        assert!(!crate::api::is_extension_origin("chrome-extension://"));
     }
 }

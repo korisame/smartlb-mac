@@ -6,11 +6,12 @@ mod watch;
 
 use crate::{
     dns,
-    model::{Interface, LinkStatus, NetworkConfig},
+    model::{Interface, LinkStatus, NetworkConfig, bufferbloat_grade_for, rpm_for_rtt},
     platform,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use health::{Family, FamilyHealth, Phase};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::File,
@@ -18,7 +19,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -27,11 +28,131 @@ use tokio_util::sync::CancellationToken;
 use usage::Usage;
 
 const CAPACITY_TTL: Duration = Duration::from_secs(300);
+const BUFFERBLOAT_STALE: Duration = Duration::from_secs(300);
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(2);
 const RATE_BUCKET: Duration = Duration::from_millis(250);
 const EXPLORATION_INTERVAL: u64 = 16;
 const CONTROLLED_LOOPBACK: &str = "smartlb-controlled-loopback";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellularPolicy {
+    #[default]
+    Normal,
+    Standby,
+    BlockBulk,
+    CriticalOnly,
+}
+
+impl CellularPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Standby => "standby",
+            Self::BlockBulk => "block_bulk",
+            Self::CriticalOnly => "critical_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsidProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_shield_mode: Option<crate::callshield::CallShieldMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cellular_policy: Option<CellularPolicy>,
+}
+
+pub fn valid_preset(preset: &str) -> bool {
+    matches!(preset, "home" | "office" | "travel" | "roaming")
+}
+
+pub fn resolve_profile(
+    profile: &SsidProfile,
+) -> (
+    Option<&'static str>,
+    Option<crate::callshield::CallShieldMode>,
+    CellularPolicy,
+) {
+    let preset_defaults = match profile
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("home") => (
+            Some("balanced"),
+            Some(crate::callshield::CallShieldMode::Auto),
+            CellularPolicy::Standby,
+        ),
+        Some("office") => (
+            Some("latency"),
+            Some(crate::callshield::CallShieldMode::Auto),
+            CellularPolicy::Normal,
+        ),
+        Some("travel") => (
+            Some("balanced"),
+            Some(crate::callshield::CallShieldMode::Auto),
+            CellularPolicy::BlockBulk,
+        ),
+        Some("roaming") => (
+            Some("stability"),
+            Some(crate::callshield::CallShieldMode::Auto),
+            CellularPolicy::CriticalOnly,
+        ),
+        _ => (None, None, CellularPolicy::Normal),
+    };
+    let strategy = match profile
+        .strategy
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("balanced") => Some("balanced"),
+        Some("bandwidth") => Some("bandwidth"),
+        Some("latency") => Some("latency"),
+        Some("stability") => Some("stability"),
+        _ => preset_defaults.0,
+    };
+    let call_shield = profile.call_shield_mode.or(preset_defaults.1);
+    let cellular_policy = profile.cellular_policy.unwrap_or(preset_defaults.2);
+    (strategy, call_shield, cellular_policy)
+}
+
+pub fn validate_profiles(map: &BTreeMap<String, SsidProfile>) -> Result<(), String> {
+    if map.len() > 128 {
+        return Err("profiles exceed 128 entries".into());
+    }
+    for (ssid, profile) in map {
+        let key = ssid.trim();
+        if key.is_empty() || key.len() > 64 {
+            return Err(format!("profile key {ssid:?} must be 1..=64 characters"));
+        }
+        if key.chars().any(char::is_control) {
+            return Err(format!("profile key {ssid:?} contains control characters"));
+        }
+        if let Some(ref preset) = profile.preset {
+            let p = preset.trim().to_ascii_lowercase();
+            if !p.is_empty() && !valid_preset(&p) {
+                return Err(format!("profile {key:?}: invalid preset {preset:?}"));
+            }
+        }
+        if let Some(ref strategy) = profile.strategy {
+            let s = strategy.trim().to_ascii_lowercase();
+            if !s.is_empty() && !valid_strategy(&s) {
+                return Err(format!("profile {key:?}: invalid strategy {strategy:?}"));
+            }
+        }
+    }
+    Ok(())
+}
 // DNS caches are process-wide; epochs must also be unique across isolated
 // Network instances used by fixtures or an in-process engine restart.
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -160,6 +281,8 @@ pub struct Network {
     month_cache: Mutex<(Instant, String)>,
     usage_gen: AtomicU64,
     persisted_gen: AtomicU64,
+    budgets: OnceLock<Arc<crate::budgets::BudgetManager>>,
+    telemetry: OnceLock<Arc<crate::telemetry::Telemetry>>,
     // Hold the exclusive usage owner lock throughout this engine's lifetime.
     _usage_lock: File,
 }
@@ -275,6 +398,9 @@ struct State {
     automatic_sequence: [u64; 3],
     strategy: String,
     ssid: String,
+    cellular_policy: CellularPolicy,
+    profile_call_shield: Option<crate::callshield::CallShieldMode>,
+    active_profile_preset: Option<String>,
 }
 struct Link {
     iface: Interface,
@@ -288,6 +414,9 @@ struct Link {
     down: u64,
     up_metrics: DirectionMetrics,
     down_metrics: DirectionMetrics,
+    idle_rtt_samples: VecDeque<f64>,
+    loaded_rtt_samples: VecDeque<f64>,
+    loaded_rtt_at: Option<Instant>,
     automatic_credit: [f64; 3],
     last_automatic_pick: [u64; 3],
     automatic_sampled: [bool; 3],
@@ -319,6 +448,9 @@ impl Link {
             down: 0,
             up_metrics: DirectionMetrics::new(now),
             down_metrics: DirectionMetrics::new(now),
+            idle_rtt_samples: VecDeque::new(),
+            loaded_rtt_samples: VecDeque::new(),
+            loaded_rtt_at: None,
             automatic_credit: [0.0; 3],
             last_automatic_pick: [0; 3],
             automatic_sampled: [false; 3],
@@ -329,6 +461,73 @@ impl Link {
             standby: false,
             comparable_since: None,
         }
+    }
+    fn push_bounded(buf: &mut VecDeque<f64>, sample: f64) {
+        if sample.is_finite() && sample > 0.0 {
+            if buf.len() >= 20 {
+                buf.pop_front();
+            }
+            buf.push_back(sample);
+        }
+    }
+    fn median(buf: &VecDeque<f64>) -> Option<f64> {
+        if buf.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f64> = buf.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        Some(if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) * 0.5
+        })
+    }
+    fn record_idle_rtt(&mut self, rtt_ms: f64) {
+        Self::push_bounded(&mut self.idle_rtt_samples, rtt_ms);
+    }
+    fn record_loaded_rtt(&mut self, rtt_ms: f64, now: Instant) {
+        if rtt_ms.is_finite() && rtt_ms > 0.0 {
+            if self
+                .loaded_rtt_at
+                .is_some_and(|at| now.saturating_duration_since(at) > BUFFERBLOAT_STALE)
+            {
+                self.loaded_rtt_samples.clear();
+            }
+            Self::push_bounded(&mut self.loaded_rtt_samples, rtt_ms);
+            self.loaded_rtt_at = Some(now);
+        }
+    }
+    fn idle_rtt_ms(&self) -> f64 {
+        Self::median(&self.idle_rtt_samples).unwrap_or(0.0)
+    }
+    fn loaded_rtt_ms(&self, now: Instant) -> f64 {
+        if self
+            .loaded_rtt_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= BUFFERBLOAT_STALE)
+        {
+            Self::median(&self.loaded_rtt_samples).unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+    fn bufferbloat_stats(&self, now: Instant, fallback_rtt: f64) -> (f64, f64, f64, u32, String) {
+        let idle = self.idle_rtt_ms();
+        let loaded = self.loaded_rtt_ms(now);
+        let (bloat, grade, effective) = if idle > 0.0 && loaded > 0.0 {
+            let b = (loaded - idle).max(0.0);
+            (b, bufferbloat_grade_for(b).to_owned(), loaded)
+        } else {
+            let eff = if loaded > 0.0 {
+                loaded
+            } else if idle > 0.0 {
+                idle
+            } else {
+                fallback_rtt
+            };
+            (0.0, String::new(), eff)
+        };
+        (idle, loaded, bloat, rpm_for_rtt(effective), grade)
     }
     fn usable(&self, now: Instant) -> bool {
         self.v4.usable(now, self.fixture) || self.v6.usable(now, self.fixture)
@@ -528,6 +727,9 @@ impl Network {
                 automatic_sequence: [0; 3],
                 strategy: config.strategy.clone(),
                 ssid: String::new(),
+                cellular_policy: CellularPolicy::Normal,
+                profile_call_shield: None,
+                active_profile_preset: None,
             }),
             config,
             admission_changes: tokio::sync::watch::Sender::new(()),
@@ -538,6 +740,8 @@ impl Network {
             month_cache: Mutex::new((Instant::now(), initial_month)),
             usage_gen: AtomicU64::new(0),
             persisted_gen: AtomicU64::new(0),
+            budgets: OnceLock::new(),
+            telemetry: OnceLock::new(),
             _usage_lock: usage_lock,
         });
         if let Some(interfaces) = &network.config.fixed_interfaces {
@@ -665,6 +869,41 @@ impl Network {
     pub fn ssid(&self) -> String {
         self.lock().ssid.clone()
     }
+    pub fn cellular_policy(&self) -> CellularPolicy {
+        self.lock().cellular_policy
+    }
+    pub fn profile_call_shield_mode(&self) -> Option<crate::callshield::CallShieldMode> {
+        self.lock().profile_call_shield
+    }
+    pub fn active_profile_preset(&self) -> Option<String> {
+        self.lock().active_profile_preset.clone()
+    }
+    pub fn attach_budgets(&self, budgets: Arc<crate::budgets::BudgetManager>) {
+        let _ = self.budgets.set(budgets);
+    }
+    pub fn attach_telemetry(&self, stats: Arc<crate::telemetry::Telemetry>) {
+        let _ = self.telemetry.set(stats);
+    }
+    pub fn reload_configuration(&self) {
+        self.refresh_configuration();
+        let now = Instant::now();
+        let mut state = self.lock();
+        refresh_standby(&mut state, now);
+    }
+    pub fn has_usable_interface(&self) -> bool {
+        let now = Instant::now();
+        self.lock().links.values().any(|l| l.usable(now))
+    }
+    pub(crate) fn record_loaded_rtt(&self, iface: &Interface, rtt_ms: f64) {
+        if let Some(link) = self
+            .lock()
+            .links
+            .get_mut(&iface.name)
+            .filter(|l| l.iface.epoch == iface.epoch)
+        {
+            link.record_loaded_rtt(rtt_ms, Instant::now());
+        }
+    }
     fn cached_month(&self, max_age: Duration) -> String {
         let mut cache = self.month_cache.lock().unwrap_or_else(|p| p.into_inner());
         if cache.0.elapsed() < max_age && !cache.1.is_empty() {
@@ -676,6 +915,7 @@ impl Network {
     }
     pub(crate) fn has_unsaved_usage(&self) -> bool {
         self.usage_gen.load(Ordering::Acquire) > self.persisted_gen.load(Ordering::Acquire)
+            || self.budgets.get().is_some_and(|b| b.has_unsaved())
     }
     pub fn month(&self) -> String {
         let month = self.cached_month(Duration::from_secs(1));
@@ -699,6 +939,9 @@ impl Network {
         };
         usage.save(&self.config.config_dir)?;
         self.persisted_gen.fetch_max(snapshot_gen, Ordering::AcqRel);
+        if let Some(budgets) = self.budgets.get() {
+            budgets.persist()?;
+        }
         Ok(())
     }
     fn refresh(&self, interfaces: Vec<Interface>) {
@@ -747,11 +990,13 @@ impl Network {
                 false
             }
         });
+        let prev_ssid = state.ssid.clone();
         state.ssid = state
             .links
             .values()
             .find_map(|l| ssid_from_signature(&l.iface.network))
             .unwrap_or_default();
+        let ssid_changed = prev_ssid != state.ssid;
         refresh_standby(&mut state, now);
         let live: HashSet<_> = state
             .links
@@ -765,6 +1010,9 @@ impl Network {
                 .map(|link| link.iface.epoch)
                 .collect::<Vec<_>>();
         drop(state);
+        if ssid_changed {
+            self.reload_configuration();
+        }
         if changed {
             self.admission_changes.send_replace(());
         }
@@ -781,14 +1029,29 @@ impl Network {
             .ok()
             .and_then(|b| serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&b).ok());
         let mut state = self.lock();
-        state.strategy = profiles
+        let matched_profile = profiles
             .as_ref()
             .and_then(|all| all.get(&state.ssid))
-            .and_then(|profile| profile.get("strategy"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|strategy| valid_strategy(strategy))
-            .unwrap_or(&self.config.strategy)
-            .to_owned();
+            .and_then(|raw| serde_json::from_value::<SsidProfile>(raw.clone()).ok());
+        if let Some(profile) = matched_profile {
+            let (resolved_strategy, call_shield, cellular_policy) = resolve_profile(&profile);
+            state.strategy = resolved_strategy
+                .unwrap_or(&self.config.strategy)
+                .to_owned();
+            state.cellular_policy = cellular_policy;
+            state.profile_call_shield = call_shield;
+            state.active_profile_preset = profile
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .filter(|p| !p.is_empty() && valid_preset(p));
+        } else {
+            state.strategy = self.config.strategy.clone();
+            state.cellular_policy = CellularPolicy::Normal;
+            state.profile_call_shield = None;
+            state.active_profile_preset = None;
+        }
     }
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
         let changed = Arc::new(tokio::sync::Notify::new());
@@ -979,14 +1242,22 @@ impl Network {
             .values()
             .any(|other| other.iface.name != iface.name && other.usable(now));
         let mut became_usable = false;
+        let mut became_quarantined = false;
         if let Some(link) = state
             .links
             .get_mut(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
         {
             let was_usable = link.usable(now);
+            let was_quarantined = !was_usable
+                && (link.v4.phase == Phase::Quarantined || link.v6.phase == Phase::Quarantined);
+            let down_p = link.down_metrics.pressure(now);
+            let up_p = link.up_metrics.pressure(now);
+            let throughput =
+                link.down_metrics.current_mbps(now) + link.up_metrics.current_mbps(now);
             let h = link.family_mut(family);
-            if h.accepts_round(round, total) {
+            let accepted = h.accepts_round(round, total);
+            if accepted {
                 // This field describes the latest accepted independent round,
                 // not a historical failure that survived later fresh proofs.
                 // Duplicate/old/empty rounds cannot erase current diagnostics.
@@ -996,7 +1267,18 @@ impl Network {
             if no_alternative {
                 h.protect_last_path(now);
             }
-            became_usable = !was_usable && link.usable(now);
+            if accepted && successes > 0 && latency.is_finite() && latency > 0.0 {
+                if down_p.max(up_p) >= 0.25 || throughput >= 1.0 {
+                    link.record_loaded_rtt(latency, now);
+                } else {
+                    link.record_idle_rtt(latency);
+                }
+            }
+            let now_usable = link.usable(now);
+            let now_quarantined = !now_usable
+                && (link.v4.phase == Phase::Quarantined || link.v6.phase == Phase::Quarantined);
+            became_usable = !was_usable && now_usable;
+            became_quarantined = !was_quarantined && now_quarantined;
             if became_usable {
                 link.automatic_sampled = [false; 3];
                 link.bulk_sampled = false;
@@ -1006,6 +1288,24 @@ impl Network {
         drop(state);
         if became_usable {
             self.admission_changes.send_replace(());
+        }
+        if let Some(stats) = self.telemetry.get() {
+            if became_usable {
+                stats.record_event(
+                    "admitted",
+                    Some(&iface.name),
+                    "authenticated_proof_admitted",
+                    None,
+                );
+            }
+            if became_quarantined {
+                stats.record_event(
+                    "quarantined",
+                    Some(&iface.name),
+                    "proof_rounds_failed",
+                    None,
+                );
+            }
         }
     }
     async fn probe_round(self: &Arc<Self>, iface: &Interface, family: Family) -> ProbeOutcome {
@@ -1445,6 +1745,28 @@ impl Network {
         self.acquire_inner(strategy, bulk, excluded, None, false)
     }
 
+    pub fn acquire_named(self: &Arc<Self>, name: &str, bulk: bool) -> Option<PathLease> {
+        let now = Instant::now();
+        let mut state = self.lock();
+        refresh_standby(&mut state, now);
+        let link = state.links.get_mut(name)?;
+        if !link.usable(now) {
+            return None;
+        }
+        link.active += 1;
+        if bulk {
+            link.bulk_active += 1;
+            link.bulk_sampled = true;
+        }
+        link.connections += 1;
+        Some(PathLease {
+            iface: link.iface.clone(),
+            owner: Arc::downgrade(self),
+            bulk,
+            early_bulk_probe: false,
+        })
+    }
+
     /// Range workers can make one bounded early sample of a recovered,
     /// unknown-capacity path while another bulk path is saturated. Callers
     /// must keep such samples small and bound their duration.
@@ -1782,7 +2104,7 @@ impl Network {
         }
         let now = Instant::now();
         let month = self.cached_month(Duration::from_secs(30));
-        {
+        let budget_ctx = {
             let mut state = self.lock();
             state.usage.roll(&month);
             // Count bytes from a previous interface epoch in total usage only.
@@ -1799,8 +2121,14 @@ impl Network {
                 link.up_metrics.record(up, now);
                 link.down_metrics.record(down, now);
             }
-        }
+            (!probe).then(|| (state.ssid.clone(), state.cellular_policy))
+        };
         self.usage_gen.fetch_add(1, Ordering::Release);
+        if let Some((ssid, policy)) = budget_ctx
+            && let Some(budgets) = self.budgets.get()
+        {
+            budgets.record_bytes(iface, &ssid, policy, total);
+        }
     }
     pub fn record_capacity(&self, iface: &Interface, bytes: u64, elapsed: Duration) {
         if bytes == 0 || elapsed.is_zero() {
@@ -1958,6 +2286,8 @@ impl Network {
                 } else {
                     h.reason.clone()
                 };
+                let (idle_rtt_ms, loaded_rtt_ms, bufferbloat_ms, rpm, bufferbloat_grade) =
+                    link.bufferbloat_stats(now, h.rtt());
                 LinkStatus {
                     iface: link.iface.clone(),
                     health: if stale {
@@ -2010,6 +2340,11 @@ impl Network {
                     ipv6_proof_age_ms: age(link.v6.last_proof, now),
                     ipv4_probe_error: link.v4.last_probe_error.clone(),
                     ipv6_probe_error: link.v6.last_probe_error.clone(),
+                    idle_rtt_ms,
+                    loaded_rtt_ms,
+                    bufferbloat_ms,
+                    rpm,
+                    bufferbloat_grade,
                 }
             })
             .collect()
@@ -2084,11 +2419,20 @@ fn direction_weight(link: &Link, strategy: &str, direction: FlowDirection, now: 
     let h = link.best_health(now);
     let capacity = link.direction_capacity(direction, now).clamp(0.1, 10000.0);
     let latency = h.rtt().max(5.0);
+    let current_pressure = link
+        .pressure(FlowDirection::Download, now)
+        .max(link.pressure(FlowDirection::Upload, now));
+    let (_, _, bloat, _, _) = link.bufferbloat_stats(now, latency);
+    let interactive_latency = if current_pressure >= 0.35 && bloat >= 80.0 {
+        latency + bloat
+    } else {
+        latency
+    };
     let reliability = (1.0 - h.loss()).max(0.05);
     (match strategy {
         "bandwidth" => capacity,
-        "latency" => 1000.0 / latency,
-        "stability" => 1000.0 / (latency + h.jitter() * 2.0 + h.loss() * 1000.0),
+        "latency" => 1000.0 / interactive_latency,
+        "stability" => 1000.0 / (interactive_latency + h.jitter() * 2.0 + h.loss() * 1000.0),
         _ => capacity.sqrt() * (50.0 / latency).sqrt(),
     }) * reliability
 }
@@ -2175,6 +2519,19 @@ fn refresh_standby(state: &mut State, now: Instant) {
             let since = link.comparable_since.get_or_insert(now);
             if now.saturating_duration_since(*since) >= Duration::from_secs(5) {
                 link.standby = false;
+                link.comparable_since = None;
+            }
+        }
+    }
+    if state.cellular_policy == CellularPolicy::Standby
+        && state
+            .links
+            .values()
+            .any(|l| l.usable(now) && !l.iface.cellular)
+    {
+        for link in state.links.values_mut() {
+            if link.iface.cellular && link.usable(now) {
+                link.standby = true;
                 link.comparable_since = None;
             }
         }
@@ -4918,12 +5275,8 @@ mod tests {
         assert_eq!(outcome.error, "timeout+tls");
 
         let recover_on_second = [TargetOutcome::Err("dns"), TargetOutcome::Ok(42.5)];
-        let outcome = run_staggered_probe_round(
-            &recover_on_second,
-            Duration::from_secs(60),
-            run_spec,
-        )
-        .await;
+        let outcome =
+            run_staggered_probe_round(&recover_on_second, Duration::from_secs(60), run_spec).await;
         assert_eq!(outcome.successes, 1);
         assert_eq!(outcome.total, 1);
         assert_eq!(outcome.latency, 42.5);
@@ -4962,5 +5315,126 @@ mod tests {
         assert_eq!(v6.last_round, round);
         assert_eq!(v6.last_probe_error, "panic");
         assert!(v6.next_probe > before);
+    }
+
+    #[test]
+    fn bufferbloat_tracking_grades_staleness_and_interactive_penalty() {
+        let i1 = iface("a");
+        let mut i2 = iface("b");
+        i2.index = 2;
+        let (_dir, n) = fixture(vec![i1, i2]);
+        n.set_fixture_admitted("a", true);
+        n.set_fixture_admitted("b", true);
+        let live_i1 = n.interfaces().into_iter().find(|i| i.name == "a").unwrap();
+        let live_i2 = n.interfaces().into_iter().find(|i| i.name == "b").unwrap();
+
+        let now = Instant::now();
+        // Train idle RTT ~20ms on both, then simulate load + 180ms loaded RTT on "a".
+        for r in 1..=3 {
+            n.observe(&live_i1, Family::V4, r, ProbeOutcome::success(20.0), now);
+            n.observe(&live_i2, Family::V4, r, ProbeOutcome::success(25.0), now);
+        }
+        n.set_fixture_capacities_for_test("a", 10.0, 10.0);
+        n.add_bytes(&live_i1, 0, 2_000_000); // push current_mbps >= 1 Mbps & pressure >= 0.35
+        n.observe(&live_i1, Family::V4, 4, ProbeOutcome::success(180.0), now);
+
+        let snaps = n.snapshot();
+        let link_a = snaps.iter().find(|l| l.iface.name == "a").unwrap();
+        assert_eq!(link_a.idle_rtt_ms, 20.0);
+        assert_eq!(link_a.loaded_rtt_ms, 180.0);
+        assert_eq!(link_a.bufferbloat_ms, 160.0);
+        assert_eq!(link_a.bufferbloat_grade, "C");
+        assert_eq!(link_a.rpm, rpm_for_rtt(180.0));
+
+        // Interactive latency/stability strategy should favor quiet "b" over loaded bloated "a",
+        // while "bandwidth" remains unaffected by loaded latency penalty.
+        {
+            let state = n.lock();
+            let la = &state.links["a"];
+            let lb = &state.links["b"];
+            assert!(
+                direction_weight(la, "latency", FlowDirection::Download, now)
+                    < direction_weight(lb, "latency", FlowDirection::Download, now)
+            );
+            assert!(
+                direction_weight(la, "stability", FlowDirection::Download, now)
+                    < direction_weight(lb, "stability", FlowDirection::Download, now)
+            );
+            assert!(
+                direction_weight(la, "bandwidth", FlowDirection::Download, now)
+                    > direction_weight(lb, "bandwidth", FlowDirection::Download, now)
+            );
+        }
+
+        // Loaded samples older than 300s expire cleanly.
+        {
+            let mut state = n.lock();
+            let future = now + Duration::from_secs(305);
+            let (_, loaded, bloat, _, grade) = state.links["a"].bufferbloat_stats(future, 20.0);
+            assert_eq!(loaded, 0.0);
+            assert_eq!(bloat, 0.0);
+            assert!(grade.is_empty());
+            let _ = &mut state;
+        }
+        assert_eq!(bufferbloat_grade_for(2.0), "A+");
+        assert_eq!(bufferbloat_grade_for(25.0), "A");
+        assert_eq!(bufferbloat_grade_for(50.0), "B");
+        assert_eq!(bufferbloat_grade_for(120.0), "C");
+        assert_eq!(bufferbloat_grade_for(250.0), "D");
+        assert_eq!(bufferbloat_grade_for(500.0), "F");
+    }
+
+    #[test]
+    fn ssid_profiles_preserve_legacy_strategy_and_apply_presets_and_standby() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("profiles.json"),
+            r#"{"LegacyWifi":{"strategy":"bandwidth"},"CoffeeRoam":{"preset":"travel"}}"#,
+        )
+        .unwrap();
+        let mut wifi = iface("en0");
+        // Non-loopback IP prevents fixture mode from overwriting `network` with CONTROLLED_LOOPBACK.
+        wifi.ipv4 = "198.51.100.2".into();
+        wifi.ipv6 = vec![];
+        wifi.network = "SSID : LegacyWifi".into();
+        let mut cell = iface("en7");
+        cell.index = 2;
+        cell.cellular = true;
+
+        let mut cfg = NetworkConfig::new(dir.path().into());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![wifi.clone(), cell.clone()]);
+        let n = Network::new(cfg).unwrap();
+        assert_eq!(n.ssid(), "LegacyWifi");
+        assert_eq!(n.strategy(), "bandwidth");
+        assert_eq!(n.cellular_policy(), CellularPolicy::Normal);
+
+        wifi.network = "SSID : CoffeeRoam".into();
+        n.replace_interfaces_for_test(vec![wifi.clone(), cell.clone()]);
+        assert_eq!(n.ssid(), "CoffeeRoam");
+        assert_eq!(n.active_profile_preset().as_deref(), Some("travel"));
+        assert_eq!(n.cellular_policy(), CellularPolicy::BlockBulk);
+
+        // Home preset sets CellularPolicy::Standby so usable cellular goes standby when Wi-Fi is usable.
+        std::fs::write(
+            dir.path().join("profiles.json"),
+            r#"{"HomeWifi":{"preset":"home"}}"#,
+        )
+        .unwrap();
+        wifi.network = "SSID : HomeWifi".into();
+        n.replace_interfaces_for_test(vec![wifi, cell]);
+        {
+            let now = Instant::now();
+            let mut state = n.lock();
+            if let Some(link) = state.links.get_mut("en0") {
+                link.v4.admitted = true;
+                link.v4.phase = Phase::Active;
+                link.v4.last_proof = Some(now);
+            }
+        }
+        n.set_fixture_admitted("en7", true);
+        let snaps = n.snapshot();
+        let en7 = snaps.iter().find(|l| l.iface.name == "en7").unwrap();
+        assert!(en7.standby);
     }
 }

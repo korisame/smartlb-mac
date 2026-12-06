@@ -1,10 +1,13 @@
 use clap::Parser;
 use smartlb::{
     api::{self, ApiState},
+    budgets::BudgetManager,
+    callshield::CallShield,
     download::DownloadManager,
     model::{Interface, NetworkConfig},
     network::Network,
     proxy::{self, ProxyConfig},
+    speedtest::SpeedtestManager,
     telemetry::Telemetry,
 };
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -15,6 +18,10 @@ use tokio_util::sync::CancellationToken;
 struct Args {
     #[arg(long, default_value = "127.0.0.1:1080")]
     socks: SocketAddr,
+    #[arg(long)]
+    http_proxy: Option<SocketAddr>,
+    #[arg(long)]
+    no_http_proxy: bool,
     #[arg(long, default_value = "127.0.0.1:8473")]
     status: SocketAddr,
     #[arg(long, default_value = "balanced")]
@@ -107,6 +114,7 @@ fn shutdown_runtime(runtime: tokio::runtime::Runtime) {
 }
 
 fn main() {
+    let _stderr_guard = smartlb::control::logfile::install_stderr_rotation_from_env();
     prepare_file_descriptor_limit();
     let result = build_runtime().and_then(|runtime| {
         let result = runtime.block_on(run());
@@ -121,14 +129,17 @@ fn main() {
 
 async fn run() -> io::Result<()> {
     let arguments = std::env::args().map(|arg| {
-        if ["-print", "-socks", "-status", "-strategy"].contains(&arg.as_str()) {
+        if ["-print", "-socks", "-http-proxy", "-status", "-strategy"].contains(&arg.as_str()) {
             format!("-{arg}")
         } else {
             arg
         }
     });
     let args = Args::parse_from(arguments);
-    if !args.socks.ip().is_loopback() || !args.status.ip().is_loopback() {
+    if !args.socks.ip().is_loopback()
+        || !args.status.ip().is_loopback()
+        || args.http_proxy.is_some_and(|a| !a.ip().is_loopback())
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "listeners must bind loopback",
@@ -168,27 +179,84 @@ async fn run() -> io::Result<()> {
         config.fixed_interfaces = Some(interfaces);
     }
     let network = Network::new(config)?;
-    let downloads = DownloadManager::new(network.clone());
     let stats = Telemetry::new();
+    let budgets = BudgetManager::load(config_dir.clone(), Some(stats.clone()));
+    network.attach_telemetry(stats.clone());
+    network.attach_budgets(budgets.clone());
+    let call_shield = CallShield::new(config_dir.clone(), network.clone(), Some(stats.clone()));
+    let downloads = DownloadManager::new(network.clone());
+    downloads.attach_policies(call_shield.clone(), budgets.clone());
+    let speedtest = SpeedtestManager::new(network.clone());
     let token = Arc::new(api::load_token(&config_dir)?);
+    let cancel = CancellationToken::new();
+    let socks_listener = tokio::net::TcpListener::bind(args.socks).await?;
+    let socks_bound = socks_listener.local_addr()?;
+    let http_listener = if args.no_http_proxy {
+        None
+    } else if let Some(explicit) = args.http_proxy {
+        Some(tokio::net::TcpListener::bind(explicit).await?)
+    } else if args.socks.port() == 0 || (args.allow_loopback_tests && args.socks.port() != 1080) {
+        Some(tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?)
+    } else {
+        let default_http: SocketAddr = ([127, 0, 0, 1], 8080).into();
+        match tokio::net::TcpListener::bind(default_http).await {
+            Ok(listener) => Some(listener),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                eprintln!(
+                    "smartlbd-rust ev=http_proxy_bind_skipped addr={default_http} reason=addr_in_use"
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    let http_bound = match http_listener.as_ref() {
+        Some(listener) => Some(listener.local_addr()?),
+        None => None,
+    };
     let state = ApiState {
         network: network.clone(),
         downloads: downloads.clone(),
         stats: stats.clone(),
         token,
         config_dir: config_dir.clone(),
+        socks_addr: Some(socks_bound),
+        http_proxy_addr: http_bound,
+        call_shield: Some(call_shield.clone()),
+        budgets: Some(budgets.clone()),
+        speedtest: Some(speedtest.clone()),
     };
-    let cancel = CancellationToken::new();
     let mut health_task = tokio::spawn(network.clone().run(cancel.child_token()));
-    let mut proxy_task = tokio::spawn(proxy::serve(
+    let call_shield_task = tokio::spawn(call_shield.clone().run(cancel.child_token()));
+    let mut proxy_task = tokio::spawn(proxy::serve_socks_listener(
+        socks_listener,
         ProxyConfig {
-            bind: args.socks,
+            bind: socks_bound,
             network: network.clone(),
             config_dir: config_dir.clone(),
-            stats,
+            stats: stats.clone(),
+            call_shield: Some(call_shield.clone()),
+            budgets: Some(budgets.clone()),
         },
         cancel.child_token(),
     ));
+    let mut http_proxy_task = http_listener.map(|listener| {
+        let bind = listener
+            .local_addr()
+            .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080)));
+        tokio::spawn(proxy::serve_http_connect_listener(
+            listener,
+            ProxyConfig {
+                bind,
+                network: network.clone(),
+                config_dir: config_dir.clone(),
+                stats,
+                call_shield: Some(call_shield),
+                budgets: Some(budgets),
+            },
+            cancel.child_token(),
+        ))
+    });
     let mut api_task = tokio::spawn(api::serve(args.status, state, cancel.child_token()));
     const SUPERVISOR_HEALTHY_UPTIME: Duration = Duration::from_secs(30);
     const MAX_RAPID_SUPERVISOR_EXITS: u32 = 3;
@@ -203,17 +271,19 @@ async fn run() -> io::Result<()> {
         supervisor_started = Some(std::time::Instant::now());
     }
     eprintln!(
-        "{} smartlbd-rust ev=start pid={} version={} socks={} status={}",
+        "{} smartlbd-rust ev=start pid={} version={} socks={} http_proxy={} status={}",
         chrono::Local::now().to_rfc3339(),
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
-        args.socks,
+        socks_bound,
+        http_bound.map_or_else(|| "off".to_string(), |a| a.to_string()),
         args.status
     );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let outcome = loop {
         tokio::select! {
             result=&mut proxy_task => break task_result("SOCKS",result),
+            result=async { match http_proxy_task.as_mut() { Some(t)=>t.await, None=>std::future::pending().await } } => break task_result("HTTP_PROXY",result),
             result=&mut api_task => break task_result("API",result),
             result=&mut health_task => break match result {Ok(())=>Err(io::Error::other("health engine stopped")),Err(e)=>Err(io::Error::other(e))},
             result=async { match supervisor.as_mut() { Some(child)=>child.wait().await, None=>std::future::pending().await } } => {
@@ -274,14 +344,13 @@ async fn run() -> io::Result<()> {
         }
     };
     downloads.close_and_cancel_all();
+    speedtest.cancel();
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if downloads
-                .list()
-                .iter()
-                .all(|job| ["completed", "cancelled", "failed"].contains(&job.state.as_str()))
-            {
+            if downloads.list().iter().all(|job| {
+                ["completed", "cancelled", "failed", "paused"].contains(&job.state.as_str())
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -304,8 +373,12 @@ async fn run() -> io::Result<()> {
     // Bound task shutdown. An admitted half-closed flow must not stall exit forever.
     tokio::time::sleep(Duration::from_millis(100)).await;
     proxy_task.abort();
+    if let Some(task) = http_proxy_task {
+        task.abort();
+    }
     api_task.abort();
     health_task.abort();
+    call_shield_task.abort();
     eprintln!(
         "{} smartlbd-rust ev=stop",
         chrono::Local::now().to_rfc3339()

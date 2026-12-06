@@ -100,6 +100,7 @@ async fn repeated_content_encoding_cannot_hide_an_encoded_representation() {
             streams: 2,
             sha256: None,
             expected_representation: None,
+            resumable: false,
         })
         .await
         .unwrap();

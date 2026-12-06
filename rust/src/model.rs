@@ -24,6 +24,31 @@ pub struct Interface {
     pub cellular: bool,
 }
 
+/// Map measured bufferbloat delta in ms to a letter grade.
+pub fn bufferbloat_grade_for(bloat_ms: f64) -> &'static str {
+    if !bloat_ms.is_finite() || bloat_ms < 5.0 {
+        "A+"
+    } else if bloat_ms < 30.0 {
+        "A"
+    } else if bloat_ms < 60.0 {
+        "B"
+    } else if bloat_ms < 200.0 {
+        "C"
+    } else if bloat_ms < 400.0 {
+        "D"
+    } else {
+        "F"
+    }
+}
+
+/// Convert round-trip latency in ms into responsiveness (round-trips per minute).
+pub fn rpm_for_rtt(rtt_ms: f64) -> u32 {
+    if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        return 0;
+    }
+    (60_000.0 / rtt_ms.max(5.0)).round().clamp(1.0, 12_000.0) as u32
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkStatus {
     #[serde(flatten)]
@@ -83,6 +108,16 @@ pub struct LinkStatus {
     pub ipv4_probe_error: String,
     #[serde(default)]
     pub ipv6_probe_error: String,
+    #[serde(default)]
+    pub idle_rtt_ms: f64,
+    #[serde(default)]
+    pub loaded_rtt_ms: f64,
+    #[serde(default)]
+    pub bufferbloat_ms: f64,
+    #[serde(default)]
+    pub rpm: u32,
+    #[serde(default)]
+    pub bufferbloat_grade: String,
 }
 
 #[derive(Debug, Clone)]

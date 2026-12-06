@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmartLB Connect</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon32.png" alt="SmartLB" width="22" height="22" class="brand-icon">
+        <div>
+          <div class="brand-title">SmartLB <span id="daemon-version" class="version">v5</span></div>
+          <div id="daemon-subtitle" class="subtitle">Checking local daemon...</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="daemon-pill" class="pill pill-muted">Offline</span>
+        <button id="btn-refresh" class="icon-btn" title="Refresh status" type="button">Sync</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <section class="card">
+      <div class="card-row">
+        <div>
+          <div class="label">Call Shield</div>
+          <div id="cs-detail" class="muted">Protects video calls cleanly</div>
+        </div>
+        <div class="segmented" role="group" aria-label="Call Shield mode">
+          <button type="button" class="seg-btn" data-cs-mode="auto">Auto</button>
+          <button type="button" class="seg-btn" data-cs-mode="on">On</button>
+          <button type="button" class="seg-btn" data-cs-mode="off">Off</button>
+        </div>
+      </div>
+      <div class="card-row stats-row">
+        <div>
+          <span id="stat-recovered" class="stat-num">0</span>
+          <span class="muted">recovered today</span>
+        </div>
+        <div>
+          <span id="stat-hedged" class="stat-num">0</span>
+          <span class="muted">hedge wins</span>
+        </div>
+        <button id="btn-speedtest" class="btn-secondary" type="button">Speedtest</button>
+      </div>
+      <div id="speedtest-bar" class="speedtest-summary hidden"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="label">Active Links</span>
+        <span id="profile-chip" class="muted"></span>
+      </div>
+      <div id="links-list" class="links-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="label">Accelerated Download</span>
+        <button id="btn-toggle-dl-opts" class="link-btn" type="button">Options</button>
+      </div>
+      <form id="dl-form" class="dl-form">
+        <div class="input-row">
+          <input id="dl-url" type="url" placeholder="https://example.com/archive.iso" required>
+          <button id="btn-send-dl" class="btn-primary" type="submit">Go</button>
+        </div>
+        <div id="dl-extra" class="dl-extra hidden">
+          <input id="dl-dir" type="text" placeholder="Save folder (e.g. /Users/you/Downloads)">
+          <input id="dl-sha" type="text" placeholder="Optional SHA-256 (64 hex chars)">
+        </div>
+      </form>
+      <div id="jobs-list" class="jobs-list"></div>
+    </section>
+
+    <section class="card">
+      <button id="btn-toggle-settings" class="settings-toggle" type="button">
+        <span>Pairing &amp; Browser Settings</span>
+        <span id="settings-chevron">+</span>
+      </button>
+      <div id="settings-panel" class="settings-panel hidden">
+        <div class="field">
+          <label for="ext-origin">1. Allow extension origin in terminal</label>
+          <div class="copy-row">
+            <input id="ext-origin" type="text" readonly>
+            <button id="btn-copy-allow" class="btn-secondary" type="button">Copy cmd</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="set-token">2. Paste ~/.config/smartlb/api-token</label>
+          <input id="set-token" type="password" placeholder="Bearer token from ~/.config/smartlb/api-token">
+        </div>
+        <div class="field">
+          <label for="set-api-base">Loopback API URL</label>
+          <input id="set-api-base" type="text" value="http://127.0.0.1:8473">
+        </div>
+        <div class="field">
+          <label for="set-dl-dir">Default download folder</label>
+          <input id="set-dl-dir" type="text" placeholder="/Users/you/Downloads">
+        </div>
+        <div class="field inline-field">
+          <label class="checkbox-label">
+            <input id="set-auto-intercept" type="checkbox">
+            <span>Auto-intercept downloads >=</span>
+          </label>
+          <input id="set-min-mb" class="num-input" type="number" min="1" max="4096" value="25">
+          <span class="muted">MiB</span>
+        </div>
+        <div class="settings-actions">
+          <span id="settings-status" class="muted"></span>
+          <button id="btn-save-settings" class="btn-primary" type="button">Save</button>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

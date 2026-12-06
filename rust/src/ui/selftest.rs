@@ -1077,73 +1077,141 @@ fn forms() -> Result<(), String> {
     Ok(())
 }
 fn sample_snapshot() -> Snapshot {
-    let status: Status = serde_json::from_value(json!({
-        "version": "4.1.2",
+    let mut status: Status = serde_json::from_value(json!({
+        "version": "5.0.0",
         "strategy": "adaptive",
         "rtt_metric": "https_data_transfer",
-        "route_protection": { "enabled": true, "active": true },
-        "telemetry": {
+        "socks_proxy": "127.0.0.1:1080",
+        "http_proxy": "127.0.0.1:8080",
+        "ssid": "Studio-WiFi",
+        "active_profile_preset": "office",
+        "cellular_policy": "normal",
+        "recovered_today": 4,
+        "hedge_wins_today": 7,
+        "ifaces": [],
+        "route_protection": { "enabled": true, "active": true }
+    }))
+    .unwrap();
+    status.call_shield = Some(
+        serde_json::from_value(json!({
+            "mode": "auto",
+            "effective_mode": "auto",
+            "active": true,
+            "reasons": ["app:zoom.us"],
+            "detected_apps": ["zoom.us"],
+            "mic_active": true,
+            "preferred_iface": "en0"
+        }))
+        .unwrap(),
+    );
+    status.budgets = Some(
+        serde_json::from_value(json!({
+            "day": "2026-12-06",
+            "interfaces": {
+                "en7": {
+                    "matched_key": "cellular",
+                    "stage": "ok",
+                    "hard_pause_bulk": false,
+                    "daily_used_bytes": 1288490188,
+                    "daily_limit_bytes": 3221225472u64,
+                    "daily_pct": 40.0
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    status.telemetry = Some(
+        serde_json::from_value(json!({
             "started_at": chrono::Utc::now().checked_sub_signed(chrono::Duration::minutes(21)).unwrap().to_rfc3339(),
             "window_seconds": 60,
             "attempts": 128,
             "successes": 125,
             "failures": 3,
-            "recovered": 2,
-            "hedge_wins": 0,
+            "recovered": 4,
+            "hedge_wins": 7,
             "cancelled": 0,
-            "blocked": 0,
-            "last_recovery_ms": 120
+            "blocked": 1,
+            "last_recovery_ms": 120,
+            "top_apps": [
+                {"app": "curl", "up_bytes": 4194304, "down_bytes": 524288000, "total_bytes": 528482304, "cellular_bytes": 83886080, "connections": 14, "blocked": 0},
+                {"app": "Docker", "up_bytes": 16777216, "down_bytes": 314572800, "total_bytes": 331350016, "cellular_bytes": 0, "connections": 9, "blocked": 1},
+                {"app": "Dropbox", "up_bytes": 94371840, "down_bytes": 125829120, "total_bytes": 220200960, "cellular_bytes": 41943040, "connections": 6, "blocked": 0}
+            ]
+        }))
+        .unwrap(),
+    );
+    status.ifaces = serde_json::from_value(json!([
+        {
+            "name": "en0",
+            "index": 4,
+            "hardware_port": "Wi-Fi",
+            "ipv4": "",
+            "rtt_ms": 24,
+            "idle_rtt_ms": 22,
+            "loaded_rtt_ms": 28,
+            "bufferbloat_ms": 6,
+            "rpm": 1840,
+            "bufferbloat_grade": "A+",
+            "jitter_ms": 2.1,
+            "loss": 0,
+            "samples": 5,
+            "health": "active",
+            "down_mbps": 95.2,
+            "up_mbps": 21.8,
+            "active_flows": 14,
+            "cellular": false,
+            "up_bytes": 62914560,
+            "down_bytes": 838860800,
+            "bytes_share_pct": 66,
+            "proof_age_ms": 1000,
+            "up_bw_mbps": 25,
+            "down_bw_mbps": 110,
+            "up_bandwidth_known": true,
+            "down_bandwidth_known": true,
+            "automatic_eligible": true
         },
-        "ifaces": [
-            {
-                "name": "en0",
-                "index": 4,
-                "hardware_port": "Wi-Fi",
-                "ipv4": "",
-                "rtt_ms": 24,
-                "jitter_ms": 2.1,
-                "loss": 0,
-                "samples": 5,
-                "health": "active",
-                "down_mbps": 95.2,
-                "up_mbps": 21.8,
-                "active_flows": 14,
-                "cellular": false,
-                "up_bytes": 62914560,
-                "down_bytes": 838860800,
-                "bytes_share_pct": 66,
-                "proof_age_ms": 1000,
-                "up_bw_mbps": 25,
-                "down_bw_mbps": 110,
-                "up_bandwidth_known": true,
-                "down_bandwidth_known": true,
-                "automatic_eligible": true
-            },
-            {
-                "name": "en7",
-                "index": 7,
-                "hardware_port": "iPhone USB",
-                "ipv4": "",
-                "rtt_ms": 75,
-                "jitter_ms": 6.4,
-                "loss": 0,
-                "samples": 5,
-                "health": "active",
-                "standby": true,
-                "down_mbps": 47.6,
-                "up_mbps": 12.4,
-                "active_flows": 8,
-                "cellular": true,
-                "up_bytes": 41943040,
-                "down_bytes": 419430400,
-                "bytes_share_pct": 34,
-                "proof_age_ms": 2000,
-                "up_bw_mbps": 12.5,
-                "down_bw_mbps": 65,
-                "up_bandwidth_known": false,
-                "down_bandwidth_known": true,
-                "automatic_eligible": true
-            }
+        {
+            "name": "en7",
+            "index": 7,
+            "hardware_port": "iPhone USB",
+            "ipv4": "",
+            "rtt_ms": 75,
+            "idle_rtt_ms": 58,
+            "loaded_rtt_ms": 82,
+            "bufferbloat_ms": 24,
+            "rpm": 920,
+            "bufferbloat_grade": "B",
+            "jitter_ms": 6.4,
+            "loss": 0,
+            "samples": 5,
+            "health": "active",
+            "standby": true,
+            "down_mbps": 47.6,
+            "up_mbps": 12.4,
+            "active_flows": 8,
+            "cellular": true,
+            "up_bytes": 41943040,
+            "down_bytes": 419430400,
+            "bytes_share_pct": 34,
+            "proof_age_ms": 2000,
+            "up_bw_mbps": 12.5,
+            "down_bw_mbps": 65,
+            "up_bandwidth_known": false,
+            "down_bandwidth_known": true,
+            "automatic_eligible": true
+        }
+    ]))
+    .unwrap();
+    let speedtest: SpeedtestView = serde_json::from_value(json!({
+        "state": "completed",
+        "stage": "done",
+        "sum_single_mbps": 138.0,
+        "aggregate_mbps": 148.6,
+        "speedup_factor": 1.08,
+        "markdown_card": "### SmartLB Aggregate Speedtest\n- Combined: 148.6 Mbps (1.08x)",
+        "links": [
+            {"iface": "en0", "label": "Wi-Fi", "cellular": false, "single_mbps": 92.4, "aggregate_mbps": 98.1, "idle_rtt_ms": 22.0, "loaded_rtt_ms": 28.0, "rpm": 1840, "bufferbloat_grade": "A+"},
+            {"iface": "en7", "label": "iPhone USB", "cellular": true, "single_mbps": 45.6, "aggregate_mbps": 50.5, "idle_rtt_ms": 58.0, "loaded_rtt_ms": 82.0, "rpm": 920, "bufferbloat_grade": "B"}
         ]
     }))
     .unwrap();
@@ -1153,6 +1221,9 @@ fn sample_snapshot() -> Snapshot {
         mode: "balanced".into(),
         net_state: "open".into(),
         status: Some(status),
+        speedtest: Some(speedtest),
+        blocked_cellular_apps: vec!["docker".into()],
+        cellular_daily_limit_bytes: Some(3 * 1024 * 1024 * 1024),
         ..Default::default()
     }
 }
@@ -1175,7 +1246,7 @@ fn render(flag: &str, path: &Path) -> Result<(), String> {
         } else {
             "/Users/example/Downloads/archivio.zip"
         };
-        let job: DownloadJob = serde_json::from_value(json!({
+        let job_running: DownloadJob = serde_json::from_value(json!({
             "id": "preview",
             "state": "running",
             "url_host": "example.test",
@@ -1184,6 +1255,8 @@ fn render(flag: &str, path: &Path) -> Result<(), String> {
             "completed_bytes": 62914560,
             "network_bytes": 63963136,
             "retry_bytes": 1048576,
+            "hedged_chunks": 6,
+            "resumed_bytes": 0,
             "speed_mbps": 142.8,
             "per_interface": {
                 "en0": {"completed_bytes": 41943040, "network_bytes": 42991616, "retry_bytes": 1048576, "speed_mbps": 95.2, "network_speed_mbps": 97.5},
@@ -1194,7 +1267,38 @@ fn render(flag: &str, path: &Path) -> Result<(), String> {
             "transfer_mode": "parallel_ranges"
         }))
         .unwrap();
-        appkit::render_downloads_preview(mtm, &[job], sample_snapshot().status.as_ref(), path)?;
+        let paused_path = if en_render {
+            "/Users/example/Downloads/xcode-cli-tools.dmg"
+        } else {
+            "/Users/example/Downloads/pacchetto-sdk.dmg"
+        };
+        let job_paused: DownloadJob = serde_json::from_value(json!({
+            "id": "preview-paused",
+            "state": "paused",
+            "url_host": "cdn.example.test",
+            "output": paused_path,
+            "total_bytes": 83886080,
+            "completed_bytes": 33554432,
+            "network_bytes": 33554432,
+            "retry_bytes": 0,
+            "hedged_chunks": 2,
+            "resumed_bytes": 20971520,
+            "speed_mbps": 0.0,
+            "per_interface": {
+                "en0": {"completed_bytes": 25165824, "network_bytes": 25165824, "retry_bytes": 0, "speed_mbps": 0.0, "network_speed_mbps": 0.0},
+                "en7": {"completed_bytes": 8388608, "network_bytes": 8388608, "retry_bytes": 0, "speed_mbps": 0.0, "network_speed_mbps": 0.0}
+            },
+            "error": null,
+            "sha256": null,
+            "transfer_mode": "parallel_ranges"
+        }))
+        .unwrap();
+        appkit::render_downloads_preview(
+            mtm,
+            &[job_running, job_paused],
+            sample_snapshot().status.as_ref(),
+            path,
+        )?;
     }
     println!("native UI preview rendered: {}", path.display());
     Ok(())
