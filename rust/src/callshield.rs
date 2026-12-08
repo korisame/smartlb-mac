@@ -115,6 +115,17 @@ pub fn parse_ps_comm(stdout: &str) -> Vec<String> {
         if base.is_empty() || base.starts_with("smartlb") {
             continue;
         }
+        let lower_full = trimmed.to_lowercase();
+        if lower_full.contains(".appex/")
+            || lower_full.contains(".driver")
+            || base.contains("widgetextension")
+            || base.contains("audiodevice")
+            || base.contains("crashpad")
+            || base.contains("updater")
+            || base.contains("autoupdate")
+        {
+            continue;
+        }
         if let Some(keyword) = CALL_PROCESS_KEYWORDS
             .iter()
             .find(|kw| base == **kw || base.contains(**kw))
@@ -341,9 +352,6 @@ impl CallShield {
                     if detection.detected_apps.iter().any(|a| a == "cpthost") {
                         reasons.push("zoom_meeting_process".into());
                     }
-                    if detection.detected_apps.iter().any(|a| a == "avconferenced") {
-                        reasons.push("avconference_active".into());
-                    }
                     !reasons.is_empty()
                 }
             };
@@ -515,9 +523,15 @@ mod tests {
 
     #[test]
     fn parse_ps_comm_matches_known_call_processes_without_smartlb() {
-        let out = "/Applications/Slack.app/Contents/MacOS/Slack\n/usr/local/bin/smartlbd-rust\n/Applications/zoom.us.app/Contents/Frameworks/CptHost.app/Contents/MacOS/CptHost\n/System/Library/PrivateFrameworks/AVConference.framework/avconferenced\n";
+        let out = "/Applications/Slack.app/Contents/MacOS/Slack\n/usr/local/bin/smartlbd-rust\n/Applications/zoom.us.app/Contents/Frameworks/CptHost.app/Contents/MacOS/CptHost\n/System/Library/PrivateFrameworks/AVConference.framework/avconferenced\nCore Audio Driver (MSTeamsAudioDevice.driver)\n/Applications/Microsoft Teams.app/Contents/PlugIns/TeamsWidgetExtension.appex/Contents/MacOS/TeamsWidgetExtension\n/Applications/Microsoft Teams.app/Contents/MacOS/MSTeams\n";
         let apps = parse_ps_comm(out);
-        assert_eq!(apps, vec!["avconferenced", "cpthost", "slack"]);
+        assert_eq!(apps, vec!["avconferenced", "cpthost", "msteams", "slack"]);
+    }
+
+    #[test]
+    fn parse_ps_comm_ignores_driver_and_widget_extensions() {
+        let out = "Core Audio Driver (MSTeamsAudioDevice.driver)\n/Applications/Microsoft Teams.app/Contents/PlugIns/TeamsWidgetExtension.appex/Contents/MacOS/TeamsWidgetExtension\n";
+        assert!(parse_ps_comm(out).is_empty());
     }
 
     #[test]
@@ -526,7 +540,7 @@ mod tests {
         let net = test_network(dir.path(), vec![iface("en0", false), iface("en7", true)]);
         let stats = Telemetry::new();
         let detector = MockDetector::new(DetectionSnapshot {
-            detected_apps: vec!["slack".into(), "discord".into()],
+            detected_apps: vec!["slack".into(), "discord".into(), "avconferenced".into()],
             mic_active: false,
         });
         let cs = CallShield::with_detector(
@@ -535,7 +549,7 @@ mod tests {
             Some(stats.clone()),
             detector.clone(),
         );
-        // Idle Slack/Discord without mic must not trigger false positive.
+        // Idle Slack/Discord/avconferenced daemon without mic must not trigger false positive.
         assert!(!cs.status().active);
         assert!(cs.preferred_call_iface().is_none());
 
