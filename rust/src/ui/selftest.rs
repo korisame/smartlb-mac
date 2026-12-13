@@ -1207,11 +1207,14 @@ fn sample_snapshot() -> Snapshot {
         "stage": "done",
         "sum_single_mbps": 138.0,
         "aggregate_mbps": 148.6,
+        "aggregate_upload_mbps": 34.2,
+        "progress_pct": 100,
+        "provider": "cloudflare",
         "speedup_factor": 1.08,
-        "markdown_card": "### SmartLB Aggregate Speedtest\n- Combined: 148.6 Mbps (1.08x)",
+        "markdown_card": "### SmartLB Aggregate Speedtest\n- Combined: 148.6 Mbps (1.08x), 34.2 Mbps upload",
         "links": [
-            {"iface": "en0", "label": "Wi-Fi", "cellular": false, "single_mbps": 92.4, "aggregate_mbps": 98.1, "idle_rtt_ms": 22.0, "loaded_rtt_ms": 28.0, "rpm": 1840, "bufferbloat_grade": "A+"},
-            {"iface": "en7", "label": "iPhone USB", "cellular": true, "single_mbps": 45.6, "aggregate_mbps": 50.5, "idle_rtt_ms": 58.0, "loaded_rtt_ms": 82.0, "rpm": 920, "bufferbloat_grade": "B"}
+            {"iface": "en0", "label": "Wi-Fi", "cellular": false, "single_mbps": 92.4, "aggregate_mbps": 98.1, "upload_mbps": 21.8, "idle_rtt_ms": 22.0, "loaded_rtt_ms": 28.0, "rpm": 1840, "bufferbloat_grade": "A+", "provider": "cloudflare"},
+            {"iface": "en7", "label": "iPhone USB", "cellular": true, "single_mbps": 45.6, "aggregate_mbps": 50.5, "upload_mbps": 12.4, "idle_rtt_ms": 58.0, "loaded_rtt_ms": 82.0, "rpm": 920, "bufferbloat_grade": "B", "provider": "cloudflare"}
         ]
     }))
     .unwrap();

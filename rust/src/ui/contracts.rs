@@ -409,6 +409,8 @@ pub struct SpeedtestLinkView {
     #[serde(default)]
     pub aggregate_mbps: f64,
     #[serde(default)]
+    pub upload_mbps: f64,
+    #[serde(default)]
     pub idle_rtt_ms: f64,
     #[serde(default)]
     pub loaded_rtt_ms: f64,
@@ -416,6 +418,10 @@ pub struct SpeedtestLinkView {
     pub rpm: u32,
     #[serde(default)]
     pub bufferbloat_grade: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -430,6 +436,12 @@ pub struct SpeedtestView {
     pub sum_single_mbps: f64,
     #[serde(default)]
     pub aggregate_mbps: f64,
+    #[serde(default)]
+    pub aggregate_upload_mbps: f64,
+    #[serde(default)]
+    pub progress_pct: u8,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub speedup_factor: Option<f64>,
     #[serde(default)]

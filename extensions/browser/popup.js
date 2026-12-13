@@ -92,14 +92,21 @@ function renderState(state) {
     stBtn.textContent = "Cancel";
     stBtn.dataset.running = "1";
     stBar.className = "speedtest-summary";
-    stBar.textContent = `Running: ${st.stage || "probing"}${st.current_iface ? ` (${st.current_iface})` : ""}...`;
+    const pct = st.progress_pct ? ` ${st.progress_pct}%` : "";
+    stBar.textContent = `Running: ${st.stage || "probing"}${st.current_iface ? ` (${st.current_iface})` : ""}${pct}...`;
   } else {
-    stBtn.textContent = "Speedtest";
+    stBtn.textContent = st && st.state === "failed" ? "Retry" : "Speedtest";
     stBtn.dataset.running = "0";
-    if (st && st.aggregate_mbps > 0) {
+    if (st && st.state === "failed") {
       stBar.className = "speedtest-summary";
-      const factor = st.speedup_factor ? ` (${st.speedup_factor.toFixed(2)}x)` : "";
-      stBar.textContent = `Last aggregate: ${st.aggregate_mbps.toFixed(1)} Mbps vs sum ${st.sum_single_mbps.toFixed(1)} Mbps${factor}`;
+      const detail = (st.links || []).find((l) => l.error)?.error || st.error || "failed";
+      stBar.textContent = `Speedtest failed: ${detail}`;
+    } else if (st && st.aggregate_mbps > 0) {
+      stBar.className = "speedtest-summary";
+      const multi = (st.links || []).length >= 2;
+      const factor = multi && st.speedup_factor ? ` (${st.speedup_factor.toFixed(2)}x)` : "";
+      const up = st.aggregate_upload_mbps > 0 ? ` · ↑ ${st.aggregate_upload_mbps.toFixed(1)} Mbps` : "";
+      stBar.textContent = `↓ ${st.aggregate_mbps.toFixed(1)} Mbps${factor}${up}`;
     } else {
       stBar.className = "speedtest-summary hidden";
       stBar.textContent = "";
@@ -126,7 +133,7 @@ function renderState(state) {
         ? "Quarantined"
         : iface.standby
           ? "Standby"
-          : `${iface.bufferbloat_grade || "-"} · ${iface.rpm || 0} RPM`;
+          : `${iface.bufferbloat_grade ? `${iface.bufferbloat_grade} · ` : ""}${iface.rpm || 0} RPM`;
       top.appendChild(el("span", "muted mono", badge));
       card.appendChild(top);
 

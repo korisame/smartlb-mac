@@ -185,6 +185,7 @@ pub enum Request {
     SetCallShieldMode(String),
     StartSpeedtest,
     CancelSpeedtest,
+    PollSpeedtest,
     SetSsidPreset {
         ssid: String,
         preset: Option<String>,
@@ -207,6 +208,7 @@ pub enum Event {
         manual_note: Option<String>,
     },
     Downloads(Result<Vec<DownloadJob>, String>),
+    Speedtest(Option<SpeedtestView>),
     Migration(bool),
     Quit(Result<String, String>),
 }
@@ -999,6 +1001,7 @@ pub fn start(paths: Paths) -> Worker {
                         break;
                     }
                     let mut seen_evaluate = false;
+                    let mut seen_poll_speedtest = false;
                     let mut filtered = Vec::with_capacity(batch.len());
                     for req in batch.into_iter().rev() {
                         if matches!(req, Request::Evaluate) {
@@ -1006,6 +1009,12 @@ pub fn start(paths: Paths) -> Worker {
                                 continue;
                             }
                             seen_evaluate = true;
+                        }
+                        if matches!(req, Request::PollSpeedtest) {
+                            if seen_poll_speedtest {
+                                continue;
+                            }
+                            seen_poll_speedtest = true;
                         }
                         filtered.push(req);
                     }
@@ -1427,6 +1436,20 @@ pub fn start(paths: Paths) -> Worker {
                                     snapshot: Box::new(snapshot),
                                     manual: true,
                                 });
+                            }
+                            Request::PollSpeedtest => {
+                                let st = match client
+                                    .get("http://127.0.0.1:8473/speedtest")
+                                    .timeout(Duration::from_secs(1))
+                                    .send()
+                                    .await
+                                {
+                                    Ok(r) if r.status().is_success() => {
+                                        r.json::<SpeedtestView>().await.ok()
+                                    }
+                                    _ => None,
+                                };
+                                let _ = events.send(Event::Speedtest(st));
                             }
                             Request::SetSsidPreset { ssid, preset } => {
                                 let result = async {

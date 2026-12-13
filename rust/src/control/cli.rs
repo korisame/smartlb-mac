@@ -1477,22 +1477,86 @@ async fn handle_speedtest(addr: &str, rest: &[String]) -> i32 {
                         print!("{}", body["markdown_card"].as_str().unwrap_or(""));
                         return if state == "completed" { 0 } else { 1 };
                     }
-                    println!(
-                        "Speedtest ({}): {:.1} Mbps aggregati (somma singoli {:.1} Mbps)",
-                        state,
-                        body["aggregate_mbps"].as_f64().unwrap_or(0.0),
-                        body["sum_single_mbps"].as_f64().unwrap_or(0.0)
-                    );
-                    if let Some(links) = body["links"].as_array() {
-                        for l in links {
+                    let links = body["links"].as_array();
+                    let link_count = links.map_or(0, Vec::len);
+                    let provider = body["provider"]
+                        .as_str()
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!(" [{p}]"))
+                        .unwrap_or_default();
+                    if state == "failed" {
+                        let err = body["error"].as_str().unwrap_or("speedtest non riuscito");
+                        println!("Speedtest fallito{provider}: {err}");
+                    } else if state == "cancelled" {
+                        println!("Speedtest annullato.");
+                    } else {
+                        let up_mbps = body["aggregate_upload_mbps"].as_f64().unwrap_or(0.0);
+                        let up_txt = if up_mbps > 0.05 {
+                            format!(" | upload {:.1} Mbps", up_mbps)
+                        } else {
+                            String::new()
+                        };
+                        if link_count >= 2 {
+                            let factor = body["speedup_factor"]
+                                .as_f64()
+                                .map(|f| format!(" ({f:.2}x)"))
+                                .unwrap_or_default();
                             println!(
-                                "  {}: singolo {:.1} Mbps | aggregato {:.1} Mbps | RPM {} ({})",
-                                l["iface"].as_str().unwrap_or("?"),
-                                l["single_mbps"].as_f64().unwrap_or(0.0),
-                                l["aggregate_mbps"].as_f64().unwrap_or(0.0),
-                                l["rpm"].as_u64().unwrap_or(0),
-                                l["bufferbloat_grade"].as_str().unwrap_or("-"),
+                                "Speedtest ({state}){provider}: {:.1} Mbps aggregati{factor} (somma singoli {:.1} Mbps){up_txt}",
+                                body["aggregate_mbps"].as_f64().unwrap_or(0.0),
+                                body["sum_single_mbps"].as_f64().unwrap_or(0.0),
                             );
+                        } else {
+                            println!(
+                                "Speedtest ({state}){provider}: download {:.1} Mbps{up_txt}",
+                                body["aggregate_mbps"].as_f64().unwrap_or(0.0),
+                            );
+                        }
+                    }
+                    if let Some(links) = links {
+                        for l in links {
+                            let iface = l["iface"].as_str().unwrap_or("?");
+                            let label = l["label"].as_str().unwrap_or(iface);
+                            if let Some(err) = l["error"]
+                                .as_str()
+                                .filter(|_| l["single_mbps"].as_f64().unwrap_or(0.0) <= 0.0)
+                            {
+                                println!("  {label} ({iface}): errore ({err})");
+                                continue;
+                            }
+                            let up = l["upload_mbps"].as_f64().unwrap_or(0.0);
+                            let up_part = if up > 0.05 {
+                                format!(" | upload {:.1} Mbps", up)
+                            } else {
+                                String::new()
+                            };
+                            let idle = l["idle_rtt_ms"].as_f64().unwrap_or(0.0);
+                            let loaded = l["loaded_rtt_ms"].as_f64().unwrap_or(0.0);
+                            let rtt_part = if idle > 0.0 && loaded > 0.0 {
+                                format!(" | RTT {idle:.0}->{loaded:.0} ms")
+                            } else if idle > 0.0 {
+                                format!(" | RTT {idle:.0} ms")
+                            } else {
+                                String::new()
+                            };
+                            let grade = l["bufferbloat_grade"].as_str().unwrap_or("");
+                            let rpm_part = if grade.is_empty() {
+                                format!("RPM {}", l["rpm"].as_u64().unwrap_or(0))
+                            } else {
+                                format!("RPM {} ({grade})", l["rpm"].as_u64().unwrap_or(0))
+                            };
+                            if link_count >= 2 {
+                                println!(
+                                    "  {label} ({iface}): singolo {:.1} Mbps | aggregato {:.1} Mbps{up_part}{rtt_part} | {rpm_part}",
+                                    l["single_mbps"].as_f64().unwrap_or(0.0),
+                                    l["aggregate_mbps"].as_f64().unwrap_or(0.0),
+                                );
+                            } else {
+                                println!(
+                                    "  {label} ({iface}): download {:.1} Mbps{up_part}{rtt_part} | {rpm_part}",
+                                    l["single_mbps"].as_f64().unwrap_or(0.0),
+                                );
+                            }
                         }
                     }
                     return if state == "completed" { 0 } else { 1 };

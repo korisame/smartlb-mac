@@ -1091,7 +1091,18 @@ const I18N = {
     splitEmpty: "Waiting for routed traffic...",
     lblSpeedtest: "Aggregate Speedtest & RPM",
     stIdle: "No speedtest run in this session (unlock controls or run smartlbctl speedtest).",
-    stRunning: (s) => "Running (" + (s.stage || "single") + (s.current_iface ? " on " + s.current_iface : "") + ")...",
+    stRunning: (s) => {
+      const stages = { single: "Testing download", aggregate: "Combined download", upload: "Testing upload" };
+      const lbl = stages[s.stage] || "Running";
+      const cur = s.current_iface ? ((s.links || []).find((l) => l.iface === s.current_iface)?.label || s.current_iface) : "";
+      const pct = s.progress_pct ? " · " + s.progress_pct + "%" : "";
+      return lbl + (cur ? " (" + cur + ")" : "") + pct + "...";
+    },
+    stFailed: "Speedtest failed",
+    stCancelled: "Speedtest cancelled",
+    stRun: "Run Speedtest",
+    stRetry: "Retry",
+    stCopy: "Copy Markdown",
     lblIfaces: "Network Interfaces",
     detected: (n) => n + " detected",
     ready: "Eligible for automatic traffic",
@@ -1145,7 +1156,18 @@ const I18N = {
     splitEmpty: "In attesa di traffico instradato...",
     lblSpeedtest: "Speedtest Aggregato e RPM",
     stIdle: "Nessuno speedtest eseguito in questa sessione (sblocca controlli o usa smartlbctl speedtest).",
-    stRunning: (s) => "In corso (" + (s.stage || "single") + (s.current_iface ? " su " + s.current_iface : "") + ")...",
+    stRunning: (s) => {
+      const stages = { single: "Test download", aggregate: "Download aggregato", upload: "Test upload" };
+      const lbl = stages[s.stage] || "In corso";
+      const cur = s.current_iface ? ((s.links || []).find((l) => l.iface === s.current_iface)?.label || s.current_iface) : "";
+      const pct = s.progress_pct ? " · " + s.progress_pct + "%" : "";
+      return lbl + (cur ? " (" + cur + ")" : "") + pct + "...";
+    },
+    stFailed: "Speedtest non riuscito",
+    stCancelled: "Speedtest annullato",
+    stRun: "Avvia test",
+    stRetry: "Riprova",
+    stCopy: "Copia report",
     lblIfaces: "Interfacce di Rete",
     detected: (n) => n + " rilevate",
     ready: "Idonea per traffico automatico",
@@ -1292,13 +1314,21 @@ function renderSpeedtest(t) {
   const st = lastSpeedtest;
   const unlocked = Boolean(sessionToken());
   const running = st && st.state === "running";
+  const failed = st && st.state === "failed";
+  const cancelled = st && st.state === "cancelled";
+  const completed = st && st.state === "completed" && Number(st.aggregate_mbps || 0) > 0;
   document.getElementById("cs-auto-btn").style.display = unlocked ? "inline-flex" : "none";
   document.getElementById("cs-on-btn").style.display = unlocked ? "inline-flex" : "none";
   document.getElementById("cs-off-btn").style.display = unlocked ? "inline-flex" : "none";
   document.getElementById("recheck-btn").style.display = unlocked ? "inline-flex" : "none";
-  document.getElementById("st-run-btn").style.display = unlocked && !running ? "inline-flex" : "none";
+  const runBtn = document.getElementById("st-run-btn");
+  runBtn.textContent = failed ? t.stRetry : t.stRun;
+  runBtn.style.display = unlocked && !running ? "inline-flex" : "none";
+  document.getElementById("st-cancel-btn").textContent = t.cancel;
   document.getElementById("st-cancel-btn").style.display = unlocked && running ? "inline-flex" : "none";
-  document.getElementById("st-copy-btn").style.display = st && st.markdown_card ? "inline-flex" : "none";
+  const copyBtn = document.getElementById("st-copy-btn");
+  copyBtn.textContent = t.stCopy;
+  copyBtn.style.display = completed && st.markdown_card ? "inline-flex" : "none";
 
   const body = document.getElementById("st-body");
   const meta = document.getElementById("st-meta");
@@ -1310,18 +1340,65 @@ function renderSpeedtest(t) {
   }
   if (running) {
     meta.textContent = t.stRunning(st);
-    body.textContent = st.links.map((l) => l.iface + ": " + Number(l.single_mbps || 0).toFixed(1) + " Mbps").join(" | ");
+    const bg = el("div", "bar-bg");
+    bg.style.marginBottom = "8px";
+    const fg = el("div", "bar-fg");
+    fg.style.width = Math.max(4, Math.min(100, Number(st.progress_pct || 5))) + "%";
+    bg.appendChild(fg);
+    body.appendChild(bg);
+    const liveTags = el("div", "legend");
+    (st.links || []).forEach((l) => {
+      const down = Number(l.aggregate_mbps || l.single_mbps || 0);
+      const up = Number(l.upload_mbps || 0);
+      const txt = (l.label || l.iface) + ": ↓ " + down.toFixed(1) + (up > 0.05 ? " · ↑ " + up.toFixed(1) : "") + " Mbps";
+      liveTags.appendChild(el("span", "mono-tag", txt));
+    });
+    body.appendChild(liveTags);
     return;
   }
-  meta.textContent = st.state + (st.speedup_factor ? " · " + Number(st.speedup_factor).toFixed(2) + "x" : "");
-  const head = el("div", "", Number(st.aggregate_mbps || 0).toFixed(1) + " Mbps combined (single sum " + Number(st.sum_single_mbps || 0).toFixed(1) + " Mbps)");
+  if (failed) {
+    meta.textContent = t.stFailed;
+    const head = el("div", "", t.stFailed + (st.error ? " (" + st.error + ")" : ""));
+    head.style.fontWeight = "700";
+    head.style.color = "var(--bad)";
+    head.style.marginBottom = "6px";
+    body.appendChild(head);
+    const rowWrap = el("div", "legend");
+    (st.links || []).forEach((l) => {
+      const errTxt = l.error || "failed";
+      rowWrap.appendChild(el("span", "mono-tag", (l.label || l.iface) + ": " + errTxt));
+    });
+    body.appendChild(rowWrap);
+    return;
+  }
+  if (cancelled) {
+    meta.textContent = t.stCancelled;
+    body.appendChild(el("div", "panel-meta", t.stCancelled));
+    return;
+  }
+  const multi = (st.links || []).length >= 2;
+  const prov = st.provider ? " · " + st.provider : "";
+  const factorTxt = multi && st.speedup_factor ? " · " + Number(st.speedup_factor).toFixed(2) + "x" : "";
+  meta.textContent = st.state + factorTxt + prov;
+  const upTxt = Number(st.aggregate_upload_mbps || 0) > 0.05 ? " · ↑ " + Number(st.aggregate_upload_mbps).toFixed(1) + " Mbps" : "";
+  const sumTxt = multi ? " (sum " + Number(st.sum_single_mbps || 0).toFixed(1) + " Mbps)" : "";
+  const head = el("div", "", "↓ " + Number(st.aggregate_mbps || 0).toFixed(1) + " Mbps" + upTxt + sumTxt);
   head.style.fontWeight = "700";
   head.style.color = "var(--text)";
   head.style.marginBottom = "6px";
   body.appendChild(head);
   const rowWrap = el("div", "legend");
   (st.links || []).forEach((l) => {
-    const tag = (l.label || l.iface) + ": " + Number(l.single_mbps || 0).toFixed(1) + " -> " + Number(l.aggregate_mbps || 0).toFixed(1) + " Mbps · " + (l.rpm || 0) + " RPM" + (l.bufferbloat_grade ? " (" + l.bufferbloat_grade + ")" : "");
+    const downTxt = multi
+      ? Number(l.single_mbps || 0).toFixed(1) + " -> " + Number(l.aggregate_mbps || 0).toFixed(1)
+      : Number(l.single_mbps || 0).toFixed(1);
+    const lUp = Number(l.upload_mbps || 0) > 0.05 ? " · ↑ " + Number(l.upload_mbps).toFixed(1) : "";
+    const rttTxt = l.idle_rtt_ms > 0 && l.loaded_rtt_ms > 0
+      ? " · " + Math.round(l.idle_rtt_ms) + "->" + Math.round(l.loaded_rtt_ms) + "ms"
+      : "";
+    const tag = l.error && Number(l.single_mbps || 0) <= 0
+      ? (l.label || l.iface) + ": " + l.error
+      : (l.label || l.iface) + ": ↓ " + downTxt + lUp + " Mbps" + rttTxt + " · " + (l.rpm || 0) + " RPM" + (l.bufferbloat_grade ? " (" + l.bufferbloat_grade + ")" : "");
     rowWrap.appendChild(el("span", "mono-tag", tag));
   });
   body.appendChild(rowWrap);
@@ -1639,6 +1716,17 @@ async function update() {
     if (historyDown.length > MAX_PTS) historyDown.shift();
     if (historyUp.length > MAX_PTS) historyUp.shift();
     render(s);
+    if (lastSpeedtest && lastSpeedtest.state === "running") {
+      setTimeout(async () => {
+        try {
+          const r = await fetch("/speedtest", { cache: "no-store" });
+          if (r.ok) {
+            lastSpeedtest = await r.json();
+            renderSpeedtest(I18N[lang] || I18N.en);
+          }
+        } catch {}
+      }, 650);
+    }
   } catch {
     applyStaticText(t);
     document.getElementById("live-pill").className = "pill bad";

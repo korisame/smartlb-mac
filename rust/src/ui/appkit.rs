@@ -520,6 +520,7 @@ struct Ui {
     timers: Vec<Retained<NSTimer>>,
     evaluating: bool,
     download_refresh: bool,
+    speedtest_refresh: bool,
     switching: bool,
     quitting: bool,
     termination_pending: bool,
@@ -527,6 +528,7 @@ struct Ui {
     heartbeat_enabled: Rc<Cell<bool>>,
     last_eval: Instant,
     last_download: Instant,
+    last_speedtest_poll: Instant,
     last_portal: Instant,
     last_portal_render: (bool, String),
     rendered_status_key: Option<StatusItemKey>,
@@ -568,6 +570,7 @@ impl Ui {
             timers: vec![],
             evaluating: false,
             download_refresh: false,
+            speedtest_refresh: false,
             switching: false,
             quitting: false,
             termination_pending: false,
@@ -575,6 +578,7 @@ impl Ui {
             heartbeat_enabled: Rc::new(Cell::new(true)),
             last_eval: Instant::now() - Duration::from_secs(10),
             last_download: Instant::now(),
+            last_speedtest_poll: Instant::now(),
             last_portal: Instant::now(),
             last_portal_render: (true, String::new()),
             rendered_status_key: None,
@@ -732,6 +736,22 @@ impl Ui {
                     }
                     self.render_jobs(delegate);
                 }
+                Event::Speedtest(st) => {
+                    self.speedtest_refresh = false;
+                    let was_running = self
+                        .snapshot
+                        .speedtest
+                        .as_ref()
+                        .is_some_and(|v| v.state == "running");
+                    let now_running = st.as_ref().is_some_and(|v| v.state == "running");
+                    if st.is_some() {
+                        self.snapshot.speedtest = st;
+                        changed = true;
+                    }
+                    if was_running && !now_running {
+                        self.evaluate();
+                    }
+                }
                 Event::Migration(ok) => {
                     if ok {
                         NSUserDefaults::standardUserDefaults()
@@ -795,6 +815,20 @@ impl Ui {
         }
         if !self.quitting && self.last_eval.elapsed() >= Duration::from_secs(5) {
             self.evaluate();
+        }
+        if !self.quitting
+            && self.popover.isShown()
+            && self
+                .snapshot
+                .speedtest
+                .as_ref()
+                .is_some_and(|st| st.state == "running")
+            && !self.speedtest_refresh
+            && self.last_speedtest_poll.elapsed() >= Duration::from_millis(450)
+        {
+            self.speedtest_refresh = true;
+            self.last_speedtest_poll = Instant::now();
+            self.send(Request::PollSpeedtest);
         }
         if !self.quitting
             && self
@@ -3244,12 +3278,14 @@ fn build_overview_tab(
         .filter(|lk| lk.healthy() && (lk.rpm > 0 || !lk.bufferbloat_grade.is_empty()))
         .max_by_key(|lk| lk.rpm)
         .map(|lk| {
-            let g = if lk.bufferbloat_grade.is_empty() {
-                "-"
+            if lk.bufferbloat_grade.is_empty() {
+                format!("{} · {} RPM", l.link_rpm_label, lk.rpm)
             } else {
-                lk.bufferbloat_grade.as_str()
-            };
-            format!("{} {g} · {} RPM", l.link_rpm_label, lk.rpm)
+                format!(
+                    "{} {} · {} RPM",
+                    l.link_rpm_label, lk.bufferbloat_grade, lk.rpm
+                )
+            }
         })
         .unwrap_or_else(|| format!("{}: --", l.link_rpm_label));
     let rpm_lbl = single_label(
@@ -3289,31 +3325,135 @@ fn build_overview_tab(
     // 5. Aggregate Speedtest Card
     let st = snapshot.speedtest.as_ref();
     let st_running = st.is_some_and(|v| v.state == "running");
-    let st_has_res = st.is_some_and(|v| v.aggregate_mbps > 0. || v.error.is_some());
-    let st_has_md = st.is_some_and(|v| !v.markdown_card.is_empty());
-    let st_links_line = st
-        .filter(|v| !v.links.is_empty())
+    let st_failed = st.is_some_and(|v| v.state == "failed");
+    let st_cancelled = st.is_some_and(|v| v.state == "cancelled");
+    let st_completed = st.is_some_and(|v| v.state == "completed" && v.aggregate_mbps > 0.);
+    let st_has_md = st_completed && st.is_some_and(|v| !v.markdown_card.is_empty());
+
+    let st_sub_line: Option<String> = if st_running {
+        st.filter(|v| {
+            v.links.iter().any(|lk| {
+                lk.single_mbps > 0.05 || lk.aggregate_mbps > 0.05 || lk.upload_mbps > 0.05
+            })
+        })
         .map(|v| {
             v.links
                 .iter()
                 .take(3)
-                .map(|lk| format!("{} {:.1} Mbps", lk.label, lk.single_mbps))
+                .map(|lk| {
+                    let down = if lk.aggregate_mbps > 0.05 {
+                        lk.aggregate_mbps
+                    } else {
+                        lk.single_mbps
+                    };
+                    if lk.upload_mbps > 0.05 {
+                        format!("{} ↓{:.1} ↑{:.1}", lk.label, down, lk.upload_mbps)
+                    } else {
+                        format!("{} {:.1} Mbps", lk.label, down)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(" · ")
         })
-        .filter(|s| !s.is_empty());
-    let st_h = if st_links_line.is_some() { 82. } else { 64. };
+    } else if st_failed {
+        st.and_then(|v| {
+            let per_link = v
+                .links
+                .iter()
+                .take(2)
+                .filter_map(|lk| {
+                    lk.error
+                        .as_deref()
+                        .filter(|e| !e.is_empty())
+                        .map(|e| format!("{}: {e}", lk.label))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !per_link.is_empty() {
+                Some(per_link)
+            } else {
+                v.error.clone()
+            }
+        })
+    } else if st_completed {
+        st.and_then(|v| {
+            if v.links.len() == 1 {
+                let lk = &v.links[0];
+                let mut parts = vec![lk.label.clone()];
+                if !lk.bufferbloat_grade.is_empty() {
+                    parts.push(format!("{} · {} RPM", lk.bufferbloat_grade, lk.rpm));
+                } else if lk.rpm > 0 {
+                    parts.push(format!("{} RPM", lk.rpm));
+                }
+                if lk.idle_rtt_ms > 0. && lk.loaded_rtt_ms > 0. {
+                    parts.push(format!(
+                        "{:.0} -> {:.0} ms",
+                        lk.idle_rtt_ms, lk.loaded_rtt_ms
+                    ));
+                } else if lk.idle_rtt_ms > 0. {
+                    parts.push(format!("{:.0} ms", lk.idle_rtt_ms));
+                }
+                Some(parts.join(" · "))
+            } else if !v.links.is_empty() {
+                let line = v
+                    .links
+                    .iter()
+                    .take(3)
+                    .map(|lk| {
+                        if let Some(err) = lk.error.as_deref().filter(|_| lk.single_mbps <= 0.0) {
+                            format!("{}: {err}", lk.label)
+                        } else {
+                            let down = if lk.aggregate_mbps > 0.05 {
+                                lk.aggregate_mbps
+                            } else {
+                                lk.single_mbps
+                            };
+                            let grade = if lk.bufferbloat_grade.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", lk.bufferbloat_grade)
+                            };
+                            format!("{} {:.1} Mbps{grade}", lk.label, down)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                (!line.is_empty()).then_some(line)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let st_h = if st_running {
+        if st_sub_line.is_some() { 86. } else { 70. }
+    } else if st_sub_line.is_some() {
+        80.
+    } else {
+        62.
+    };
     card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, st_h), theme, 12.);
+    let st_icon_col = if st_failed {
+        &theme.danger
+    } else if st_cancelled {
+        &theme.warn
+    } else if st_completed {
+        &theme.ok
+    } else {
+        &theme.brand
+    };
     symbol(
         &view,
         "speedometer",
         rect(PANEL_PAD + 14., y + 12., 14., 14.),
-        &theme.brand,
+        st_icon_col,
     );
     single_label(
         &view,
         l.speedtest_title,
-        rect(PANEL_PAD + 34., y + 11., 140., 16.),
+        rect(PANEL_PAD + 34., y + 11., 144., 16.),
         11.5,
         true,
         false,
@@ -3338,6 +3478,8 @@ fn build_overview_tab(
         &view,
         if st_running {
             l.speedtest_cancel
+        } else if st_failed {
+            l.speedtest_retry
         } else {
             l.speedtest_run
         },
@@ -3347,55 +3489,128 @@ fn build_overview_tab(
         st_running,
         theme,
     );
+
     let st_headline = if st_running {
-        let cur = st
-            .and_then(|v| v.current_iface.as_deref())
-            .map(|c| format!(" ({c})"))
-            .unwrap_or_default();
-        format!(
-            "{} {}{}",
-            l.speedtest_running,
-            st.map(|v| v.stage.as_str()).unwrap_or(""),
-            cur
-        )
-    } else if let Some(err) = st.and_then(|v| v.error.as_deref()) {
-        err.to_string()
-    } else if let Some(v) = st.filter(|v| v.aggregate_mbps > 0.) {
-        let factor = v
-            .speedup_factor
-            .map(|f| format!(" ({f:.2}x)"))
-            .unwrap_or_default();
-        format!(
-            "{:.1} Mbps vs {:.1} Mbps sum{factor}",
-            v.aggregate_mbps, v.sum_single_mbps
-        )
-    } else {
-        match opts.lang {
-            Lang::It => "Misura ogni rete e la banda aggregata".into(),
-            Lang::En => "Measure per-link and combined throughput".into(),
+        let v = st.unwrap();
+        let stage_txt = match v.stage.as_str() {
+            "single" => l.speedtest_stage_single,
+            "aggregate" => l.speedtest_stage_aggregate,
+            "upload" => l.speedtest_stage_upload,
+            _ => l.speedtest_running,
+        };
+        let iface_label = v.current_iface.as_deref().map(|ifn| {
+            v.links
+                .iter()
+                .find(|lk| lk.iface == ifn)
+                .map(|lk| lk.label.as_str())
+                .unwrap_or(ifn)
+        });
+        let live_rate = match v.stage.as_str() {
+            "upload" if v.aggregate_upload_mbps > 0.05 => {
+                format!(" · ↑ {:.1} Mbps", v.aggregate_upload_mbps)
+            }
+            "aggregate" if v.aggregate_mbps > 0.05 => {
+                format!(" · ↓ {:.1} Mbps", v.aggregate_mbps)
+            }
+            "single" => v
+                .current_iface
+                .as_deref()
+                .and_then(|ifn| v.links.iter().find(|lk| lk.iface == ifn))
+                .filter(|lk| lk.single_mbps > 0.05)
+                .map(|lk| format!(" · ↓ {:.1} Mbps", lk.single_mbps))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        match iface_label {
+            Some(lbl) => format!("{stage_txt} ({lbl}){live_rate}"),
+            None => format!("{stage_txt}{live_rate}"),
         }
+    } else if st_failed {
+        l.speedtest_failed.to_string()
+    } else if st_cancelled {
+        l.speedtest_cancelled.to_string()
+    } else if let Some(v) = st.filter(|_| st_completed) {
+        let multi = v.links.len() >= 2;
+        let factor = if multi {
+            v.speedup_factor
+                .map(|f| format!(" ({f:.2}x)"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let upload = if v.aggregate_upload_mbps > 0.05 {
+            format!(" · ↑ {:.1} Mbps", v.aggregate_upload_mbps)
+        } else {
+            String::new()
+        };
+        format!("↓ {:.1} Mbps{factor}{upload}", v.aggregate_mbps)
+    } else {
+        l.speedtest_idle_hint.to_string()
     };
+
+    let st_hl_y = if st_running { y + 34. } else { y + 36. };
+    let st_hl_bold = st_completed || st_failed || st_running;
     let st_hl = single_label(
         &view,
         &st_headline,
-        rect(PANEL_PAD + 14., y + 36., CONTENT_WIDTH - 28., 15.),
-        10.5,
-        st_has_res,
-        !st_has_res,
+        rect(PANEL_PAD + 14., st_hl_y, CONTENT_WIDTH - 28., 16.),
+        if st_completed { 11. } else { 10.5 },
+        st_hl_bold,
+        !st_hl_bold && !st_cancelled,
     );
-    if st_has_res {
-        st_hl.setFont(Some(&mono_num_font(10.5, true)));
+    if st_completed || st_running {
+        st_hl.setFont(Some(&mono_num_font(
+            if st_completed { 11. } else { 10.5 },
+            true,
+        )));
     }
-    if let Some(sub) = st_links_line {
+    if st_failed {
+        st_hl.setTextColor(Some(&theme.danger));
+    } else if st_cancelled {
+        st_hl.setTextColor(Some(&theme.warn));
+    }
+    if let Some(provider) = st
+        .and_then(|v| v.provider.as_deref())
+        .filter(|p| !p.is_empty())
+    {
+        st_hl.setToolTip(Some(&NSString::from_str(&format!("Provider: {provider}"))));
+    }
+
+    if st_running {
+        let track_x = PANEL_PAD + 14.;
+        let track_w = CONTENT_WIDTH - 28.;
+        let track_y = y + 54.;
+        let pct = st.map(|v| v.progress_pct).unwrap_or(5).clamp(4, 100) as f64 / 100.;
+        surface(
+            &view,
+            rect(track_x, track_y, track_w, 5.),
+            theme.track_fill.clone(),
+            2.5,
+            None,
+            0.,
+        );
+        surface(
+            &view,
+            rect(track_x, track_y, (track_w * pct).max(10.), 5.),
+            theme.brand.clone(),
+            2.5,
+            None,
+            0.,
+        );
+    }
+
+    if let Some(sub) = st_sub_line {
+        let sub_y = if st_running { y + 64. } else { y + 56. };
         let sl = single_label(
             &view,
             &sub,
-            rect(PANEL_PAD + 14., y + 56., CONTENT_WIDTH - 28., 15.),
+            rect(PANEL_PAD + 14., sub_y, CONTENT_WIDTH - 28., 15.),
             10.,
             false,
             true,
         );
         sl.setFont(Some(&mono_num_font(10., false)));
+        sl.setToolTip(Some(&NSString::from_str(&sub)));
     }
     y += st_h + 10.;
     view.setFrameSize(NSSize::new(PANEL_WIDTH, y));
@@ -3485,16 +3700,23 @@ fn build_links_tab(
             rows.push(cap);
         }
         if link.idle_rtt_ms > 0. || link.rpm > 0 || !link.bufferbloat_grade.is_empty() {
-            let grade = if link.bufferbloat_grade.is_empty() {
-                "-"
+            if link.loaded_rtt_ms > 0. && !link.bufferbloat_grade.is_empty() {
+                rows.push(format!(
+                    "{}: {} · {} RPM · RTT {:.0} -> {:.0} ms",
+                    l.link_rpm_label,
+                    link.bufferbloat_grade,
+                    link.rpm,
+                    link.idle_rtt_ms,
+                    link.loaded_rtt_ms
+                ));
+            } else if link.idle_rtt_ms > 0. {
+                rows.push(format!(
+                    "{}: {} RPM · RTT {:.0} ms",
+                    l.link_rpm_label, link.rpm, link.idle_rtt_ms
+                ));
             } else {
-                link.bufferbloat_grade.as_str()
-            };
-            let loaded = link.loaded_rtt_ms.max(link.idle_rtt_ms);
-            rows.push(format!(
-                "{}: {grade} · {} RPM · RTT {:.0} -> {:.0} ms",
-                l.link_rpm_label, link.rpm, link.idle_rtt_ms, loaded
-            ));
+                rows.push(format!("{}: {} RPM", l.link_rpm_label, link.rpm));
+            }
         }
         let live_d = link.down_mbps.unwrap_or(0.);
         let live_u = link.up_mbps.unwrap_or(0.);

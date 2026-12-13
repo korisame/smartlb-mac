@@ -29,6 +29,7 @@ use usage::Usage;
 
 const CAPACITY_TTL: Duration = Duration::from_secs(300);
 const BUFFERBLOAT_STALE: Duration = Duration::from_secs(300);
+const SPEEDTEST_BUFFERBLOAT_STALE: Duration = Duration::from_secs(600);
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(2);
 const RATE_BUCKET: Duration = Duration::from_millis(250);
@@ -417,6 +418,7 @@ struct Link {
     idle_rtt_samples: VecDeque<f64>,
     loaded_rtt_samples: VecDeque<f64>,
     loaded_rtt_at: Option<Instant>,
+    speedtest_rtt: Option<(f64, f64, Instant)>,
     automatic_credit: [f64; 3],
     last_automatic_pick: [u64; 3],
     automatic_sampled: [bool; 3],
@@ -451,6 +453,7 @@ impl Link {
             idle_rtt_samples: VecDeque::new(),
             loaded_rtt_samples: VecDeque::new(),
             loaded_rtt_at: None,
+            speedtest_rtt: None,
             automatic_credit: [0.0; 3],
             last_automatic_pick: [0; 3],
             automatic_sampled: [false; 3],
@@ -498,6 +501,11 @@ impl Link {
             self.loaded_rtt_at = Some(now);
         }
     }
+    fn record_speedtest_bufferbloat(&mut self, idle_ms: f64, loaded_ms: f64, now: Instant) {
+        if idle_ms.is_finite() && idle_ms > 0.0 && loaded_ms.is_finite() && loaded_ms > 0.0 {
+            self.speedtest_rtt = Some((idle_ms, loaded_ms, now));
+        }
+    }
     fn idle_rtt_ms(&self) -> f64 {
         Self::median(&self.idle_rtt_samples).unwrap_or(0.0)
     }
@@ -512,6 +520,16 @@ impl Link {
         }
     }
     fn bufferbloat_stats(&self, now: Instant, fallback_rtt: f64) -> (f64, f64, f64, u32, String) {
+        if let Some((st_idle, st_loaded, st_at)) = self.speedtest_rtt
+            && now.saturating_duration_since(st_at) <= SPEEDTEST_BUFFERBLOAT_STALE
+            && self.loaded_rtt_at.is_none_or(|at| {
+                now.saturating_duration_since(at) > BUFFERBLOAT_STALE || st_at >= at
+            })
+        {
+            let bloat = (st_loaded - st_idle).max(0.0);
+            let grade = bufferbloat_grade_for(bloat).to_owned();
+            return (st_idle, st_loaded, bloat, rpm_for_rtt(st_loaded), grade);
+        }
         let idle = self.idle_rtt_ms();
         let loaded = self.loaded_rtt_ms(now);
         let (bloat, grade, effective) = if idle > 0.0 && loaded > 0.0 {
@@ -902,6 +920,21 @@ impl Network {
             .filter(|l| l.iface.epoch == iface.epoch)
         {
             link.record_loaded_rtt(rtt_ms, Instant::now());
+        }
+    }
+    pub(crate) fn record_speedtest_bufferbloat(
+        &self,
+        iface: &Interface,
+        idle_rtt_ms: f64,
+        loaded_rtt_ms: f64,
+    ) {
+        if let Some(link) = self
+            .lock()
+            .links
+            .get_mut(&iface.name)
+            .filter(|l| l.iface.epoch == iface.epoch)
+        {
+            link.record_speedtest_bufferbloat(idle_rtt_ms, loaded_rtt_ms, Instant::now());
         }
     }
     fn cached_month(&self, max_age: Duration) -> String {
@@ -5382,6 +5415,25 @@ mod tests {
         assert_eq!(bufferbloat_grade_for(120.0), "C");
         assert_eq!(bufferbloat_grade_for(250.0), "D");
         assert_eq!(bufferbloat_grade_for(500.0), "F");
+
+        // Paired speedtest bufferbloat populates grade & RPM even when idle probes differ,
+        // and expires cleanly after SPEEDTEST_BUFFERBLOAT_STALE.
+        n.record_speedtest_bufferbloat(&live_i2, 18.0, 38.0);
+        let snaps_after_st = n.snapshot();
+        let link_b = snaps_after_st.iter().find(|l| l.iface.name == "b").unwrap();
+        assert_eq!(link_b.idle_rtt_ms, 18.0);
+        assert_eq!(link_b.loaded_rtt_ms, 38.0);
+        assert_eq!(link_b.bufferbloat_ms, 20.0);
+        assert_eq!(link_b.bufferbloat_grade, "A");
+        assert_eq!(link_b.rpm, rpm_for_rtt(38.0));
+        {
+            let state = n.lock();
+            let expired = Instant::now() + SPEEDTEST_BUFFERBLOAT_STALE + Duration::from_secs(5);
+            let (_, loaded, bloat, _, grade) = state.links["b"].bufferbloat_stats(expired, 25.0);
+            assert_eq!(loaded, 0.0);
+            assert_eq!(bloat, 0.0);
+            assert!(grade.is_empty());
+        }
     }
 
     #[test]
