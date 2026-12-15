@@ -8,7 +8,9 @@ use crate::{
     dns,
     model::{Interface, LinkStatus, NetworkConfig, bufferbloat_grade_for, rpm_for_rtt},
     platform,
+    proof::{self, ProofTarget},
 };
+#[cfg(test)]
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use health::{Family, FamilyHealth, Phase};
 use serde::{Deserialize, Serialize};
@@ -669,47 +671,19 @@ impl Drop for PathLease {
 async fn run_staggered_probe_round<'a, T: 'a, F, Fut>(
     targets: &'a [T],
     stagger_delay: Duration,
-    mut run_target: F,
+    run_target: F,
 ) -> ProbeOutcome
 where
     F: FnMut(&'a T) -> Fut,
     Fut: std::future::Future<Output = io::Result<f64>>,
 {
-    let mut results = FuturesUnordered::new();
-    let mut iter = targets.iter();
-    if let Some(first) = iter.next() {
-        results.push(run_target(first));
+    let mut failures = Vec::new();
+    if let Some(latency) =
+        proof::first_success(targets, stagger_delay, run_target, &mut failures).await
+    {
+        return ProbeOutcome::success(latency);
     }
-    let mut remaining: Vec<_> = iter.collect();
-    let mut errors = BTreeSet::new();
-    let stagger = tokio::time::sleep(stagger_delay);
-    tokio::pin!(stagger);
-    let mut staggered = remaining.is_empty();
-    loop {
-        tokio::select! {
-            biased;
-            next = results.next(), if !results.is_empty() => match next {
-                Some(Ok(latency)) => return ProbeOutcome::success(latency),
-                Some(Err(error)) => {
-                    errors.insert(probe_class(&error));
-                    if !staggered {
-                        staggered = true;
-                        for target in remaining.drain(..) {
-                            results.push(run_target(target));
-                        }
-                    }
-                }
-                None => break,
-            },
-            _ = &mut stagger, if !staggered => {
-                staggered = true;
-                for target in remaining.drain(..) {
-                    results.push(run_target(target));
-                }
-            }
-            else => break,
-        }
-    }
+    let errors: BTreeSet<_> = failures.iter().map(probe_class).collect();
     ProbeOutcome::failed(if errors.is_empty() {
         "interface".into()
     } else {
@@ -1342,7 +1316,7 @@ impl Network {
         }
     }
     async fn probe_round(self: &Arc<Self>, iface: &Interface, family: Family) -> ProbeOutcome {
-        run_staggered_probe_round(PROOF_TARGETS, Duration::from_millis(500), |target| {
+        run_staggered_probe_round(PROOF_TARGETS, proof::STAGGER, |target| {
             self.proof(iface, family, target)
         })
         .await
@@ -2599,27 +2573,19 @@ fn public_internet_address(ip: IpAddr) -> bool {
         }
     }
 }
-struct ProofTarget {
-    host: &'static str,
-    path: &'static str,
-    body: &'static str,
-}
-const GOOGLE_BODY: &str = "Google is built by a large team of engineers, designers, researchers, robots, and others in many different sites across the globe. It is updated continuously, and built with more tools and technologies than we can shake a stick at. If you'd like to help us out, see careers.google.com.\n";
 const ZERO_BODY: &str = concat!(
     "00000000000000000000000000000000",
     "00000000000000000000000000000000"
 );
 static PROOF_TARGETS: &[ProofTarget] = &[
     ProofTarget {
+        name: "cloudflare-data",
         host: "speed.cloudflare.com",
         path: "/__down?bytes=64",
         body: ZERO_BODY,
     },
-    ProofTarget {
-        host: "www.google.com",
-        path: "/humans.txt",
-        body: GOOGLE_BODY,
-    },
+    proof::GOOGLE,
+    proof::APPLE,
 ];
 
 #[cfg(test)]
@@ -5242,6 +5208,32 @@ mod tests {
                 .is_none()
         );
     }
+    #[tokio::test]
+    async fn filtered_providers_still_require_three_independent_rounds() {
+        let mut health = FamilyHealth::new(true, false, Instant::now());
+        for round in 1..=3 {
+            let result =
+                run_staggered_probe_round(PROOF_TARGETS, proof::STAGGER, |target| async move {
+                    match target.host {
+                        "speed.cloudflare.com" => Err(probe_failure("dns")),
+                        "www.google.com" => Err(probe_failure("timeout")),
+                        "mensura.cdn-apple.com" => Ok(12.0),
+                        _ => panic!("unexpected proof target"),
+                    }
+                })
+                .await;
+            assert_eq!((result.successes, result.total), (1, 1));
+            health.observe(
+                round,
+                result.successes,
+                result.total,
+                result.latency,
+                Instant::now(),
+            );
+            assert_eq!(health.admitted, round == 3);
+        }
+    }
+
     #[tokio::test]
     async fn probe_round_returns_failure_without_panicking_when_all_targets_fail() {
         enum TargetOutcome {

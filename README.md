@@ -108,6 +108,10 @@ smartlb-maintenance doctor
 <a id="how-it-works"></a>
 ## How It Works & Honest Trade-Offs
 
+**With one Wi-Fi connection**, macOS stays on the direct route. The menu shows **Online** once SmartLB verifies direct HTTPS access. Turning on balancing saves the preference. The system proxy can start automatically when two links pass their checks, for example Wi-Fi and USB tethering. Applications explicitly configured for SmartLB's local SOCKS5 listener can still use a single verified link.
+
+SmartLB checks a small HTTPS response from Cloudflare. If it fails or takes longer than 500 ms, Google and Apple's network quality service can also supply the exact expected response. The separate HTTP captive portal check never counts as proof of Internet access.
+
 SmartLB deliberately optimizes for **local transparency, privacy, and zero monthly fees**, so it is important to be clear about what TCP/SOCKS5 load balancing does and does not do:
 
 1. **Multi-connection & multi-tab acceleration**: Browsers, `curl`, package managers, cloud sync tools, and Git open multiple concurrent TCP/TLS streams. SmartLB distributes each connection dynamically across verified uplinks weighted by live latency and capacity.

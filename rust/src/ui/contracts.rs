@@ -154,6 +154,24 @@ impl IfaceStatus {
     pub fn healthy(&self) -> bool {
         self.usable()
     }
+    pub fn wifi_timed_out(&self) -> bool {
+        self.active()
+            && self.hardware_port == "Wi-Fi"
+            && self.bulk_eligible == Some(false)
+            && matches!(self.health.as_str(), "probing" | "suspect" | "quarantined")
+            && self.samples >= 3
+            && self.proof_age_ms.is_some_and(|age| {
+                if age < 0 {
+                    self.loss == 1.0
+                } else {
+                    age >= 30_000
+                }
+            })
+            && [&self.ipv4_probe_error, &self.ipv6_probe_error]
+                .into_iter()
+                .flatten()
+                .any(|error| error.split('+').any(|code| code == "timeout"))
+    }
     pub fn quality(&self) -> f64 {
         let latency = if self.rtt_ms <= 0. {
             0.4

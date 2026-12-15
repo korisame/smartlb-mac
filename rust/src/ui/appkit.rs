@@ -1137,6 +1137,7 @@ impl Ui {
                     self.send(Request::Toggle {
                         enable: !self.snapshot.proxy,
                         retry_now: tag == ACTION_PROXY_RETRY,
+                        lang: self.lang(),
                     });
                     self.render(delegate);
                 }
@@ -2804,6 +2805,8 @@ fn build_overview_tab(
         l.proxy_switching
     } else if snapshot.proxy {
         l.proxy_on
+    } else if snapshot.mode == "direct" && snapshot.net_state == "open" {
+        l.direct_online
     } else {
         l.proxy_off
     };
@@ -2875,7 +2878,11 @@ fn build_overview_tab(
     y += hero_h + 10.;
 
     // 2. Conditional Alert Card (message, cooldown recovery, or captive portal)
-    if let Some(msg) = snapshot.message.as_ref() {
+    if let Some(msg) = snapshot
+        .message
+        .as_deref()
+        .or_else(|| snapshot.network_hint(opts.lang))
+    {
         let mh = compact_height(&view, msg, CONTENT_WIDTH - 24., 10.5, false);
         card(
             &view,
@@ -3135,7 +3142,7 @@ fn build_overview_tab(
         let mut sx = bar_x;
         let gap = if links.len() > 1 { 2. } else { 0. };
         let avail_w = bar_w - gap * (links.len().saturating_sub(1)) as f64;
-        for (idx, frac) in shares.iter().enumerate() {
+        for (idx, frac) in shares.iter().enumerate().filter(|_| healthy > 0) {
             let seg_w = (avail_w * frac).max(4.);
             let swatch = if links[idx].quarantined {
                 theme.danger.clone()
@@ -3165,8 +3172,12 @@ fn build_overview_tab(
                 false,
             );
             let share_txt = format!("{:.0}%", shares[idx] * 100.);
-            let metric_txt = if link.quarantined {
+            let metric_txt = if link.wifi_timed_out() {
+                "Timeout".to_string()
+            } else if link.quarantined {
                 l.status_excluded.to_string()
+            } else if healthy == 0 {
+                l.measuring.to_string()
             } else if link.rtt_ms > 0. {
                 let cap_hint = link
                     .down_mbps

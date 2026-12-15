@@ -8,6 +8,7 @@ pub mod model;
 pub mod native;
 pub mod network;
 pub mod platform;
+mod proof;
 pub mod proxy;
 pub mod rules;
 pub mod speedtest;

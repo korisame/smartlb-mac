@@ -76,6 +76,15 @@ pub struct Snapshot {
     pub cellular_daily_limit_bytes: Option<u64>,
 }
 impl Snapshot {
+    pub fn network_hint(&self, lang: Lang) -> Option<&'static str> {
+        let status = self.status.as_ref()?;
+        (self.mode == "verifica"
+            && self.net_state == "unknown"
+            && !self.wifi_pending
+            && status.healthy() == 0
+            && status.ifaces.iter().any(IfaceStatus::wifi_timed_out))
+        .then_some(super::l10n::tr(lang).wifi_timeout_hint)
+    }
     pub fn line(&self) -> &str {
         self.line_in(Lang::It)
     }
@@ -164,6 +173,7 @@ pub enum Request {
     Toggle {
         enable: bool,
         retry_now: bool,
+        lang: Lang,
     },
     SetPreference(Preference),
     CheckUpdates {
@@ -337,8 +347,11 @@ async fn connectivity_raw(route: &str) -> crate::control::connectivity::Connecti
     )
     .await
 }
-async fn connectivity(h: &mut History, route: &str) -> bool {
-    let r = connectivity_raw(route).await;
+fn record_connectivity(
+    h: &mut History,
+    route: &str,
+    r: crate::control::connectivity::ConnectivityResult,
+) -> bool {
     let ok = r.reachable && !r.target.is_empty();
     let slot = if route == "socks" {
         &mut h.last_socks_err
@@ -577,6 +590,26 @@ fn read_local_policy_summary(state_dir: &std::path::Path) -> (Vec<String>, Optio
     (blocked.into_iter().collect(), limit)
 }
 
+async fn read_status(client: &reqwest::Client) -> Option<Status> {
+    client
+        .get("http://127.0.0.1:8473/status")
+        .timeout(Duration::from_secs(1))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+// Keep testing a configured proxy during a transition. When the system is
+// already direct, only probe SOCKS if balancing can actually be enabled.
+fn should_probe_proxy(daemon: bool, proxy: bool, paths: usize, preference: Preference) -> bool {
+    daemon && (proxy || (paths >= 2 && preference != Preference::Off))
+}
+
 async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Snapshot {
     let coord_paths = paths.clone();
     let policy_dir = paths.state.clone();
@@ -594,18 +627,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
                 .unwrap_or_default()
         },
         listening(),
-        async {
-            match clients
-                .api
-                .get("http://127.0.0.1:8473/status")
-                .timeout(Duration::from_secs(1))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => r.json::<Status>().await.ok(),
-                _ => None,
-            }
-        },
+        read_status(&clients.api),
         async {
             match clients
                 .api
@@ -625,59 +647,29 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         },
         socks_enabled()
     );
-    let paths_count = status
-        .as_ref()
-        .map(|s| s.ifaces.iter().filter(|i| i.usable()).count())
-        .unwrap_or(0);
-    let ((key, device, wifi_state, wifi_captive), proxy_conn_ok) =
-        tokio::join!(wifi(clients, status.as_ref(), h), async {
-            if daemon {
-                let r = connectivity_raw("socks").await;
-                Some(r)
-            } else {
-                None
-            }
-        });
-    let proxy_ok = if let Some(r) = proxy_conn_ok {
-        let ok = r.reachable && !r.target.is_empty();
-        if ok {
-            h.last_socks_err = None;
-        } else {
-            let summary = if r.failures.is_empty() {
-                "unreachable".to_string()
-            } else {
-                r.failures.join("; ")
-            };
-            let should_log = match &h.last_socks_err {
-                Some((prev, at)) => prev != &summary || at.elapsed() >= Duration::from_secs(60),
-                None => true,
-            };
-            if should_log {
-                eprintln!(
-                    "{} app ev=connectivity_fail route=socks err={}",
-                    chrono::Local::now().to_rfc3339(),
-                    summary
-                );
-                h.last_socks_err = Some((summary, Instant::now()));
-            }
-        }
-        ok
+    let paths_count = status.as_ref().map_or(0, Status::healthy);
+    let probe_proxy = should_probe_proxy(daemon, proxy, paths_count, coord.preference);
+    let route = if probe_proxy { "socks" } else { "direct" };
+    let ((key, device, wifi_state, wifi_captive), result) =
+        tokio::join!(wifi(clients, status.as_ref(), h), connectivity_raw(route));
+    let reachable = record_connectivity(h, route, result);
+    let proxy_ok = probe_proxy && reachable;
+    let check_direct = !proxy_ok
+        || !proxy
+        || wifi_captive
+        || coord.preference == Preference::Off
+        || paths_count < 2;
+    let direct_ok = if !probe_proxy {
+        reachable
+    } else if check_direct {
+        record_connectivity(h, "direct", connectivity_raw("direct").await)
     } else {
         false
     };
-    let mut raw_direct = "unknown".to_string();
-    if !proxy_ok || !proxy || wifi_captive || coord.preference == Preference::Off || paths_count < 2
-    {
-        raw_direct = if connectivity(h, "direct").await {
-            "open".into()
-        } else {
-            let a = apple(clients, None).await;
-            if a == "captive" { a } else { "offline".into() }
-        };
-    }
-    let captive = wifi_captive || raw_direct == "captive";
-    let direct_ok = raw_direct == "open";
-    let by_ip = if daemon
+    let direct_captive = check_direct && !direct_ok && apple(clients, None).await == "captive";
+    let captive = wifi_captive || direct_captive;
+    let by_ip = if probe_proxy
+        && paths_count >= 2
         && !proxy_ok
         && !direct_ok
         && let Some(socks_client) = clients.by_ip_socks.as_ref()
@@ -692,7 +684,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
     } else {
         0
     };
-    h.failed = if !proxy_ok && direct_ok {
+    h.failed = if probe_proxy && !proxy_ok && direct_ok {
         if same { h.failed + 1 } else { 1 }
     } else {
         0
@@ -771,7 +763,13 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
             decision.action,
             paths_count,
             daemon,
-            proxy_ok,
+            if !probe_proxy {
+                "skipped"
+            } else if proxy_ok {
+                "true"
+            } else {
+                "false"
+            },
             direct_ok,
             captive,
             coord.generation
@@ -779,7 +777,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         h.last_log = Some(Instant::now());
     }
     h.generation = coord.generation;
-    let is_captive = !proxy_ok && raw_direct == "captive";
+    let is_captive = !proxy_ok && direct_captive;
     Snapshot {
         daemon,
         proxy,
@@ -1247,12 +1245,12 @@ pub fn start(paths: Paths) -> Worker {
                                     );
                                 }
                             }
-                            Request::Toggle { enable, retry_now } => {
+                            Request::Toggle { enable, retry_now, lang } => {
                                 let mut message = None;
                                 let note;
                                 if enable {
                                     let result =
-                                        manual_enable(&mut LiveManualControl(&paths), retry_now)
+                                        manual_enable(&mut LiveManualControl(&paths, client), retry_now, lang)
                                             .await;
                                     message = result.message;
                                     note = result.note;
@@ -1577,9 +1575,10 @@ struct ManualEnableResult {
 }
 trait ManualControl {
     async fn run(&mut self, arguments: Vec<String>) -> CommandResult;
+    async fn verified_paths(&mut self) -> Option<usize>;
     async fn healthy(&mut self) -> bool;
 }
-struct LiveManualControl<'a>(&'a Paths);
+struct LiveManualControl<'a>(&'a Paths, &'a reqwest::Client);
 impl ManualControl for LiveManualControl<'_> {
     async fn run(&mut self, arguments: Vec<String>) -> CommandResult {
         let timeout = if arguments.first().is_some_and(|a| a == "proxy-state") {
@@ -1588,6 +1587,9 @@ impl ManualControl for LiveManualControl<'_> {
             80
         };
         command(self.0.ctl(), &arguments, timeout).await
+    }
+    async fn verified_paths(&mut self) -> Option<usize> {
+        read_status(self.1).await.map(|s| s.healthy())
     }
     async fn healthy(&mut self) -> bool {
         if !listening().await {
@@ -1607,7 +1609,11 @@ impl ManualControl for LiveManualControl<'_> {
         true
     }
 }
-async fn manual_enable(control: &mut impl ManualControl, retry_now: bool) -> ManualEnableResult {
+async fn manual_enable(
+    control: &mut impl ManualControl,
+    retry_now: bool,
+    lang: Lang,
+) -> ManualEnableResult {
     let preference = control.run(strings(&["proxy-pref", "on"])).await;
     if preference.status != 0 {
         return ManualEnableResult {
@@ -1632,11 +1638,19 @@ async fn manual_enable(control: &mut impl ManualControl, retry_now: bool) -> Man
     } else {
         None
     };
+    if control
+        .verified_paths()
+        .await
+        .is_some_and(|count| count < 2)
+    {
+        return ManualEnableResult {
+            message: Some(super::l10n::tr(lang).waiting_for_links.into()),
+            note: "attesa_reti".into(),
+        };
+    }
     if !control.healthy().await {
         return ManualEnableResult {
-            message: Some(
-                "Il proxy non risponde. Riprenderò quando la connessione sarà disponibile.".into(),
-            ),
+            message: Some(super::l10n::tr(lang).proxy_unverified.into()),
             note: "on_non_tentato".into(),
         };
     }
@@ -1688,6 +1702,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
         commands: Vec<Vec<String>>,
         replies: std::collections::VecDeque<CommandResult>,
         healthy: bool,
+        paths: Option<usize>,
         probes: usize,
     }
     impl ManualControl for Fixture {
@@ -1698,6 +1713,9 @@ pub fn manual_contract_self_test() -> Result<(), String> {
                 output: String::new(),
                 stderr: String::new(),
             })
+        }
+        async fn verified_paths(&mut self) -> Option<usize> {
+            self.paths
         }
         async fn healthy(&mut self) -> bool {
             self.probes += 1;
@@ -1716,6 +1734,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
                 })
                 .collect(),
             healthy,
+            paths: Some(2),
             probes: 0,
         }
     }
@@ -1727,21 +1746,33 @@ pub fn manual_contract_self_test() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?
         .block_on(async {
+            for (count, lang) in [(0, Lang::It), (1, Lang::En)] {
+                let mut f = fixture(false, vec![]);
+                f.paths = Some(count);
+                let result = manual_enable(&mut f, false, lang).await;
+                require(
+                    f.commands == vec![strings(&["proxy-pref", "on"])]
+                        && f.probes == 0
+                        && result.message.as_deref()
+                            == Some(super::l10n::tr(lang).waiting_for_links),
+                    "save intent and explain the link requirement before attempting SOCKS",
+                )?;
+            }
             let mut f = fixture(false, vec![]);
-            let result = manual_enable(&mut f, false).await;
+            let result = manual_enable(&mut f, false, Lang::It).await;
             require(
                 f.commands == vec![strings(&["proxy-pref", "on"])]
                     && result.note == "on_non_tentato",
                 "offline click saves intent before health proof",
             )?;
             let mut f = fixture(true, vec![(1, "stato non scrivibile")]);
-            let result = manual_enable(&mut f, false).await;
+            let result = manual_enable(&mut f, false, Lang::It).await;
             require(
                 f.commands.len() == 1 && f.probes == 0 && result.note == "preferenza_fallita",
                 "failed intent write stops without health probe",
             )?;
             let mut f = fixture(true, vec![(0, ""), (3, "cooldown")]);
-            let result = manual_enable(&mut f, false).await;
+            let result = manual_enable(&mut f, false, Lang::It).await;
             require(
                 f.commands.len() == 2
                     && !f.commands[1].iter().any(|a| a == "--force")
@@ -1750,7 +1781,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
             )?;
             let state = r#"{"generation":42,"proxy":"off","consistent":true}"#;
             let mut f = fixture(false, vec![(0, ""), (0, state)]);
-            let _ = manual_enable(&mut f, true).await;
+            let _ = manual_enable(&mut f, true, Lang::It).await;
             require(
                 !f.commands
                     .iter()
@@ -1758,7 +1789,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
                 "retry offline never enables",
             )?;
             let mut f = fixture(true, vec![(0, ""), (0, state)]);
-            let _ = manual_enable(&mut f, true).await;
+            let _ = manual_enable(&mut f, true, Lang::It).await;
             let command = f.commands.last().unwrap();
             require(
                 command.iter().any(|a| a == "--force")
@@ -1770,7 +1801,7 @@ pub fn manual_contract_self_test() -> Result<(), String> {
                 r#"{"generation":42,"proxy":"off","consistent":false}"#,
             ] {
                 let mut f = fixture(true, vec![(0, ""), (0, reply)]);
-                let result = manual_enable(&mut f, true).await;
+                let result = manual_enable(&mut f, true, Lang::It).await;
                 require(
                     f.probes == 0 && f.commands.len() == 2 && result.note == "stato_non_affidabile",
                     "retry rejects untrusted coordinator before proof",
@@ -1792,4 +1823,24 @@ pub fn manual_contract_self_test() -> Result<(), String> {
             )?;
             Ok(())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_socks_only_when_direct_and_balancing_is_unavailable() {
+        for preference in [Preference::On, Preference::Automatic, Preference::Off] {
+            for paths in [0, 1] {
+                assert!(!should_probe_proxy(true, false, paths, preference));
+                assert!(should_probe_proxy(true, true, paths, preference));
+            }
+            assert_eq!(
+                should_probe_proxy(true, false, 2, preference),
+                preference != Preference::Off
+            );
+            assert!(!should_probe_proxy(false, true, 2, preference));
+        }
+    }
 }

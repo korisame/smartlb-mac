@@ -2,7 +2,7 @@
 //! compiled-in Mozilla roots (webpki-roots) so macOS Keychain / trustd boot
 //! delays can never yield an empty RootCertStore; DNS, TLS and payload share
 //! five seconds.
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use crate::proof;
 use serde::Serialize;
 use std::{
     sync::Mutex,
@@ -39,7 +39,17 @@ pub struct ConnectivityResult {
     pub failures: Vec<String>,
 }
 fn targets() -> Vec<Target> {
-    vec![Target { name: "cloudflare-data".into(), url: "https://speed.cloudflare.com/__down?bytes=1024".into(), body: "0".repeat(1024) }, Target { name: "google-data".into(), url: "https://www.google.com/humans.txt".into(), body: "Google is built by a large team of engineers, designers, researchers, robots, and others in many different sites across the globe. It is updated continuously, and built with more tools and technologies than we can shake a stick at. If you'd like to help us out, see careers.google.com.\n".into() }]
+    let primary = Target {
+        name: "cloudflare-data".into(),
+        url: "https://speed.cloudflare.com/__down?bytes=1024".into(),
+        body: "0".repeat(1024),
+    };
+    let [google, apple] = [proof::GOOGLE, proof::APPLE].map(|t| Target {
+        name: t.name.into(),
+        url: format!("https://{}{}", t.host, t.path),
+        body: t.body.into(),
+    });
+    vec![primary, google, apple]
 }
 fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
@@ -131,7 +141,7 @@ async fn payload(client: reqwest::Client, target: &Target) -> Result<(), String>
         .header("User-Agent", "smartlb-connectivity/1")
         .send()
         .await
-        .map_err(|e| format_reqwest_error(&e))?;
+        .map_err(|e| format_reqwest_error(&e.without_url()))?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
@@ -166,22 +176,28 @@ async fn check_with_budget(
         out.failures.push("no connectivity targets".into());
         return out;
     }
-    let mut checks = FuturesUnordered::new();
-    for target in targets {
-        let c = client.clone();
-        checks.push(async move {
-            let r = payload(c, &target).await;
-            (target.name, r)
-        });
+    async fn attempt(client: reqwest::Client, target: &Target) -> Result<String, String> {
+        payload(client, target)
+            .await
+            .map(|()| target.name.clone())
+            .map_err(|e| format!("{}: {e}", target.name))
     }
-    let deadline = tokio::time::sleep(budget);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => { out.failures.push("cancelled".into()); break; },
-            _ = &mut deadline => { out.failures.push("connectivity deadline exceeded".into()); break; },
-            next = checks.next() => match next { None => break, Some((name,Ok(()))) => { out.reachable=true; out.target=name; out.failures.clear(); break; }, Some((name,Err(e))) => out.failures.push(format!("{name}: {e}")) }
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled"),
+        _ = tokio::time::sleep(budget) => Err("connectivity deadline exceeded"),
+        winner = proof::first_success(
+            &targets, proof::STAGGER, |target| attempt(client.clone(), target), &mut out.failures
+        ) => Ok(winner),
+    };
+    match outcome {
+        Ok(Some(name)) => {
+            out.reachable = true;
+            out.target = name;
+            out.failures.clear();
         }
+        Ok(None) => {}
+        Err(error) => out.failures.push(error.into()),
     }
     out.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
     out
@@ -265,6 +281,54 @@ mod tests {
                 result.reachable, reachable,
                 "{status} {body} trusted={trusted}"
             );
+            task.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn stalled_providers_use_only_the_exact_authenticated_fallback() {
+        // Accept TCP in the backlog, but never complete either TLS handshake.
+        let stalls = [
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        ];
+        for (body, reachable) in [("x", true), ("y", false)] {
+            let (client, local, task) = fixture(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{body}")
+                    .into_bytes(),
+                true,
+            )
+            .await;
+            let mut endpoints = targets();
+            for (endpoint, listener) in endpoints.iter_mut().zip(&stalls) {
+                endpoint.url = format!(
+                    "https://localhost:{}/stall",
+                    listener.local_addr().unwrap().port()
+                );
+            }
+            let fallback = endpoints
+                .iter_mut()
+                .find(|t| t.name == "apple-data")
+                .unwrap();
+            fallback.url = local.url;
+            let result = check_with_budget(
+                client,
+                endpoints,
+                CancellationToken::new(),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(result.reachable, reachable);
+            if reachable {
+                assert_eq!(result.target, "apple-data");
+                assert!(result.failures.is_empty());
+            } else {
+                assert!(
+                    result
+                        .failures
+                        .iter()
+                        .any(|s| s.contains("unexpected HTTPS payload"))
+                );
+            }
             task.await.unwrap();
         }
     }

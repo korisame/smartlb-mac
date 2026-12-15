@@ -476,9 +476,7 @@ fn network() -> Result<(), String> {
         "captive timeout carries state until success",
     )?;
     super::worker::manual_contract_self_test()?;
-    println!(
-        "network decision self-test: PASS ({n} policy checks + 7 manual/retry command fixtures)"
-    );
+    println!("network decision self-test: PASS ({n} policy checks + manual/retry fixtures)");
     Ok(())
 }
 fn login() -> Result<(), String> {
@@ -1230,6 +1228,31 @@ fn sample_snapshot() -> Snapshot {
         ..Default::default()
     }
 }
+fn wifi_snapshot(stalled: bool) -> Snapshot {
+    let mut snapshot = sample_snapshot();
+    let status = snapshot.status.as_mut().unwrap();
+    status.ifaces.truncate(1);
+    status.call_shield = None;
+    let wifi = &mut status.ifaces[0];
+    wifi.active_flows = Some(0);
+    wifi.up_mbps = None;
+    wifi.down_mbps = None;
+    wifi.bulk_eligible = Some(!stalled);
+    wifi.automatic_eligible = Some(!stalled);
+    if stalled {
+        wifi.health = "suspect".into();
+        wifi.rtt_ms = 0.;
+        wifi.loss = 1.;
+        wifi.ipv4_probe_error = Some("timeout".into());
+        wifi.proof_age_ms = Some(-1);
+    }
+    snapshot.speedtest = None;
+    snapshot.proxy = false;
+    snapshot.mode = if stalled { "verifica" } else { "direct" }.into();
+    snapshot.net_state = if stalled { "unknown" } else { "open" }.into();
+    snapshot
+}
+
 fn render(flag: &str, path: &Path) -> Result<(), String> {
     let (mtm, _) = headless();
     let en_render = std::env::var("SMARTLB_RENDER_LANG")
@@ -1241,7 +1264,12 @@ fn render(flag: &str, path: &Path) -> Result<(), String> {
         } else {
             "Automatico per i portali compatibili"
         };
-        let view = appkit::panel_view(mtm, &sample_snapshot(), false, true, portal_label, None);
+        let snapshot = match std::env::var("SMARTLB_RENDER_WIFI").as_deref() {
+            Ok("timeout") => wifi_snapshot(true),
+            Ok("direct") => wifi_snapshot(false),
+            _ => sample_snapshot(),
+        };
+        let view = appkit::panel_view(mtm, &snapshot, false, true, portal_label, None);
         appkit::render_view(&view, path)?;
     } else {
         let output_path = if en_render {
@@ -1438,6 +1466,23 @@ fn coordinator(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconnect_hint_requires_persistent_wifi_timeouts_without_a_working_route() {
+        use super::Lang;
+        let mut snapshot = super::wifi_snapshot(true);
+        assert!(snapshot.network_hint(Lang::It).is_some());
+        snapshot.wifi_pending = true;
+        assert!(snapshot.network_hint(Lang::It).is_none());
+        snapshot.wifi_pending = false;
+        snapshot.status.as_mut().unwrap().ifaces[0].proof_age_ms = Some(6_000);
+        assert!(snapshot.network_hint(Lang::En).is_none());
+        snapshot.status.as_mut().unwrap().ifaces[0].proof_age_ms = Some(60_000);
+        assert!(snapshot.network_hint(Lang::En).is_some());
+        snapshot.mode = "direct".into();
+        snapshot.net_state = "open".into();
+        assert!(snapshot.network_hint(Lang::En).is_none());
+        assert!(super::wifi_snapshot(false).network_hint(Lang::En).is_none());
+    }
     #[test]
     fn decision_matrix_preserves_fail_open_and_manual_intent() {
         super::network().unwrap();

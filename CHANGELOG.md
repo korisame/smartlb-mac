@@ -2,6 +2,12 @@
 
 All notable changes to SmartLB are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A single verified Wi-Fi connection now shows **Online** in direct mode. Asking to enable balancing explains the two-link requirement and saves the preference.
+- The menu skips unnecessary SOCKS checks while macOS is already direct and balancing cannot start. HTTPS checks now have an independent Apple fallback for networks where Cloudflare and Google stall.
+
 ## [5.0.0] - 2026-12-06
 
 ### Added
