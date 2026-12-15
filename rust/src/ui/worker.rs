@@ -610,6 +610,22 @@ fn should_probe_proxy(daemon: bool, proxy: bool, paths: usize, preference: Prefe
     daemon && (proxy || (paths >= 2 && preference != Preference::Off))
 }
 
+// An interface can lose admission between the initial status read and
+// smartlbctl's final gate. Never display the requested state as the actual one.
+fn reconcile_activation(decision: &mut Decision, enabled: bool, signals: &Signals) {
+    if decision.action == Transition::Enable && !enabled {
+        let (mode, state) = if signals.captive {
+            ("captive", "captive")
+        } else if signals.direct_ok {
+            ("fallback", "open")
+        } else {
+            ("verifica", "unknown")
+        };
+        decision.mode = mode.into();
+        decision.net_state = state.into();
+    }
+}
+
 async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Snapshot {
     let coord_paths = paths.clone();
     let policy_dir = paths.state.clone();
@@ -697,7 +713,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         by_ip,
         captive,
     };
-    let decision = decide_network(
+    let mut decision = decide_network(
         &signals,
         &DecisionInput {
             proxy_enabled: proxy,
@@ -752,6 +768,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
     } else if decision.action != Transition::Keep {
         h.last_note = "coord_unavailable".into();
     }
+    reconcile_activation(&mut decision, proxy, &signals);
     if h.snapshot.mode != decision.mode
         || h.last_log
             .is_none_or(|t| t.elapsed() > Duration::from_secs(300))
@@ -1828,6 +1845,28 @@ pub fn manual_contract_self_test() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_activation_never_claims_balancing_or_unverified_internet() {
+        for (direct_ok, enabled, mode, state) in [
+            (true, false, "fallback", "open"),
+            (false, false, "verifica", "unknown"),
+            (false, true, "balanced", "open"),
+        ] {
+            let signals = Signals {
+                daemon: true,
+                paths: 2,
+                proxy_ok: true,
+                direct_ok,
+                ..Default::default()
+            };
+            let mut decision = decide_network(&signals, &DecisionInput::default());
+            assert_eq!(decision.action, Transition::Enable);
+            reconcile_activation(&mut decision, enabled, &signals);
+            assert_eq!(decision.mode, mode);
+            assert_eq!(decision.net_state, state);
+        }
+    }
 
     #[test]
     fn skip_socks_only_when_direct_and_balancing_is_unavailable() {
