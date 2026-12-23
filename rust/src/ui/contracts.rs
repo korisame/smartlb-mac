@@ -139,17 +139,22 @@ impl IfaceStatus {
         self.index.unwrap_or(1) > 0
     }
     pub fn usable(&self) -> bool {
-        self.active()
-            && !self.quarantined
-            && (self.health.is_empty() || self.health == "active")
-            && self
+        if !self.active() || self.quarantined {
+            return false;
+        }
+        match self.health.as_str() {
+            // Only the engine can readmit a link during the stability window.
+            "recovering" => self.automatic_eligible == Some(true),
+            "" | "active" => self
                 .automatic_eligible
                 .or(self.bulk_eligible)
                 .unwrap_or_else(|| {
                     self.samples >= 3
                         && self.loss < 0.45
                         && self.sample_age_ms.is_none_or(|a| (0..=4000).contains(&a))
-                })
+                }),
+            _ => false,
+        }
     }
     pub fn healthy(&self) -> bool {
         self.usable()
@@ -202,6 +207,12 @@ impl IfaceStatus {
                     "Internet unverified. Checking recovery; local subnet access remains open."
                         .into()
                 }
+            });
+        }
+        if self.health == "recovering" && self.usable() {
+            return Some(match lang {
+                Lang::It => "Internet verificato. Controllo la stabilità.".into(),
+                Lang::En => "Internet verified. Checking stability.".into(),
             });
         }
         if ["probing", "suspect", "recovering"].contains(&self.health.as_str()) {
@@ -277,7 +288,9 @@ impl IfaceStatus {
         self.probe_error_in(Lang::It)
     }
     pub fn probe_error_in(&self, lang: Lang) -> Option<String> {
-        if !self.quarantined && (self.health.is_empty() || self.health == "active") {
+        if self.usable()
+            || (!self.quarantined && (self.health.is_empty() || self.health == "active"))
+        {
             return None;
         }
         let mut families = vec![];
@@ -484,6 +497,8 @@ pub struct RouteProtectionStatus {
 pub struct Status {
     pub rtt_metric: Option<String>,
     pub ifaces: Vec<IfaceStatus>,
+    #[serde(default, deserialize_with = "bool_or_false")]
+    pub iphone_usb_without_address: bool,
     #[serde(default, deserialize_with = "bool_or_false")]
     pub dns_fallback: bool,
     pub telemetry: Option<Telemetry>,

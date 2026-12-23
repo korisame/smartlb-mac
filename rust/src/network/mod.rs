@@ -395,6 +395,7 @@ fn request_failure(error: reqwest::Error, body: bool) -> io::Error {
 }
 struct State {
     links: BTreeMap<String, Link>,
+    iphone_usb_without_address: bool,
     usage: Usage,
     next_round: u64,
     sequence: u64,
@@ -551,6 +552,9 @@ impl Link {
     }
     fn usable(&self, now: Instant) -> bool {
         self.v4.usable(now, self.fixture) || self.v6.usable(now, self.fixture)
+    }
+    fn has_quarantined_family(&self) -> bool {
+        self.v4.phase == Phase::Quarantined || self.v6.phase == Phase::Quarantined
     }
     fn cancel_probes(&self) {
         self.v4.cancel_probe();
@@ -713,6 +717,7 @@ impl Network {
         let network = Arc::new(Self {
             state: Mutex::new(State {
                 links: BTreeMap::new(),
+                iphone_usb_without_address: false,
                 usage,
                 next_round: 0,
                 sequence: 0,
@@ -952,11 +957,16 @@ impl Network {
         Ok(())
     }
     fn refresh(&self, interfaces: Vec<Interface>) {
+        self.apply_discovery(interfaces.into());
+    }
+    fn apply_discovery(&self, discovery: platform::Discovery) {
         let now = Instant::now();
         let mut state = self.lock();
+        state.iphone_usb_without_address = discovery.iphone_usb_without_address;
         let old_incarnations: Vec<_> = state.links.values().map(|l| l.iface.epoch).collect();
+        let mut invalidated = Vec::new();
         let mut names = HashSet::new();
-        for mut iface in interfaces {
+        for mut iface in discovery.interfaces {
             if iface.index == 0 || iface.name.is_empty() || !names.insert(iface.name.clone()) {
                 continue;
             }
@@ -987,6 +997,9 @@ impl Network {
                 .insert(iface.name.clone(), Link::new(iface, fixture, now))
             {
                 previous.cancel_probes();
+                if previous.usable(now) && !fixture {
+                    invalidated.push((previous.iface.name, "revalidating", "network_changed"));
+                }
             }
         }
         state.links.retain(|name, link| {
@@ -994,6 +1007,9 @@ impl Network {
                 true
             } else {
                 link.cancel_probes();
+                if link.usable(now) {
+                    invalidated.push((name.clone(), "unavailable", "interface_removed"));
+                }
                 false
             }
         });
@@ -1017,6 +1033,13 @@ impl Network {
                 .map(|link| link.iface.epoch)
                 .collect::<Vec<_>>();
         drop(state);
+        // A disappearing address can end an epoch before a probe can fail.
+        // Keep only the device name, never the address, SSID or DNS records.
+        if let Some(stats) = self.telemetry.get() {
+            for (name, kind, reason) in invalidated {
+                stats.record_event(kind, Some(&name), reason, None);
+            }
+        }
         if ssid_changed {
             self.reload_configuration();
         }
@@ -1075,8 +1098,8 @@ impl Network {
                 let fixed = fixed.clone();
                 async move {
                     match fixed {
-                        Some(interfaces) => Ok(interfaces),
-                        None => platform::discover().await,
+                        Some(interfaces) => Ok(interfaces.into()),
+                        None => platform::discover_with_diagnostics().await,
                     }
                 }
             },
@@ -1097,7 +1120,7 @@ impl Network {
         tick_period: Duration,
     ) where
         D: Fn() -> DFut,
-        DFut: std::future::Future<Output = io::Result<Vec<Interface>>> + Send + 'static,
+        DFut: std::future::Future<Output = io::Result<platform::Discovery>> + Send + 'static,
         P: Fn(Arc<Network>, Interface, Family) -> PFut,
         PFut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
     {
@@ -1196,8 +1219,8 @@ impl Network {
                     let result =
                         tokio::select! {biased; _=child.cancelled()=>return false,result=read=>result};
                     tokio::task::spawn_blocking(move || {
-                        let refreshed = if let Ok(interfaces) = result {
-                            network.refresh(interfaces);
+                        let refreshed = if let Ok(discovery) = result {
+                            network.apply_discovery(discovery);
                             true
                         } else { false };
                         network.refresh_configuration();
@@ -1250,14 +1273,14 @@ impl Network {
             .any(|other| other.iface.name != iface.name && other.usable(now));
         let mut became_usable = false;
         let mut became_quarantined = false;
+        let mut lost_admission = false;
         if let Some(link) = state
             .links
             .get_mut(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
         {
             let was_usable = link.usable(now);
-            let was_quarantined = !was_usable
-                && (link.v4.phase == Phase::Quarantined || link.v6.phase == Phase::Quarantined);
+            let was_quarantined = !was_usable && link.has_quarantined_family();
             let down_p = link.down_metrics.pressure(now);
             let up_p = link.up_metrics.pressure(now);
             let throughput =
@@ -1282,10 +1305,10 @@ impl Network {
                 }
             }
             let now_usable = link.usable(now);
-            let now_quarantined = !now_usable
-                && (link.v4.phase == Phase::Quarantined || link.v6.phase == Phase::Quarantined);
+            let now_quarantined = !now_usable && link.has_quarantined_family();
             became_usable = !was_usable && now_usable;
             became_quarantined = !was_quarantined && now_quarantined;
+            lost_admission = was_usable && !now_usable;
             if became_usable {
                 link.automatic_sampled = [false; 3];
                 link.bulk_sampled = false;
@@ -1305,9 +1328,15 @@ impl Network {
                     None,
                 );
             }
-            if became_quarantined {
+            // The final link is monitored without quarantine, but its loss
+            // still matters to clients and should precede the recovery event.
+            if became_quarantined || lost_admission {
                 stats.record_event(
-                    "quarantined",
+                    if became_quarantined {
+                        "quarantined"
+                    } else {
+                        "unavailable"
+                    },
                     Some(&iface.name),
                     "proof_rounds_failed",
                     None,
@@ -2055,11 +2084,13 @@ impl Network {
             .values()
             .any(|other| other.iface.name != iface.name && other.usable(now));
         let dispatched_round = state.next_round;
+        let mut loss = None;
         if let Some(link) = state
             .links
             .get_mut(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
         {
+            let was_usable = hard && link.usable(now);
             for f in [Family::V4, Family::V6] {
                 if family.is_some_and(|known| known != f) {
                     continue;
@@ -2096,6 +2127,17 @@ impl Network {
                     }
                 }
             }
+            if was_usable && !link.usable(now) {
+                loss = Some(if link.has_quarantined_family() {
+                    "quarantined"
+                } else {
+                    "unavailable"
+                });
+            }
+        }
+        drop(state);
+        if let (Some(kind), Some(stats)) = (loss, self.telemetry.get()) {
+            stats.record_event(kind, Some(&iface.name), "bound_path_failed", None);
         }
     }
     pub fn add_bytes(&self, iface: &Interface, up: u64, down: u64) {
@@ -2192,6 +2234,9 @@ impl Network {
         }
     }
     pub fn snapshot(&self) -> Vec<LinkStatus> {
+        self.snapshot_with_diagnostics().0
+    }
+    pub(crate) fn snapshot_with_diagnostics(&self) -> (Vec<LinkStatus>, bool) {
         let now = Instant::now();
         let month = self.cached_month(Duration::from_secs(1));
         let mut state = self.lock();
@@ -2277,7 +2322,7 @@ impl Network {
                 (name, pct)
             })
             .collect();
-        state
+        let links = state
             .links
             .values()
             .map(|link| {
@@ -2324,9 +2369,7 @@ impl Network {
                     down_bandwidth_known: link.down_metrics.capacity(now).is_some(),
                     up_mbps: link.up_metrics.current_mbps(now),
                     down_mbps: link.down_metrics.current_mbps(now),
-                    quarantined: !usable
-                        && (link.v4.phase == Phase::Quarantined
-                            || link.v6.phase == Phase::Quarantined),
+                    quarantined: !usable && link.has_quarantined_family(),
                     standby: link.standby,
                     eligible,
                     automatic_eligible: usable && !link.only_suspect(now),
@@ -2354,7 +2397,8 @@ impl Network {
                     bufferbloat_grade,
                 }
             })
-            .collect()
+            .collect();
+        (links, state.iphone_usb_without_address)
     }
 }
 #[cfg(test)]
@@ -2607,6 +2651,132 @@ mod tests {
     }
     fn fixture(ifs: Vec<Interface>) -> (tempfile::TempDir, Arc<Network>) {
         fixture_with_probe_timeout(ifs, Duration::from_secs(5))
+    }
+    #[test]
+    fn usb_hint_does_not_create_a_link_or_replace_a_working_wifi_epoch() {
+        let wifi = iface("wifi");
+        let (_dir, n) = fixture(vec![wifi.clone()]);
+        let lease = n.acquire_named("wifi", false).unwrap();
+        for attached in [true, false] {
+            n.apply_discovery(platform::Discovery {
+                interfaces: vec![wifi.clone()],
+                iphone_usb_without_address: attached,
+            });
+            let (links, without_address) = n.snapshot_with_diagnostics();
+            assert_eq!(without_address, attached);
+            assert_eq!(links.len(), 1);
+            assert!(links[0].automatic_eligible);
+            assert!(n.can_continue_stream(&lease.iface));
+        }
+    }
+    #[test]
+    fn last_link_recovery_distinguishes_changed_identity_and_removed_interface() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = NetworkConfig::new(dir.path().into());
+        let mut wifi = iface("wifi");
+        wifi.ipv4 = "192.0.2.1".into();
+        wifi.ipv6.clear();
+        config.fixed_interfaces = Some(vec![wifi.clone()]);
+        let n = Network::new(config).unwrap();
+        let stats = crate::telemetry::Telemetry::new();
+        n.attach_telemetry(stats.clone());
+        let admit = || {
+            let path = n.interfaces().remove(0);
+            for round in 1..=3 {
+                n.observe(
+                    &path,
+                    Family::V4,
+                    round,
+                    ProbeOutcome::success(15.0),
+                    Instant::now(),
+                );
+            }
+            assert!(n.can_transfer(&path));
+            path
+        };
+        let original = admit();
+        n.refresh(vec![wifi.clone()]);
+        wifi.ipv4 = "192.0.2.2".into();
+        n.refresh(vec![wifi.clone()]);
+        assert!(!n.has_usable_interface());
+        n.observe(
+            &original,
+            Family::V4,
+            4,
+            ProbeOutcome::success(15.0),
+            Instant::now(),
+        );
+        n.refresh(vec![wifi]);
+        admit();
+        n.refresh(vec![]);
+        n.refresh(vec![]);
+        let events = stats.timeline();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.kind.as_str(), e.detail.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("admitted", "authenticated_proof_admitted"),
+                ("revalidating", "network_changed"),
+                ("admitted", "authenticated_proof_admitted"),
+                ("unavailable", "interface_removed"),
+            ]
+        );
+        assert!(events.iter().all(|e| e.iface.as_deref() == Some("wifi")));
+    }
+    #[test]
+    fn last_link_recovery_reports_bound_path_loss_once_after_both_families_fail() {
+        let (_dir, n) = fixture(vec![iface("wifi")]);
+        let stats = crate::telemetry::Telemetry::new();
+        n.attach_telemetry(stats.clone());
+        let path = n.interfaces().remove(0);
+        let failure = io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
+        n.failed(&path, "192.0.2.1", &failure);
+        assert!(stats.timeline().is_empty());
+        for _ in 0..2 {
+            n.failed(&path, "2001:db8::1", &failure);
+        }
+        assert!(!n.has_usable_interface());
+        let events = stats.timeline();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "unavailable");
+        assert_eq!(events[0].detail, "bound_path_failed");
+    }
+    #[test]
+    fn last_link_recovery_reports_loss_without_false_quarantine() {
+        let mut wifi = iface("wifi");
+        wifi.ipv6.clear();
+        let (_dir, n) = fixture(vec![wifi]);
+        let stats = crate::telemetry::Telemetry::new();
+        n.attach_telemetry(stats.clone());
+        let wifi = n.interfaces().remove(0);
+        let now = Instant::now();
+        n.observe(&wifi, Family::V4, 1, ProbeOutcome::failed("timeout"), now);
+        assert!(n.can_transfer(&wifi));
+        assert!(stats.timeline().is_empty());
+        for round in 2..=5 {
+            n.observe(
+                &wifi,
+                Family::V4,
+                round,
+                ProbeOutcome::failed("timeout"),
+                now,
+            );
+        }
+        assert!(!n.can_transfer(&wifi));
+        assert!(!n.snapshot()[0].quarantined);
+        for round in 6..=8 {
+            n.observe(&wifi, Family::V4, round, ProbeOutcome::success(15.0), now);
+        }
+        let events = stats.timeline();
+        assert_eq!(
+            events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["unavailable", "admitted"]
+        );
+        assert_eq!(events[0].iface.as_deref(), Some("wifi"));
+        assert_eq!(events[0].detail, "proof_rounds_failed");
+        assert!(n.snapshot()[0].automatic_eligible);
     }
     #[test]
     fn probe_diagnostic_clears_only_on_new_positive_round_for_current_epoch() {
@@ -3113,7 +3283,7 @@ mod tests {
                 changed.clone(),
                 move || {
                     let interfaces = interfaces.clone();
-                    async move { Ok(interfaces) }
+                    async move { Ok(interfaces.into()) }
                 },
                 move |network, iface, family| {
                     assert_eq!(iface.name, "affected");
@@ -3222,7 +3392,7 @@ mod tests {
             tokio::spawn(n.clone().run_inner(
                 cancel.clone(),
                 Arc::new(tokio::sync::Notify::new()),
-                std::future::pending::<io::Result<Vec<Interface>>>,
+                std::future::pending::<io::Result<platform::Discovery>>,
                 move |network, iface, _| {
                     let call = calls.fetch_add(1, Ordering::SeqCst);
                     let active = active.clone();
@@ -3320,7 +3490,7 @@ mod tests {
                 changed.clone(),
                 move || {
                     let interfaces = interfaces.clone();
-                    async move { Ok(interfaces) }
+                    async move { Ok(interfaces.into()) }
                 },
                 move |network, iface, family| {
                     assert_eq!(iface.name, "affected");
@@ -3419,7 +3589,7 @@ mod tests {
                 changed.clone(),
                 move || {
                     let interfaces = interfaces.clone();
-                    async move { Ok(interfaces) }
+                    async move { Ok(interfaces.into()) }
                 },
                 move |_, _, _| {
                     let call = calls.fetch_add(1, Ordering::SeqCst);
@@ -3504,7 +3674,7 @@ mod tests {
             tokio::spawn(n.clone().run_inner(
                 cancel.clone(),
                 Arc::new(tokio::sync::Notify::new()),
-                std::future::pending::<io::Result<Vec<Interface>>>,
+                std::future::pending::<io::Result<platform::Discovery>>,
                 move |_, _, _| {
                     let call = calls.fetch_add(1, Ordering::SeqCst);
                     let active = active.clone();
@@ -3630,7 +3800,7 @@ mod tests {
                     async move {
                         let _guard = guard;
                         tokio::time::sleep(Duration::from_secs(10)).await;
-                        Ok(vec![])
+                        Ok(platform::Discovery::default())
                     }
                 },
                 move |_, _, _| {

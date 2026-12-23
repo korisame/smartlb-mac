@@ -366,6 +366,9 @@ async fn status(addr: &str, json_output: bool) -> i32 {
             i["samples"].as_u64().unwrap_or(0)
         );
     }
+    if s["iphone_usb_without_address"].as_bool() == Some(true) && !sufficient_verified_paths(&s) {
+        eprintln!("iPhone USB senza indirizzo IP. Controlla Hotspot personale sull’iPhone.");
+    }
     0
 }
 async fn run_os(path: &str, args: &[&str]) -> bool {

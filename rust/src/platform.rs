@@ -209,6 +209,11 @@ struct Addresses {
     masks: Vec<String>,
     flags: u32,
 }
+impl Addresses {
+    fn has_address(&self) -> bool {
+        !self.v4.is_empty() || self.v6.iter().any(|ip| !ip.is_unicast_link_local())
+    }
+}
 
 fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
     let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -224,11 +229,7 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
         // SAFETY: cur is a non-null node obtained from this still-live list;
         // following ifa_next preserves the allocation and alignment guarantee.
         let i = unsafe { &*cur };
-        if !i.ifa_addr.is_null()
-            && i.ifa_flags & libc::IFF_UP as u32 != 0
-            && i.ifa_flags & libc::IFF_RUNNING as u32 != 0
-            && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
-        {
+        if !i.ifa_addr.is_null() && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0 {
             // SAFETY: each getifaddrs node supplies a valid NUL-terminated
             // ifa_name that remains allocated until freeifaddrs below.
             let name = unsafe { CStr::from_ptr(i.ifa_name) }
@@ -239,7 +240,14 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
             let index = unsafe { libc::if_nametoindex(i.ifa_name) };
             let entry = out.entry(name).or_default();
             entry.index = index;
-            entry.flags |= i.ifa_flags & (libc::IFF_RUNNING | libc::IFF_UP) as u32;
+            // An attached USB phone can be present without an active data
+            // link. Keep its identity for diagnostics, never its old addresses.
+            let required = (libc::IFF_RUNNING | libc::IFF_UP) as u32;
+            if i.ifa_flags & required != required {
+                cur = i.ifa_next;
+                continue;
+            }
+            entry.flags |= required;
             // SAFETY: ifa_addr was checked non-null and points to libc-owned,
             // aligned sockaddr storage live for the whole list traversal.
             let family = unsafe { (*i.ifa_addr).sa_family as i32 };
@@ -508,9 +516,12 @@ async fn cached_hardware_ports(
 ) -> io::Result<BTreeMap<String, String>> {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
-    type PortsCache = (Instant, Vec<(String, u32)>, BTreeMap<String, String>);
+    type PortsCache = (Instant, Vec<(String, u32, u32)>, BTreeMap<String, String>);
     static CACHE: OnceLock<Mutex<Option<PortsCache>>> = OnceLock::new();
-    let topo: Vec<(String, u32)> = addrs.iter().map(|(n, a)| (n.clone(), a.index)).collect();
+    let topo: Vec<_> = addrs
+        .iter()
+        .map(|(n, a)| (n.clone(), a.index, a.flags))
+        .collect();
     if let Some((at, cached_topo, map)) = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -546,7 +557,39 @@ async fn optional_nic_metadata(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub interfaces: Vec<Interface>,
+    pub iphone_usb_without_address: bool,
+}
+impl From<Vec<Interface>> for Discovery {
+    fn from(interfaces: Vec<Interface>) -> Self {
+        Self {
+            interfaces,
+            ..Self::default()
+        }
+    }
+}
+
+fn iphone_usb_without_address(
+    ports: &BTreeMap<String, String>,
+    addrs: &BTreeMap<String, Addresses>,
+) -> bool {
+    ports.iter().any(|(name, port)| {
+        let label = port.to_ascii_lowercase();
+        label.contains("iphone")
+            && label.contains("usb")
+            && addrs
+                .get(name)
+                .is_some_and(|a| a.index != 0 && !a.has_address())
+    })
+}
+
 pub async fn discover() -> io::Result<Vec<Interface>> {
+    Ok(discover_with_diagnostics().await?.interfaces)
+}
+
+pub(crate) async fn discover_with_diagnostics() -> io::Result<Discovery> {
     let addrs = addresses()?;
     #[cfg(target_os = "macos")]
     {
@@ -555,16 +598,14 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
             read_command("/usr/sbin/scutil", &["--dns"])
         );
         let ports = ports?;
+        let iphone_usb_without_address = iphone_usb_without_address(&ports, &addrs);
         let dns = scoped_dns(&dns?);
         let mut tasks = tokio::task::JoinSet::new();
         for (name, a) in addrs {
             let Some(port) = ports.get(&name).cloned() else {
                 continue;
             };
-            if a.index == 0
-                || (a.v4.is_empty() && a.v6.iter().all(Ipv6Addr::is_unicast_link_local))
-                || is_virtual(&name)
-            {
+            if a.index == 0 || !a.has_address() || is_virtual(&name) {
                 continue;
             }
             let resolvers = dns.get(&a.index).cloned().unwrap_or_default();
@@ -623,7 +664,10 @@ pub async fn discover() -> io::Result<Vec<Interface>> {
                 })
             });
         }
-        collect_discovery(tasks).await
+        Ok(Discovery {
+            interfaces: collect_discovery(tasks).await?,
+            iphone_usb_without_address,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -647,6 +691,53 @@ fn is_virtual(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn usb_hint_requires_a_present_iphone_port_without_an_address() {
+        let mut addrs = BTreeMap::new();
+        for label in ["iPhone USB", "USB iPhone"] {
+            let ports = hardware_ports(&format!("Hardware Port: {label}\nDevice: en42\n"));
+            assert!(!iphone_usb_without_address(&ports, &addrs));
+            addrs.insert(
+                "en42".into(),
+                Addresses {
+                    index: 42,
+                    ..Default::default()
+                },
+            );
+            assert!(iphone_usb_without_address(&ports, &addrs));
+            addrs
+                .get_mut("en42")
+                .unwrap()
+                .v6
+                .push("fe80::1".parse().unwrap());
+            assert!(iphone_usb_without_address(&ports, &addrs));
+            addrs
+                .get_mut("en42")
+                .unwrap()
+                .v4
+                .push(Ipv4Addr::new(192, 0, 2, 1));
+            assert!(!iphone_usb_without_address(&ports, &addrs));
+            addrs.get_mut("en42").unwrap().v4.clear();
+            addrs
+                .get_mut("en42")
+                .unwrap()
+                .v6
+                .push("2001:db8::1".parse().unwrap());
+            assert!(!iphone_usb_without_address(&ports, &addrs));
+            addrs.clear();
+        }
+        addrs.insert(
+            "en42".into(),
+            Addresses {
+                index: 42,
+                ..Default::default()
+            },
+        );
+        for label in ["Wi-Fi", "USB Ethernet", "iPhone Bluetooth"] {
+            let ports = hardware_ports(&format!("Hardware Port: {label}\nDevice: en42\n"));
+            assert!(!iphone_usb_without_address(&ports, &addrs));
+        }
+    }
     #[test]
     fn optional_metadata_accepts_normal_absence_but_preserves_transient_failures() {
         let route = "route to: default\n gateway: fe80::1%en7\n";

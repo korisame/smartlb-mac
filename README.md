@@ -110,6 +110,10 @@ smartlb-maintenance doctor
 
 **With one Wi-Fi connection**, macOS stays on the direct route. The menu shows **Online** once SmartLB verifies direct HTTPS access. Turning on balancing saves the preference. The system proxy can start automatically when two links pass their checks, for example Wi-Fi and USB tethering. Applications explicitly configured for SmartLB's local SOCKS5 listener can still use a single verified link.
 
+If an iPhone is attached by USB but has no usable IP address, check Personal Hotspot on the phone. When you have requested balancing, the menu identifies this condition while waiting for a second link. The dashboard and `smartlbctl status` also report it. The API exposes `iphone_usb_without_address` separately from `ifaces`. SmartLB does not enable tethering or change the network service order.
+
+During a short interruption, a new SOCKS5 or HTTP CONNECT request can wait up to two seconds for a verified path within the five-second dial budget. Direct LAN traffic, explicit DNS blocks and SmartLB's own probes skip that wait. Admission still requires three independent HTTPS checks. The menu counts a readmitted link during the stability check only when the engine marks it eligible for automatic traffic. A sustained outage can still cause requests to fail.
+
 SmartLB checks a small HTTPS response from Cloudflare. If it fails or takes longer than 500 ms, Google and Apple's network quality service can also supply the exact expected response. The separate HTTP captive portal check never counts as proof of Internet access.
 
 SmartLB deliberately optimizes for **local transparency, privacy, and zero monthly fees**, so it is important to be clear about what TCP/SOCKS5 load balancing does and does not do:

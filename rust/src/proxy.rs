@@ -34,6 +34,8 @@ const MAX_ACTIVE_FLOWS: usize = 1024;
 const DESCRIPTOR_RESERVE: usize = 128;
 const DESCRIPTORS_PER_FLOW: usize = 4;
 const MAX_PENDING_CONNECTS: usize = 64;
+const DIAL_BUDGET: Duration = Duration::from_secs(5);
+const READMISSION_GRACE: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const ADDRESS_STAGGER: Duration = Duration::from_millis(60);
@@ -756,6 +758,30 @@ impl Server {
             } => preflight,
         };
         let probe = probe_app(&app);
+        let started = Instant::now();
+        // A brief outage can leave every link between its first and third
+        // successful proof. Hold only new WAN requests, with no socket lease
+        // or connect permit. Apply policy and recheck DNS epochs after waking.
+        if !probe
+            && system
+                .as_ref()
+                .is_ok_and(|addrs| !self.direct_lan_only(addrs))
+            && !self.network.has_usable_interface()
+        {
+            let mut changes = self.network.subscribe_admission_changes();
+            let grace = READMISSION_GRACE.min(DIAL_BUDGET.saturating_sub(resolution_elapsed));
+            let deadline = tokio::time::sleep(grace);
+            tokio::pin!(deadline);
+            // Subscribe before checking again so an admission cannot be lost.
+            while !self.network.has_usable_interface() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = &mut deadline => break,
+                    changed = changes.changed() => if changed.is_err() { break; },
+                }
+            }
+        }
         let decision =
             self.rules()
                 .evaluate(&app, &request.host, request.port, &self.network.strategy());
@@ -825,15 +851,11 @@ impl Server {
         };
         let direction = self.traffic.direction(&app, &request.host, request.port);
         self.stats.begin(probe, &strategy);
-        let started = Instant::now();
-        let stale = incarnations != self.network.incarnations();
-        let credited = if stale {
-            Duration::ZERO
-        } else {
-            resolution_elapsed
-        };
-        let resolved = if stale {
-            let resolve_budget = Duration::from_secs(5).saturating_sub(credited);
+        // A changed interface invalidates the answer, not the time already
+        // spent resolving it. Re-resolution shares the original deadline.
+        let credited = resolution_elapsed;
+        let resolved = if incarnations != self.network.incarnations() {
+            let resolve_budget = DIAL_BUDGET.saturating_sub(credited + started.elapsed());
             tokio::select! {
                 _ = cancel.cancelled() => {
                     self.stats.outcome(probe, Outcome::Cancelled, None, credited + started.elapsed());
@@ -847,13 +869,7 @@ impl Server {
             system
         };
         let result = match resolved {
-            Ok(addrs)
-                if !addrs.is_empty()
-                    && addrs.iter().all(|addr| {
-                        is_direct_lan_ip(addr.ip())
-                            && !self.is_legacy_loopback_wan_fixture(addr.ip())
-                    }) =>
-            {
+            Ok(addrs) if self.direct_lan_only(&addrs) => {
                 return self
                     .handle_direct_lan_addrs_with_protocol(
                         client,
@@ -866,7 +882,7 @@ impl Server {
                     .await;
             }
             Ok(addrs) => {
-                let budget = Duration::from_secs(5).saturating_sub(credited + started.elapsed());
+                let budget = DIAL_BUDGET.saturating_sub(credited + started.elapsed());
                 let dial =
                     self.dial_resolved(request, &strategy, direction, bulk, probe, &policy, &addrs);
                 tokio::select! {
@@ -954,6 +970,13 @@ impl Server {
             cancel,
         )
         .await
+    }
+
+    fn direct_lan_only(&self, addrs: &[SocketAddr]) -> bool {
+        !addrs.is_empty()
+            && addrs.iter().all(|addr| {
+                is_direct_lan_ip(addr.ip()) && !self.is_legacy_loopback_wan_fixture(addr.ip())
+            })
     }
 
     fn is_legacy_loopback_wan_fixture(&self, ip: IpAddr) -> bool {
@@ -2279,6 +2302,159 @@ mod tests {
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply[..4], &[5, code, 0, 1]);
     }
+    async fn wait_for_pending_request(
+        network: &Network,
+        task: &tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while network.admission_waiters_for_test() == 0 {
+                assert!(
+                    !task.is_finished(),
+                    "proxy rejected the request before readmission"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_link_recovery_preserves_pending_socks_request() {
+        let (_dir, network, stats, server) = fixture(vec![loopback_iface("wifi")]);
+        assert!(network.set_fixture_admitted("wifi", false));
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = backend.local_addr().unwrap();
+        let (mut client, task) = establish_with_preflight(
+            server,
+            "controlled.test",
+            dest.port(),
+            CancellationToken::new(),
+            async { "browser".into() },
+            async move { Ok(vec![dest]) },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            wait_for_pending_request(&network, &task).await;
+            assert_eq!(network.snapshot()[0].active_flows, 0);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), backend.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(network.set_fixture_admitted("wifi", true));
+            read_ipv4_reply(&mut client, 0).await;
+            let (mut upstream, _) = backend.accept().await.unwrap();
+            client.write_all(b"resumed").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            upstream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"resumed");
+            upstream.shutdown().await.unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(stats.snapshot()["successes"], 1);
+        assert_eq!(network.admission_waiters_for_test(), 0);
+    }
+    #[tokio::test]
+    async fn last_link_recovery_enforces_cellular_rules_on_the_new_interface() {
+        let (dir, network, stats, server) = fixture(vec![loopback_iface("wifi")]);
+        assert!(network.set_fixture_admitted("wifi", false));
+        std::fs::write(
+            dir.path().join("rules.json"),
+            r#"{"rules":[{"app":"heavyapp","strategy":"bandwidth","block_on_cellular":true}]}"#,
+        )
+        .unwrap();
+        server.rules.lock().unwrap().0 = Instant::now() - Duration::from_secs(3);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = backend.local_addr().unwrap();
+        let (mut client, task) = establish_with_preflight(
+            server,
+            "127.0.0.1",
+            dest.port(),
+            CancellationToken::new(),
+            async { "heavyapp".into() },
+            async move { Ok(vec![dest]) },
+        )
+        .await;
+        wait_for_pending_request(&network, &task).await;
+        let mut phone = loopback_iface("phone");
+        phone.cellular = true;
+        network.replace_interfaces_for_test(vec![phone]);
+        tokio::time::timeout(Duration::from_secs(1), read_ipv4_reply(&mut client, 2))
+            .await
+            .unwrap();
+        assert!(is_policy_blocked(&task.await.unwrap().unwrap_err()));
+        assert_eq!(stats.snapshot()["blocked"], 1);
+        assert_eq!(network.admission_waiters_for_test(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), backend.accept())
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn last_link_recovery_is_bounded_cancellable_and_skips_probes_and_blocks() {
+        let (_dir, network, stats, server) = fixture(vec![loopback_iface("wifi")]);
+        assert!(network.set_fixture_admitted("wifi", false));
+        for case in ["probe", "sinkhole", "cancel", "offline"] {
+            let cancel = CancellationToken::new();
+            let (mut client, task) = establish_with_preflight(
+                server.clone(),
+                "controlled.test",
+                443,
+                cancel.clone(),
+                async move {
+                    if case == "probe" {
+                        "smartlbctl".into()
+                    } else {
+                        "browser".into()
+                    }
+                },
+                async move {
+                    if case == "sinkhole" {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            dns::Sinkhole,
+                        ))
+                    } else {
+                        Ok(vec!["127.0.0.1:443".parse().unwrap()])
+                    }
+                },
+            )
+            .await;
+            if case == "cancel" || case == "offline" {
+                wait_for_pending_request(&network, &task).await;
+            }
+            if case == "cancel" {
+                cancel.cancel();
+                tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            } else {
+                let limit = if case == "offline" {
+                    Duration::from_secs(4)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let code = if case == "sinkhole" { 2 } else { 4 };
+                tokio::time::timeout(limit, read_ipv4_reply(&mut client, code))
+                    .await
+                    .unwrap();
+                let error = task.await.unwrap().unwrap_err();
+                assert_eq!(dns::is_sinkhole(&error), case == "sinkhole");
+            }
+            assert_eq!(network.admission_waiters_for_test(), 0);
+            assert_eq!(network.snapshot()[0].active_flows, 0);
+        }
+        assert_eq!(stats.snapshot()["probes"]["failures"], 1);
+        assert_eq!(stats.snapshot()["blocked"], 1);
+        assert_eq!(stats.snapshot()["failures"], 1);
+    }
     #[tokio::test]
     async fn parallel_preflight_waits_for_app_rules_before_connecting() {
         let (_dir, network, stats, server) = fixture(vec![loopback_iface("fixture")]);
@@ -3424,10 +3600,21 @@ mod tests {
 
     #[tokio::test]
     async fn http_connect_relays_traffic_and_pipelined_bytes() {
-        let (_dir, _network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
-        server
-            .legacy_loopback_wan_fixture
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        http_connect_round_trip(false).await;
+    }
+
+    #[tokio::test]
+    async fn last_link_recovery_preserves_http_connect_pipelined_bytes() {
+        tokio::time::timeout(Duration::from_secs(3), http_connect_round_trip(true))
+            .await
+            .unwrap();
+    }
+
+    async fn http_connect_round_trip(recovering: bool) {
+        let (_dir, network, _stats, server) = fixture(vec![loopback_iface("fixture")]);
+        if recovering {
+            assert!(network.set_fixture_admitted("fixture", false));
+        }
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_port = backend.local_addr().unwrap().port();
         let echo = tokio::spawn(async move {
@@ -3451,6 +3638,11 @@ mod tests {
             "CONNECT 127.0.0.1:{backend_port} HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\r\nPING"
         );
         client.write_all(req.as_bytes()).await.unwrap();
+        if recovering {
+            wait_for_pending_request(&network, &proxy_task).await;
+            assert!(!echo.is_finished());
+            assert!(network.set_fixture_admitted("fixture", true));
+        }
         let mut resp = Vec::new();
         let mut byte = [0u8; 1];
         while !resp.ends_with(b"\r\n\r\n") {

@@ -391,7 +391,7 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
         }
     }
     let telemetry = state.stats.snapshot();
-    let link_structs = state.network.snapshot();
+    let (link_structs, iphone_usb_without_address) = state.network.snapshot_with_diagnostics();
     let ssid = state.network.ssid();
     let cell_policy = state.network.cellular_policy();
     let (recovered_today, hedge_wins_today) = state.stats.daily_recovery_counts();
@@ -438,11 +438,20 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
             }
         }
     }
+    let capabilities = json!({
+        "parallel_downloads":true, "automatic_tcp_distribution":true,
+        "automatic_upload_distribution":true, "directional_capacity":true,
+        "http_connect_proxy":state.http_proxy_addr.is_some(), "proxy_pac":true,
+        "bufferbloat_rpm":true, "call_shield":true, "metered_budgets":true,
+        "aggregate_speedtest":true, "system_wide_capture":false, "single_flow_bonding":false,
+        "ipv4":true, "ipv6":true, "udp":false, "native_ui":true
+    });
     Json(json!({
         "engine":"rust", "version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
         "socks_proxy":state.socks_addr.map(|a| a.to_string()),
         "http_proxy":state.http_proxy_addr.map(|a| a.to_string()),
         "rtt_metric":"https_data_transfer", "route_protection":route,
+        "iphone_usb_without_address":iphone_usb_without_address,
         "time":chrono::Local::now().to_rfc3339(), "ssid":ssid,
         "strategy":state.network.strategy(), "scheduler":"directional_load_with_bounded_exploration", "month":state.network.month(),
         "active_profile_preset":state.network.active_profile_preset(),
@@ -454,7 +463,7 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
         "recent_events_count":telemetry.get("recent_events_count").and_then(Value::as_u64).unwrap_or(0),
         "telemetry_scope":"socks_user_payload", "probe_scope":"socks_monitoring_clients; per-family internal proof state is in ifaces",
         "dns_fallback":telemetry.get("dns_fallback").and_then(Value::as_bool).unwrap_or(false), "ifaces":links, "telemetry":telemetry,
-        "capabilities":{"parallel_downloads":true,"automatic_tcp_distribution":true,"automatic_upload_distribution":true,"directional_capacity":true,"http_connect_proxy":state.http_proxy_addr.is_some(),"proxy_pac":true,"bufferbloat_rpm":true,"call_shield":true,"metered_budgets":true,"aggregate_speedtest":true,"system_wide_capture":false,"single_flow_bonding":false,"ipv4":true,"ipv6":true,"udp":false,"native_ui":true}
+        "capabilities":capabilities
     }))
 }
 
@@ -1077,6 +1086,7 @@ const I18N = {
     cap: (d, u) => "Observed cap: " + d + " / " + u,
     measuring: "measuring",
     lblLinks: "Eligible Uplinks",
+    usbHint: "iPhone USB has no IP address. Check Personal Hotspot.",
     flows: (n) => n + (n === 1 ? " active flow" : " active flows"),
     lblVol: "Session Traffic",
     rel: (ok, fail) => ok + " succeeded · " + fail + " failed",
@@ -1142,6 +1152,7 @@ const I18N = {
     cap: (d, u) => "Capacità osservata: " + d + " / " + u,
     measuring: "in misura",
     lblLinks: "Reti Idonee",
+    usbHint: "iPhone USB senza indirizzo IP. Controlla Hotspot personale.",
     flows: (n) => n + (n === 1 ? " flusso attivo" : " flussi attivi"),
     lblVol: "Traffico Sessione",
     rel: (ok, fail) => ok + " riuscite · " + fail + " fallite",
@@ -1217,6 +1228,7 @@ function fmtCap(val, known, t) {
 }
 function healthClass(i) {
   if (i.quarantined || i.health === "quarantined" || i.health === "down" || i.health === "unavailable") return "bad";
+  if (!i.standby && i.health === "recovering" && i.automatic_eligible === true) return "good";
   if (i.standby || (i.health !== "active" && i.health !== "healthy")) return "warn";
   return "good";
 }
@@ -1416,7 +1428,9 @@ function renderTimeline(t) {
   events.slice(0, 60).forEach((ev) => {
     const row = el("div", "tl-row");
     const left = el("div", "tl-left");
-    const cls = ev.kind === "quarantined" || ev.kind === "blocked" ? "pill bad" : (ev.kind === "call_shield" ? "pill violet" : (ev.kind === "budget_stage" || ev.kind === "dns_fallback" ? "pill warn" : "pill good"));
+    const cls = ["quarantined", "blocked", "unavailable"].includes(ev.kind) ? "pill bad"
+      : ev.kind === "call_shield" ? "pill violet"
+      : ["budget_stage", "dns_fallback", "revalidating"].includes(ev.kind) ? "pill warn" : "pill good";
     left.appendChild(el("span", cls, ev.kind));
     if (ev.iface) left.appendChild(el("span", "mono-tag", ev.iface));
     const msTxt = ev.elapsed_ms != null ? " (" + ev.elapsed_ms + "ms)" : "";
@@ -1513,7 +1527,8 @@ function render(s) {
   document.getElementById("kpi-speed").textContent = "↓ " + sumDown.toFixed(1) + " · ↑ " + sumUp.toFixed(1) + " Mbps";
   document.getElementById("kpi-cap").textContent = t.cap(anyCapD ? capDown.toFixed(0) + " Mbps" : t.measuring, anyCapU ? capUp.toFixed(0) + " Mbps" : t.measuring);
   document.getElementById("kpi-links").textContent = elig + " / " + ifaces.length;
-  document.getElementById("kpi-flows").textContent = t.flows(flows);
+  const usbHint = s.iphone_usb_without_address && elig < 2 ? " · " + t.usbHint : "";
+  document.getElementById("kpi-flows").textContent = t.flows(flows) + usbHint;
   const tel = s.telemetry || {};
   const totBytes = Number(tel.down_bytes || 0) + Number(tel.up_bytes || 0);
   document.getElementById("kpi-vol").textContent = fmtBytes(totBytes);

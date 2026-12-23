@@ -78,6 +78,14 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn network_hint(&self, lang: Lang) -> Option<&'static str> {
         let status = self.status.as_ref()?;
+        if status.iphone_usb_without_address
+            && self.preference == Preference::On
+            && !self.wifi_pending
+            && self.net_state != "captive"
+            && status.healthy() < 2
+        {
+            return Some(super::l10n::tr(lang).iphone_usb_hint);
+        }
         (self.mode == "verifica"
             && self.net_state == "unknown"
             && !self.wifi_pending
@@ -769,12 +777,14 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         h.last_note = "coord_unavailable".into();
     }
     reconcile_activation(&mut decision, proxy, &signals);
+    let availability = |s: &Status| (s.healthy(), s.iphone_usb_without_address);
     if h.snapshot.mode != decision.mode
+        || h.snapshot.status.as_ref().map(availability) != status.as_ref().map(availability)
         || h.last_log
             .is_none_or(|t| t.elapsed() > Duration::from_secs(300))
     {
         println!(
-            "{} app ev=decision mode={} action={:?} paths={} daemon={} via_proxy={} direct={} wifi_captive={} generation={}",
+            "{} app ev=decision mode={} action={:?} paths={} daemon={} via_proxy={} direct={} wifi_captive={} generation={} iphone_usb_without_address={}",
             chrono::Local::now().to_rfc3339(),
             decision.mode,
             decision.action,
@@ -789,7 +799,12 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
             },
             direct_ok,
             captive,
-            coord.generation
+            coord.generation,
+            match status.as_ref() {
+                Some(s) if s.iphone_usb_without_address => "true",
+                Some(_) => "false",
+                None => "unknown",
+            }
         );
         h.last_log = Some(Instant::now());
     }

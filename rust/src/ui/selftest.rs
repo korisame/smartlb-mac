@@ -1253,6 +1253,13 @@ fn wifi_snapshot(stalled: bool) -> Snapshot {
     snapshot
 }
 
+fn inactive_usb_snapshot() -> Snapshot {
+    let mut snapshot = wifi_snapshot(false);
+    snapshot.preference = Preference::On;
+    snapshot.status.as_mut().unwrap().iphone_usb_without_address = true;
+    snapshot
+}
+
 fn render(flag: &str, path: &Path) -> Result<(), String> {
     let (mtm, _) = headless();
     let en_render = std::env::var("SMARTLB_RENDER_LANG")
@@ -1267,6 +1274,7 @@ fn render(flag: &str, path: &Path) -> Result<(), String> {
         let snapshot = match std::env::var("SMARTLB_RENDER_WIFI").as_deref() {
             Ok("timeout") => wifi_snapshot(true),
             Ok("direct") => wifi_snapshot(false),
+            Ok("inactive-usb") => inactive_usb_snapshot(),
             _ => sample_snapshot(),
         };
         let view = appkit::panel_view(mtm, &snapshot, false, true, portal_label, None);
@@ -1466,6 +1474,50 @@ fn coordinator(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn usb_hint_is_specific_to_balancing_waiting_for_a_second_link() {
+        use super::{Lang, Preference};
+        let mut snapshot = super::inactive_usb_snapshot();
+        assert!(
+            snapshot
+                .network_hint(Lang::It)
+                .unwrap()
+                .contains("Hotspot personale")
+        );
+        assert!(
+            snapshot
+                .network_hint(Lang::En)
+                .unwrap()
+                .contains("Personal Hotspot")
+        );
+        snapshot.preference = Preference::Off;
+        assert!(snapshot.network_hint(Lang::It).is_none());
+        snapshot.preference = Preference::On;
+        snapshot.wifi_pending = true;
+        assert!(snapshot.network_hint(Lang::It).is_none());
+        snapshot.wifi_pending = false;
+        snapshot.status = super::sample_snapshot().status;
+        snapshot.status.as_mut().unwrap().iphone_usb_without_address = true;
+        assert!(snapshot.network_hint(Lang::It).is_none());
+    }
+    #[test]
+    fn last_link_recovery_counts_only_explicitly_readmitted_links() {
+        let mut status = super::wifi_snapshot(false).status.unwrap();
+        let mut phone = status.ifaces[0].clone();
+        phone.name = "usb".into();
+        phone.hardware_port = "iPhone USB".into();
+        phone.health = "recovering".into();
+        phone.automatic_eligible = Some(true);
+        status.ifaces.push(phone);
+        assert_eq!(status.healthy(), 2);
+        for value in [Some(false), None] {
+            status.ifaces[1].automatic_eligible = value;
+            assert_eq!(status.healthy(), 1);
+        }
+        status.ifaces[1].automatic_eligible = Some(true);
+        status.ifaces[1].quarantined = true;
+        assert_eq!(status.healthy(), 1);
+    }
     #[test]
     fn reconnect_hint_requires_persistent_wifi_timeouts_without_a_working_route() {
         use super::Lang;

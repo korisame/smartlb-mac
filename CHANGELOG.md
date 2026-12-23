@@ -5,6 +5,9 @@ All notable changes to SmartLB are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- New SOCKS5 and HTTP CONNECT requests can survive a brief loss of all verified links. Pending requests recheck network identity and apply current app and data policies before dialing.
+- The menu now recognizes verified links during recovery. The timeline distinguishes failed checks, local path errors, removed interfaces and network changes that require fresh checks, including on the last link.
+- The menu, dashboard and CLI identify a connected iPhone USB port that has no usable IP address without treating it as a second Internet connection.
 - A single verified Wi-Fi connection now shows **Online** in direct mode. Asking to enable balancing explains the two-link requirement and saves the preference.
 - The menu skips unnecessary SOCKS checks while macOS is already direct and balancing cannot start. HTTPS checks now have an independent Apple fallback for networks where Cloudflare and Google stall.
 

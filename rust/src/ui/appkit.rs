@@ -3674,7 +3674,9 @@ fn build_links_tab(
         let top = y;
         let (badge_txt, badge_color) = if link.quarantined {
             (l.status_excluded, theme.danger.clone())
-        } else if matches!(link.health.as_str(), "recovering" | "suspect" | "probing") {
+        } else if !link.healthy()
+            && matches!(link.health.as_str(), "recovering" | "suspect" | "probing")
+        {
             (l.status_verifying, theme.warn.clone())
         } else if link.standby {
             if link.automatic_eligible == Some(true) {
@@ -4872,7 +4874,7 @@ fn network_chips(view: &FlippedView, status: Option<&Status>) {
             if x + width > view.bounds().size.width {
                 break;
             }
-            let healthy = link.health == "active" && !link.quarantined;
+            let healthy = link.healthy();
             let color = if healthy { &theme.ok } else { &theme.warn };
             surface(
                 view,
