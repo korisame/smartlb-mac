@@ -91,7 +91,7 @@ else
 fi
 
 rm -f "$OUT_PATH"
-if /usr/sbin/diskutil help image create from >/dev/null 2>&1; then
+if /usr/sbin/diskutil help image create from 2>&1 | grep -q -- '--volumeName'; then
   /usr/sbin/diskutil image create from \
     --volumeName "SmartLB ${VERSION}" \
     --format UDZO \
