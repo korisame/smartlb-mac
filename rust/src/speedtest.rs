@@ -1721,6 +1721,12 @@ impl SpeedtestManager {
                 };
                 entry.rpm = rpm_for_rtt(eff);
             }
+            let measured_down = entry.single_mbps.max(entry.aggregate_mbps);
+            let measured_up = entry.upload_mbps;
+            if measured_down > 0.0 || measured_up > 0.0 {
+                self.network
+                    .record_speedtest_capacity(&target.iface, measured_down, measured_up);
+            }
         }
 
         let ordered: Vec<LinkSpeedResult> = targets
@@ -1748,7 +1754,7 @@ impl SpeedtestManager {
             mbps(total_up_bytes, agg_upload_elapsed)
         };
         let speedup_factor = (succeeded_count >= 2 && best_single > 0.0 && aggregate_mbps > 0.0)
-            .then(|| aggregate_mbps / best_single);
+            .then_some(aggregate_mbps / best_single);
 
         let mut providers: Vec<String> = Vec::new();
         for l in &ordered {

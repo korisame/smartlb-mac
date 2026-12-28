@@ -1224,6 +1224,8 @@ fn sample_snapshot() -> Snapshot {
         status: Some(status),
         speedtest: Some(speedtest),
         blocked_cellular_apps: vec!["docker".into()],
+        pinned_wifi_apps: vec![],
+        latency_priority_apps: vec![],
         cellular_daily_limit_bytes: Some(3 * 1024 * 1024 * 1024),
         ..Default::default()
     }

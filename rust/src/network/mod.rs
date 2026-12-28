@@ -939,6 +939,47 @@ impl Network {
             link.record_speedtest_bufferbloat(idle_rtt_ms, loaded_rtt_ms, Instant::now());
         }
     }
+    pub(crate) fn record_speedtest_capacity(
+        &self,
+        iface: &Interface,
+        down_mbps: f64,
+        up_mbps: f64,
+    ) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        let cap_update = if let Some(link) = state
+            .links
+            .get_mut(&iface.name)
+            .filter(|l| l.iface.epoch == iface.epoch)
+        {
+            let down = (down_mbps.is_finite() && down_mbps > 0.0).then_some(down_mbps);
+            let up = (up_mbps.is_finite() && up_mbps > 0.0).then_some(up_mbps);
+            if let Some(d) = down {
+                link.down_metrics.set_capacity(d, now);
+                link.down_metrics.set_prior(d);
+            }
+            if let Some(u) = up {
+                link.up_metrics.set_capacity(u, now);
+                link.up_metrics.set_prior(u);
+            }
+            if !link.fixture {
+                let link_ssid = ssid_from_signature(&link.iface.network);
+                let key = network_capacity_key(&link.iface, link_ssid.as_deref());
+                let cache_down = down.filter(|&v| v >= 2.0);
+                let cache_up = up.filter(|&v| v >= 2.0);
+                (cache_down.is_some() || cache_up.is_some()).then_some((key, cache_down, cache_up))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((key, d, u)) = cap_update {
+            state
+                .capacity_cache
+                .update_authoritative(&key, d, u, capacity::now_unix());
+        }
+    }
     fn cached_month(&self, max_age: Duration) -> String {
         let mut cache = self.month_cache.lock().unwrap_or_else(|p| p.into_inner());
         if cache.0.elapsed() < max_age && !cache.1.is_empty() {
@@ -2227,10 +2268,14 @@ impl Network {
                     let key = network_capacity_key(&link.iface, link_ssid.as_deref());
                     let new_down = down_changed.then_some(link.down_metrics.bw_mbps);
                     let new_up = up_changed.then_some(link.up_metrics.bw_mbps);
-                    if let Some(d) = new_down {
+                    if let Some(d) = new_down
+                        && link.down_metrics.prior_mbps.is_none_or(|p| d > p)
+                    {
                         link.down_metrics.set_prior(d);
                     }
-                    if let Some(u) = new_up {
+                    if let Some(u) = new_up
+                        && link.up_metrics.prior_mbps.is_none_or(|p| u > p)
+                    {
                         link.up_metrics.set_prior(u);
                     }
                     Some((key, new_down, new_up))
@@ -2245,7 +2290,7 @@ impl Network {
             if let Some((key, d, u)) = record_cap {
                 state
                     .capacity_cache
-                    .update(&key, d, u, capacity::now_unix());
+                    .update_passive(&key, d, u, capacity::now_unix());
             }
             (!probe).then(|| (state.ssid.clone(), state.cellular_policy))
         };
@@ -2297,7 +2342,7 @@ impl Network {
         if let Some((key, mbps)) = cap_update {
             state
                 .capacity_cache
-                .update(&key, Some(mbps), None, capacity::now_unix());
+                .update_authoritative(&key, Some(mbps), None, capacity::now_unix());
         }
     }
     /// A successful bounded range establishes a conservative initial
@@ -2432,6 +2477,14 @@ impl Network {
                 };
                 let (idle_rtt_ms, loaded_rtt_ms, bufferbloat_ms, rpm, bufferbloat_grade) =
                     link.bufferbloat_stats(now, h.rtt());
+                let eff_down = link
+                    .down_metrics
+                    .capacity(now)
+                    .or_else(|| link.down_metrics.prior_capacity());
+                let eff_up = link
+                    .up_metrics
+                    .capacity(now)
+                    .or_else(|| link.up_metrics.prior_capacity());
                 LinkStatus {
                     iface: link.iface.clone(),
                     health: if stale {
@@ -2452,13 +2505,13 @@ impl Network {
                     loss: h.loss(),
                     score: weight(link, &state.strategy, now),
                     samples: h.samples.len(),
-                    bw_mbps: link.capacity(now).unwrap_or(0.0),
-                    bandwidth_known: link.capacity(now).is_some(),
+                    bw_mbps: eff_down.unwrap_or(0.0),
+                    bandwidth_known: eff_down.is_some(),
                     bandwidth_age_ms: age(link.down_metrics.capacity_at, now),
-                    up_bw_mbps: link.up_metrics.capacity(now).unwrap_or(0.0),
-                    down_bw_mbps: link.down_metrics.capacity(now).unwrap_or(0.0),
-                    up_bandwidth_known: link.up_metrics.capacity(now).is_some(),
-                    down_bandwidth_known: link.down_metrics.capacity(now).is_some(),
+                    up_bw_mbps: eff_up.unwrap_or(0.0),
+                    down_bw_mbps: eff_down.unwrap_or(0.0),
+                    up_bandwidth_known: eff_up.is_some(),
+                    down_bandwidth_known: eff_down.is_some(),
                     up_mbps: link.up_metrics.current_mbps(now),
                     down_mbps: link.down_metrics.current_mbps(now),
                     quarantined: !usable && link.has_quarantined_family(),
@@ -2471,11 +2524,11 @@ impl Network {
                     up_bytes: link.up,
                     down_bytes: link.down,
                     share_pct: shares.get(link.iface.name.as_str()).copied().unwrap_or(0.0),
-                    bytes_share_pct: (total_bytes > 0).then(|| {
-                        (link.up.saturating_add(link.down)) as f64 / total_bytes as f64 * 100.0
-                    }),
+                    bytes_share_pct: (total_bytes > 0).then_some(
+                        (link.up.saturating_add(link.down)) as f64 / total_bytes as f64 * 100.0,
+                    ),
                     conn_share_pct: (total_connections > 0)
-                        .then(|| link.connections as f64 / total_connections as f64 * 100.0),
+                        .then_some(link.connections as f64 / total_connections as f64 * 100.0),
                     ipv4_health: family_label(&link.v4, link.fixture, now),
                     ipv6_health: family_label(&link.v6, link.fixture, now),
                     ipv4_proof_age_ms: age(link.v4.last_proof, now),
@@ -5844,7 +5897,7 @@ mod tests {
         // Pre-seed disk cache using hashed identity.
         let key = network_capacity_key(&wifi, Some("StudioFiber"));
         let mut seed = CapacityCache::default();
-        seed.update(&key, Some(200.0), Some(80.0), capacity::now_unix());
+        seed.update_authoritative(&key, Some(200.0), Some(80.0), capacity::now_unix());
         seed.save(dir.path()).unwrap();
 
         let mut cfg = NetworkConfig::new(dir.path().into());
@@ -5852,12 +5905,27 @@ mod tests {
         cfg.fixed_interfaces = Some(vec![wifi.clone()]);
         let n = Network::new(cfg).unwrap();
         let now = Instant::now();
-        let state = n.lock();
-        let link = state.links.get("en0").unwrap();
-        assert!(link.down_metrics.capacity(now).is_none());
-        let down_cap = link.direction_capacity(FlowDirection::Download, now);
-        let up_cap = link.direction_capacity(FlowDirection::Upload, now);
-        assert!(down_cap > 150.0, "expected warm down prior, got {down_cap}");
-        assert!(up_cap > 60.0, "expected warm up prior, got {up_cap}");
+        {
+            let state = n.lock();
+            let link = state.links.get("en0").unwrap();
+            assert!(link.down_metrics.capacity(now).is_none());
+            let down_cap = link.direction_capacity(FlowDirection::Download, now);
+            let up_cap = link.direction_capacity(FlowDirection::Upload, now);
+            assert!(down_cap > 150.0, "expected warm down prior, got {down_cap}");
+            assert!(up_cap > 60.0, "expected warm up prior, got {up_cap}");
+        }
+        // Public snapshot exposes warm cached capacity instead of 0.0 when idle.
+        let snap = n.snapshot();
+        let en0 = snap.iter().find(|l| l.iface.name == "en0").unwrap();
+        assert!(en0.down_bandwidth_known && en0.up_bandwidth_known);
+        assert!(en0.down_bw_mbps > 150.0 && en0.up_bw_mbps > 60.0);
+
+        // Authoritative speedtest measurement updates live and disk cache.
+        n.record_speedtest_capacity(&en0.iface, 100.0, 40.0);
+        n.persist().unwrap();
+        let reloaded = CapacityCache::load(dir.path());
+        let (cached_d, cached_u) = reloaded.get(&key, capacity::now_unix()).unwrap();
+        assert!((cached_d.unwrap() - 165.0).abs() < 0.1);
+        assert!((cached_u.unwrap() - 66.0).abs() < 0.1);
     }
 }

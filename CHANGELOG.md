@@ -4,6 +4,16 @@ All notable changes to SmartLB are documented in this file.
 
 ## [Unreleased]
 
+## [5.1.1] - 2026-12-28
+
+### Fixed
+- **Clippy 1.101 CI compatibility**: Replaced four `.then(|| ...)` float expressions with `.then_some(...)` in `network/mod.rs`, `speedtest.rs`, and `telemetry.rs` so GitHub Actions CI passes with `-D warnings` on Rust 1.101.
+- **macOS 15 DMG packaging**: Guarded `diskutil image create from --volumeName` behind an explicit help-flag check so macOS 15 runners fall back cleanly to `hdiutil create`.
+
+### Improved
+- **Authoritative vs. passive capacity cache**: Split `capacity-cache.json` updates into `update_passive` (lower-bound only so quiet background traffic never drags down a speedtest measurement) and `update_authoritative` (EWMA for speedtests and saturated downloads), wired speedtest results directly into `record_speedtest_capacity`, and exposed warm cached `down_bw_mbps`/`up_bw_mbps` in `/status` when live windows expire.
+- **1-click Top Apps rules UI**: Added `No 5G`, `Wi-Fi only`, and `Low ping` toggle chips per active app in both the AppKit `Rules` tab and the loopback web dashboard (`/rules`), keeping flags independent and pruning empty rules automatically.
+
 ## [5.1.0] - 2026-12-28
 
 ### Added

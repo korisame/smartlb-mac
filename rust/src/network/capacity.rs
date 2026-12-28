@@ -140,7 +140,44 @@ impl CapacityCache {
         (down.is_some() || up.is_some()).then_some((down, up))
     }
 
-    pub fn update(
+    /// Passive traffic only acts as a lower bound so quiet background flows
+    /// never drag down a real speedtest or saturated download estimate.
+    pub fn update_passive(
+        &mut self,
+        key: &str,
+        down_mbps: Option<f64>,
+        up_mbps: Option<f64>,
+        now_unix: u64,
+    ) {
+        let down = down_mbps.and_then(valid_mbps);
+        let up = up_mbps.and_then(valid_mbps);
+        if down.is_none() && up.is_none() {
+            return;
+        }
+        let mut changed = false;
+        let entry = self.entries.entry(key.to_owned()).or_default();
+        if let Some(d) = down
+            && valid_mbps(entry.down_mbps).is_none_or(|existing| d > existing)
+        {
+            entry.down_mbps = d;
+            changed = true;
+        }
+        if let Some(u) = up
+            && valid_mbps(entry.up_mbps).is_none_or(|existing| u > existing)
+        {
+            entry.up_mbps = u;
+            changed = true;
+        }
+        if changed {
+            entry.updated_unix = now_unix;
+            self.prune(now_unix);
+            self.dirty = true;
+        }
+    }
+
+    /// Authoritative measurements (speedtests and saturated downloads) blend
+    /// via EWMA so real throughput gains or drops are reflected smoothly.
+    pub fn update_authoritative(
         &mut self,
         key: &str,
         down_mbps: Option<f64>,
@@ -155,14 +192,14 @@ impl CapacityCache {
         let entry = self.entries.entry(key.to_owned()).or_default();
         if let Some(d) = down {
             entry.down_mbps = if valid_mbps(entry.down_mbps).is_some() {
-                entry.down_mbps * 0.7 + d * 0.3
+                entry.down_mbps * 0.65 + d * 0.35
             } else {
                 d
             };
         }
         if let Some(u) = up {
             entry.up_mbps = if valid_mbps(entry.up_mbps).is_some() {
-                entry.up_mbps * 0.7 + u * 0.3
+                entry.up_mbps * 0.65 + u * 0.35
             } else {
                 u
             };
@@ -203,7 +240,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut cache = CapacityCache::default();
-        cache.update(&key, Some(120.0), Some(30.0), 1000);
+        cache.update_authoritative(&key, Some(120.0), Some(30.0), 1000);
         cache.save(dir.path()).unwrap();
         let raw = fs::read_to_string(dir.path().join(CACHE_FILE)).unwrap();
         assert!(!raw.contains("PrivateHomeWiFi"));
@@ -222,19 +259,39 @@ mod tests {
     fn ewma_ignores_idle_trickle_and_decays_after_full_trust() {
         let now = now_unix();
         let mut cache = CapacityCache::default();
-        cache.update("k1", Some(100.0), None, now);
-        cache.update("k1", Some(0.5), Some(1.2), now + 10);
+        cache.update_authoritative("k1", Some(100.0), None, now);
+        cache.update_authoritative("k1", Some(0.5), Some(1.2), now + 10);
         let (down, up) = cache.get("k1", now + 20).unwrap();
         assert_eq!(down, Some(100.0));
         assert_eq!(up, None);
 
-        cache.update("k1", Some(200.0), None, now + 30);
+        cache.update_authoritative("k1", Some(200.0), None, now + 30);
         let (down2, _) = cache.get("k1", now + 30).unwrap();
-        assert!((down2.unwrap() - 130.0).abs() < 0.01);
+        assert!((down2.unwrap() - 135.0).abs() < 0.01);
 
         let (decayed, _) = cache.get("k1", now + 30 + MAX_AGE_SECS - 10).unwrap();
-        assert!(decayed.unwrap() < 130.0 && decayed.unwrap() > 80.0);
+        assert!(decayed.unwrap() < 135.0 && decayed.unwrap() > 85.0);
         assert!(cache.get("k1", now + 30 + MAX_AGE_SECS + 10).is_none());
+    }
+
+    #[test]
+    fn passive_traffic_never_lowers_authoritative_speedtest_capacity() {
+        let now = now_unix();
+        let mut cache = CapacityCache::default();
+        cache.update_authoritative("k1", Some(80.0), Some(30.0), now);
+        cache.mark_saved();
+        cache.update_passive("k1", Some(6.5), Some(4.0), now + 5);
+        assert!(!cache.is_dirty());
+        assert_eq!(cache.get("k1", now + 5), Some((Some(80.0), Some(30.0))));
+
+        cache.update_passive("k1", Some(120.0), None, now + 10);
+        assert!(cache.is_dirty());
+        assert_eq!(cache.get("k1", now + 10), Some((Some(120.0), Some(30.0))));
+
+        cache.update_authoritative("k1", Some(50.0), None, now + 20);
+        let (down, up) = cache.get("k1", now + 20).unwrap();
+        assert!((down.unwrap() - 95.5).abs() < 0.01);
+        assert_eq!(up, Some(30.0));
     }
 
     #[test]

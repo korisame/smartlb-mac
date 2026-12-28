@@ -1388,10 +1388,27 @@ impl Ui {
                     }
                 }
             }
-            tag if (30000..40000).contains(&tag) => {
+            tag if (30000..31000).contains(&tag) => {
                 let index = (tag - 30000) as usize;
                 if let Some(app_name) = self.rendered_top_apps.get(index) {
                     self.send(Request::ToggleBlockCellular(app_name.clone()));
+                }
+            }
+            tag if (31000..32000).contains(&tag) => {
+                let index = (tag - 31000) as usize;
+                if let Some(app_name) = self.rendered_top_apps.get(index)
+                    && let Some(wifi_iface) = preferred_wifi_iface(&self.snapshot)
+                {
+                    self.send(Request::TogglePinWifi {
+                        app: app_name.clone(),
+                        wifi_iface,
+                    });
+                }
+            }
+            tag if (32000..33000).contains(&tag) => {
+                let index = (tag - 32000) as usize;
+                if let Some(app_name) = self.rendered_top_apps.get(index) {
+                    self.send(Request::ToggleLatencyPriority(app_name.clone()));
                 }
             }
             _ => {}
@@ -4307,6 +4324,15 @@ fn build_settings_tab(
     view
 }
 
+fn preferred_wifi_iface(snapshot: &Snapshot) -> Option<String> {
+    let ifaces = &snapshot.status.as_ref()?.ifaces;
+    ifaces
+        .iter()
+        .find(|i| !i.cellular && i.hardware_port.to_ascii_lowercase().contains("wi-fi"))
+        .or_else(|| ifaces.iter().find(|i| !i.cellular))
+        .map(|i| i.name.clone())
+}
+
 fn build_rules_tab(
     mtm: MainThreadMarker,
     snapshot: &Snapshot,
@@ -4452,6 +4478,7 @@ fn build_rules_tab(
     y += c2_h + 10.;
 
     // Card 3: Top Apps (Session)
+    let wifi_iface_available = preferred_wifi_iface(snapshot).is_some();
     let apps: &[TopAppStat] = snapshot
         .status
         .as_ref()
@@ -4459,8 +4486,11 @@ fn build_rules_tab(
         .map(|t| t.top_apps.as_slice())
         .unwrap_or(&[]);
     let visible_apps: Vec<&TopAppStat> = apps.iter().take(6).collect();
-    let row_count = visible_apps.len().max(1);
-    let c3_h = 38. + row_count as f64 * 28. + 10.;
+    let c3_h = if visible_apps.is_empty() {
+        72.
+    } else {
+        38. + visible_apps.len() as f64 * 46. + 8.
+    };
     card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c3_h), theme, 12.);
     symbol(
         &view,
@@ -4486,50 +4516,77 @@ fn build_rules_tab(
             true,
         );
     } else {
+        let chip_w = (CONTENT_WIDTH - 28. - 12.) / 3.;
         for (idx, app_stat) in visible_apps.iter().enumerate() {
-            let ry = y + 38. + idx as f64 * 28.;
+            let ry = y + 36. + idx as f64 * 46.;
             single_label(
                 &view,
                 &app_stat.app,
-                rect(PANEL_PAD + 14., ry + 3., 128., 16.),
+                rect(PANEL_PAD + 14., ry + 2., 170., 15.),
                 11.,
                 true,
                 false,
             );
             let stat_str = if app_stat.cellular_bytes > 0 {
                 format!(
-                    "{} (5G {})",
+                    "{} · 5G {} · {}",
                     bytes(app_stat.total_bytes),
-                    bytes(app_stat.cellular_bytes)
+                    bytes(app_stat.cellular_bytes),
+                    app_stat.connections
                 )
             } else {
-                bytes(app_stat.total_bytes)
+                format!("{} · {}", bytes(app_stat.total_bytes), app_stat.connections)
             };
             let st_lbl = single_label(
                 &view,
                 &stat_str,
-                rect(PANEL_PAD + 146., ry + 4., 118., 15.),
-                10.,
+                rect(PANEL_PAD + 186., ry + 3., CONTENT_WIDTH - 200., 14.),
+                9.5,
                 false,
                 true,
             );
-            st_lbl.setFont(Some(&mono_num_font(10., false)));
+            st_lbl.setFont(Some(&mono_num_font(9.5, false)));
             st_lbl.setAlignment(NSTextAlignment::Right);
             let blocked = snapshot
                 .blocked_cellular_apps
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(&app_stat.app));
+            let pinned = snapshot
+                .pinned_wifi_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&app_stat.app));
+            let low_ping = snapshot
+                .latency_priority_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&app_stat.app));
             chip_button(
                 &view,
-                if blocked {
-                    l.rules_block_cellular
-                } else {
-                    l.rules_allow_cellular
-                },
-                rect(PANEL_WIDTH - PANEL_PAD - 14. - 74., ry + 1., 74., 22.),
+                l.rules_no_5g,
+                rect(PANEL_PAD + 14., ry + 20., chip_w, 21.),
                 30000 + idx as isize,
                 target,
                 blocked,
+                theme,
+            );
+            let wifi_btn = chip_button(
+                &view,
+                l.rules_pin_wifi,
+                rect(PANEL_PAD + 14. + chip_w + 6., ry + 20., chip_w, 21.),
+                31000 + idx as isize,
+                target,
+                pinned,
+                theme,
+            );
+            if !wifi_iface_available {
+                wifi_btn.setEnabled(false);
+            }
+            chip_button(
+                &view,
+                l.rules_latency,
+                rect(PANEL_PAD + 14. + 2. * (chip_w + 6.), ry + 20., chip_w, 21.),
+                32000 + idx as isize,
+                target,
+                low_ping,
                 theme,
             );
         }

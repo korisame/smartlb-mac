@@ -73,6 +73,8 @@ pub struct Snapshot {
     pub message: Option<String>,
     pub speedtest: Option<SpeedtestView>,
     pub blocked_cellular_apps: Vec<String>,
+    pub pinned_wifi_apps: Vec<String>,
+    pub latency_priority_apps: Vec<String>,
     pub cellular_daily_limit_bytes: Option<u64>,
 }
 impl Snapshot {
@@ -211,6 +213,11 @@ pub enum Request {
     },
     SetCellularBudgetBytes(Option<u64>),
     ToggleBlockCellular(String),
+    TogglePinWifi {
+        app: String,
+        wifi_iface: String,
+    },
+    ToggleLatencyPriority(String),
     Quit,
     Panic,
     MigratePreference(Option<String>),
@@ -585,19 +592,87 @@ async fn wifi(
     );
     (candidate.key, candidate.device, state, pending)
 }
-fn read_local_policy_summary(state_dir: &std::path::Path) -> (Vec<String>, Option<u64>) {
+fn read_local_policy_summary(
+    state_dir: &std::path::Path,
+) -> (Vec<String>, Vec<String>, Vec<String>, Option<u64>) {
     let rules = crate::rules::RuleSet::load_user_only(state_dir);
     let mut blocked = BTreeSet::new();
+    let mut pinned = BTreeSet::new();
+    let mut latency = BTreeSet::new();
     for rule in rules.rules {
-        if rule.block_on_cellular && !rule.app.is_empty() {
-            blocked.insert(rule.app);
+        if rule.app.is_empty() || !rule.host.is_empty() || rule.port != 0 {
+            continue;
+        }
+        if rule.block_on_cellular {
+            blocked.insert(rule.app.clone());
+        }
+        if rule.pin_iface.is_some() {
+            pinned.insert(rule.app.clone());
+        }
+        if rule.strategy == "latency" {
+            latency.insert(rule.app);
         }
     }
     let limit = fs::read(state_dir.join("budgets.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<crate::budgets::BudgetConfig>(&bytes).ok())
         .and_then(|cfg| cfg.rules.get("cellular").and_then(|r| r.daily_limit_bytes));
-    (blocked.into_iter().collect(), limit)
+    (
+        blocked.into_iter().collect(),
+        pinned.into_iter().collect(),
+        latency.into_iter().collect(),
+        limit,
+    )
+}
+
+fn apply_app_rule_mutation(
+    rules: &mut crate::rules::RuleSet,
+    app: &str,
+    mutate: impl FnOnce(&mut crate::rules::Rule),
+) -> Result<(), String> {
+    let clean = app.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Err("Nome app mancante.".to_string());
+    }
+    if let Some(idx) = rules
+        .rules
+        .iter()
+        .position(|r| r.app == clean && r.host.is_empty() && r.port == 0)
+    {
+        mutate(&mut rules.rules[idx]);
+        if rules.rules[idx].strategy.is_empty()
+            && !rules.rules[idx].block_on_cellular
+            && rules.rules[idx].pin_iface.is_none()
+        {
+            rules.rules.remove(idx);
+        }
+    } else {
+        let mut rule = crate::rules::Rule {
+            app: clean,
+            ..Default::default()
+        };
+        mutate(&mut rule);
+        if !rule.strategy.is_empty() || rule.block_on_cellular || rule.pin_iface.is_some() {
+            rules.rules.push(rule);
+        }
+    }
+    Ok(())
+}
+
+async fn mutate_app_rule(
+    paths: &Paths,
+    client: &reqwest::Client,
+    app: &str,
+    mutate: impl FnOnce(&mut crate::rules::Rule),
+) -> Result<(), String> {
+    let current = api_request(paths, client, "/rules", None).await?;
+    let mut rules: crate::rules::RuleSet =
+        serde_json::from_value(current).map_err(|e| e.to_string())?;
+    apply_app_rule_mutation(&mut rules, app, mutate)?;
+    let payload = serde_json::to_value(&rules).map_err(|e| e.to_string())?;
+    api_put_request(paths, client, "/rules", payload)
+        .await
+        .map(|_| ())
 }
 
 async fn read_status(client: &reqwest::Client) -> Option<Status> {
@@ -644,7 +719,12 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         daemon,
         status,
         speedtest,
-        (blocked_cellular_apps, cellular_daily_limit_bytes),
+        (
+            blocked_cellular_apps,
+            pinned_wifi_apps,
+            latency_priority_apps,
+            cellular_daily_limit_bytes,
+        ),
         mut proxy,
     ) = tokio::join!(
         async move {
@@ -835,6 +915,8 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
         message: h.snapshot.message.take(),
         speedtest,
         blocked_cellular_apps,
+        pinned_wifi_apps,
+        latency_priority_apps,
         cellular_daily_limit_bytes,
     }
 }
@@ -1554,36 +1636,50 @@ pub fn start(paths: Paths) -> Worker {
                                 });
                             }
                             Request::ToggleBlockCellular(app) => {
-                                let result = async {
-                                    let clean = app.trim().to_ascii_lowercase();
-                                    if clean.is_empty() {
-                                        return Err("Nome app mancante.".to_string());
-                                    }
-                                    let current = api_request(&paths, client, "/rules", None).await?;
-                                    let mut rules: crate::rules::RuleSet =
-                                        serde_json::from_value(current).map_err(|e| e.to_string())?;
-                                    if let Some(idx) = rules
-                                        .rules
-                                        .iter()
-                                        .position(|r| r.app == clean && r.host.is_empty() && r.port == 0)
-                                    {
-                                        rules.rules[idx].block_on_cellular = !rules.rules[idx].block_on_cellular;
-                                        if rules.rules[idx].strategy.is_empty()
-                                            && !rules.rules[idx].block_on_cellular
-                                            && rules.rules[idx].pin_iface.is_none()
-                                        {
-                                            rules.rules.remove(idx);
+                                let result = mutate_app_rule(&paths, client, &app, |r| {
+                                    r.block_on_cellular = !r.block_on_cellular;
+                                })
+                                .await;
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::TogglePinWifi { app, wifi_iface } => {
+                                let clean_iface = wifi_iface.trim().to_string();
+                                let result = if clean_iface.is_empty() {
+                                    Err("Nessuna interfaccia Wi-Fi attiva.".to_string())
+                                } else {
+                                    mutate_app_rule(&paths, client, &app, |r| {
+                                        if r.pin_iface.as_deref() == Some(clean_iface.as_str()) {
+                                            r.pin_iface = None;
+                                        } else {
+                                            r.pin_iface = Some(clean_iface);
                                         }
+                                    })
+                                    .await
+                                };
+                                history.snapshot.message = result.err();
+                                let snapshot = evaluate(&paths, &clients, &mut history).await;
+                                history.snapshot = snapshot.clone();
+                                history.snapshot.message = None;
+                                let _ = events.send(Event::Snapshot {
+                                    snapshot: Box::new(snapshot),
+                                    manual: true,
+                                });
+                            }
+                            Request::ToggleLatencyPriority(app) => {
+                                let result = mutate_app_rule(&paths, client, &app, |r| {
+                                    if r.strategy == "latency" {
+                                        r.strategy.clear();
                                     } else {
-                                        rules.rules.push(crate::rules::Rule {
-                                            app: clean,
-                                            block_on_cellular: true,
-                                            ..Default::default()
-                                        });
+                                        r.strategy = "latency".to_string();
                                     }
-                                    let payload = serde_json::to_value(&rules).map_err(|e| e.to_string())?;
-                                    api_put_request(&paths, client, "/rules", payload).await
-                                }
+                                })
                                 .await;
                                 history.snapshot.message = result.err();
                                 let snapshot = evaluate(&paths, &clients, &mut history).await;
@@ -1909,5 +2005,27 @@ mod tests {
             );
             assert!(!should_probe_proxy(false, true, 2, preference));
         }
+    }
+
+    #[test]
+    fn app_rule_mutation_toggles_flags_independently_and_prunes_empty_rule() {
+        let mut set = crate::rules::RuleSet::default();
+        apply_app_rule_mutation(&mut set, "Docker", |r| r.block_on_cellular = true).unwrap();
+        assert_eq!(set.rules.len(), 1);
+        assert!(set.rules[0].block_on_cellular);
+
+        apply_app_rule_mutation(&mut set, "docker", |r| r.pin_iface = Some("en0".into())).unwrap();
+        apply_app_rule_mutation(&mut set, "docker", |r| r.strategy = "latency".into()).unwrap();
+        assert_eq!(set.rules.len(), 1);
+        assert!(set.rules[0].block_on_cellular);
+        assert_eq!(set.rules[0].pin_iface.as_deref(), Some("en0"));
+        assert_eq!(set.rules[0].strategy, "latency");
+
+        apply_app_rule_mutation(&mut set, "docker", |r| r.block_on_cellular = false).unwrap();
+        assert_eq!(set.rules.len(), 1);
+        apply_app_rule_mutation(&mut set, "docker", |r| r.pin_iface = None).unwrap();
+        assert_eq!(set.rules.len(), 1);
+        apply_app_rule_mutation(&mut set, "docker", |r| r.strategy.clear()).unwrap();
+        assert!(set.rules.is_empty());
     }
 }

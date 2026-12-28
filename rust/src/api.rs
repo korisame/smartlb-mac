@@ -1193,6 +1193,7 @@ a:hover{text-decoration:underline}
               <th id="th-vol">Traffic</th>
               <th id="th-cell">Cellular</th>
               <th id="th-flows">Flows</th>
+              <th id="th-actions">Actions</th>
             </tr>
           </thead>
           <tbody id="apps-tbody"></tbody>
@@ -1363,6 +1364,7 @@ let lastStatus = null;
 let lastTimeline = [];
 let lastSpeedtest = null;
 let lastDownloads = [];
+let lastRules = { default: "", rules: [] };
 
 function sessionToken() {
   return sessionStorage.getItem(TOKEN_KEY) || "";
@@ -1781,10 +1783,42 @@ function render(s) {
   document.getElementById("apps-count").textContent = apps.length + " apps";
   const tbody = document.getElementById("apps-tbody");
   tbody.replaceChildren();
+  const wifiIface = (ifaces.find((i) => !i.cellular && String(i.hardware_port || "").toLowerCase().includes("wi-fi")) || ifaces.find((i) => !i.cellular) || {}).name || "";
+  const rulesList = Array.isArray(lastRules.rules) ? lastRules.rules : [];
+  const ruleForApp = (name) => rulesList.find((r) => String(r.app || "").toLowerCase() === String(name || "").toLowerCase() && !r.host && !(Number(r.port) > 0));
+  const toggleAppRule = async (appName, kind) => {
+    const tok = sessionToken();
+    if (!tok) {
+      document.getElementById("unlock-drawer").style.display = "block";
+      document.getElementById("tok-input").focus();
+      return;
+    }
+    const clean = String(appName || "").trim().toLowerCase();
+    if (!clean) return;
+    const nextRules = rulesList.map((r) => Object.assign({}, r));
+    let idx = nextRules.findIndex((r) => String(r.app || "").toLowerCase() === clean && !r.host && !(Number(r.port) > 0));
+    if (idx === -1) {
+      nextRules.push({ app: clean, host: "", port: 0, strategy: "", category: "", block_on_cellular: false });
+      idx = nextRules.length - 1;
+    }
+    const r = nextRules[idx];
+    if (kind === "block5g") r.block_on_cellular = !r.block_on_cellular;
+    if (kind === "wifi" && wifiIface) r.pin_iface = r.pin_iface === wifiIface ? null : wifiIface;
+    if (kind === "latency") r.strategy = r.strategy === "latency" ? "" : "latency";
+    if (!r.strategy && !r.block_on_cellular && !r.pin_iface) nextRules.splice(idx, 1);
+    const body = { default: lastRules.default || "", rules: nextRules };
+    const res = await fetch("/rules", {
+      method: "PUT",
+      headers: { "Authorization": "Bearer " + tok, "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).catch(() => null);
+    if (res && res.ok) lastRules = body;
+    update();
+  };
   if (apps.length === 0) {
     const tr = document.createElement("tr");
     const td = el("td", "panel-meta", t.noApps);
-    td.colSpan = 4;
+    td.colSpan = 5;
     tr.appendChild(td);
     tbody.appendChild(tr);
   } else {
@@ -1794,6 +1828,21 @@ function render(s) {
       tr.appendChild(el("td", "", fmtBytes(a.total_bytes)));
       tr.appendChild(el("td", "", fmtBytes(a.cellular_bytes)));
       tr.appendChild(el("td", "", String(a.connections || 0) + (a.blocked ? " (" + a.blocked + " blk)" : "")));
+      const tdAct = el("td", "");
+      const wrap = el("div", "ep-list");
+      const r = ruleForApp(a.app);
+      const mkBtn = (label, active, kind, disabled) => {
+        const b = el("button", "btn sm" + (active ? " primary" : ""), label);
+        b.type = "button";
+        if (disabled) b.disabled = true;
+        b.addEventListener("click", () => toggleAppRule(a.app, kind));
+        return b;
+      };
+      wrap.appendChild(mkBtn("No 5G", Boolean(r && r.block_on_cellular), "block5g", false));
+      wrap.appendChild(mkBtn("Wi-Fi", Boolean(r && r.pin_iface), "wifi", !wifiIface));
+      wrap.appendChild(mkBtn(lang === "it" ? "Latenza" : "Latency", Boolean(r && r.strategy === "latency"), "latency", false));
+      tdAct.appendChild(wrap);
+      tr.appendChild(tdAct);
       tbody.appendChild(tr);
     });
   }
@@ -1888,17 +1937,19 @@ async function update() {
     const reqs = [
       fetch("/status", { cache: "no-store" }),
       fetch("/timeline", { cache: "no-store" }),
-      fetch("/speedtest", { cache: "no-store" })
+      fetch("/speedtest", { cache: "no-store" }),
+      fetch("/rules", { cache: "no-store" })
     ];
     if (tok) {
       reqs.push(fetch("/downloads", { cache: "no-store", headers: { "Authorization": "Bearer " + tok } }));
     }
-    const [rStatus, rTl, rSt, rDl] = await Promise.all(reqs);
+    const [rStatus, rTl, rSt, rRules, rDl] = await Promise.all(reqs);
     if (!rStatus.ok) throw new Error("HTTP " + rStatus.status);
     const s = await rStatus.json();
     lastStatus = s;
     if (rTl && rTl.ok) lastTimeline = await rTl.json();
     if (rSt && rSt.ok) lastSpeedtest = await rSt.json();
+    if (rRules && rRules.ok) lastRules = await rRules.json();
     if (rDl && rDl.ok) lastDownloads = await rDl.json();
     const ifaces = Array.isArray(s.ifaces) ? s.ifaces : [];
     const sumD = ifaces.reduce((a, i) => a + Number(i.down_mbps || 0), 0);

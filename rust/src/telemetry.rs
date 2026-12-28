@@ -443,7 +443,7 @@ impl Telemetry {
             .collect();
         let total_bytes: u64 = windowed.values().map(|v| v.0).fold(0, u64::saturating_add);
         let total_conns: u64 = windowed.values().map(|v| v.1).fold(0, u64::saturating_add);
-        let ifaces:BTreeMap<_,_>=s.ifaces.iter().map(|(name,f)| {let (bytes,conns)=windowed[name];(name,json!({"up_bytes":f.up,"down_bytes":f.down,"probe_up_bytes":f.probe_up,"probe_down_bytes":f.probe_down,"bytes_share_pct":(total_bytes>0).then(||bytes as f64*100.0/total_bytes as f64),"conn_share_pct":(total_conns>0).then(||conns as f64*100.0/total_conns as f64)}))}).collect();
+        let ifaces:BTreeMap<_,_>=s.ifaces.iter().map(|(name,f)| {let (bytes,conns)=windowed[name];(name,json!({"up_bytes":f.up,"down_bytes":f.down,"probe_up_bytes":f.probe_up,"probe_down_bytes":f.probe_down,"bytes_share_pct":(total_bytes>0).then_some(bytes as f64*100.0/total_bytes as f64),"conn_share_pct":(total_conns>0).then_some(conns as f64*100.0/total_conns as f64)}))}).collect();
         let mut apps: Vec<_> = s.apps.iter().collect();
         apps.sort_by(|(an, a), (bn, b)| {
             b.up.saturating_add(b.down)
