@@ -11,13 +11,12 @@ on:
         required: true
         type: string
       runner:
-        description: "macOS runner label (fallback when macos-15 queue is saturated)"
+        description: "Apple Silicon macOS runner label (fallback if macos-15 is queued)"
         required: false
         type: choice
         options:
           - macos-15
-          - macos-14
-          - macos-15-intel
+          - macos-26
         default: macos-15
 
 permissions:
@@ -32,7 +31,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -114,7 +113,7 @@ jobs:
           } >> release_notes.md
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: SmartLB ${{ steps.meta.outputs.tag }}
