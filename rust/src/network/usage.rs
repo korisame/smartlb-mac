@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::Path,
 };
@@ -22,8 +22,10 @@ pub(super) struct Usage {
 impl Usage {
     pub fn load(dir: &Path) -> io::Result<(Self, File)> {
         if !dir.exists() {
-            fs::create_dir_all(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
         }
         let lock = OpenOptions::new()
             .create(true)
@@ -31,6 +33,7 @@ impl Usage {
             .read(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dir.join("usage-rust.lock"))?;
         // The lock lives for the entire Network lifetime. Go must be stopped by
         // the coordinator before production starts; it does not honor this lock.
@@ -42,10 +45,19 @@ impl Usage {
                 "usage file already owned by a Rust daemon",
             ));
         }
-        let mut usage = match fs::read(dir.join("usage.json")) {
-            Ok(data) => serde_json::from_slice::<Self>(&data).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("usage.json: {e}"))
-            })?,
+        let usage_path = dir.join("usage.json");
+        let mut usage = match fs::read(&usage_path) {
+            Ok(data) => match serde_json::from_slice::<Self>(&data) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let corrupt = dir.join("usage.json.corrupt");
+                    let _ = fs::rename(&usage_path, &corrupt);
+                    eprintln!(
+                        "smartlbd-rust ev=usage_corrupt quarantined=usage.json.corrupt err={e}"
+                    );
+                    Self::default()
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error),
         };
@@ -75,10 +87,12 @@ impl Usage {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)?;
             file.write_all(&serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
+            drop(file);
             fs::rename(&path, dir.join("usage.json"))?;
             File::open(dir)?.sync_all()
         })();
@@ -92,6 +106,16 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn corrupt_usage_json_is_quarantined_and_defaults_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("usage.json"), b"{not-valid-json").unwrap();
+        let (usage, _lock) = Usage::load(d.path()).unwrap();
+        assert!(usage.used.is_empty());
+        assert!(d.path().join("usage.json.corrupt").is_file());
+    }
     #[test]
     fn resets_old_month_before_add() {
         let d = tempfile::tempdir().unwrap();
@@ -132,9 +156,10 @@ mod tests {
     fn corrupt_usage_is_preserved() {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("usage.json"), "broken").unwrap();
-        assert!(Usage::load(d.path()).is_err());
+        let (usage, _lock) = Usage::load(d.path()).unwrap();
+        assert!(usage.used.is_empty());
         assert_eq!(
-            fs::read_to_string(d.path().join("usage.json")).unwrap(),
+            fs::read_to_string(d.path().join("usage.json.corrupt")).unwrap(),
             "broken"
         );
     }

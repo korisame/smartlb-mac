@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -381,10 +381,13 @@ fn record_connectivity(
         let summary = if r.failures.is_empty() {
             "unreachable".to_string()
         } else {
-            r.failures.join("; ")
+            let mut sorted = r.failures.clone();
+            sorted.sort();
+            sorted.dedup();
+            sorted.join("; ")
         };
         let should_log = match slot {
-            Some((prev, at)) => prev != &summary || at.elapsed() >= Duration::from_secs(60),
+            Some((prev, at)) => prev != &summary || at.elapsed() >= Duration::from_secs(300),
             None => true,
         };
         if should_log {
@@ -675,11 +678,19 @@ async fn mutate_app_rule(
         .map(|_| ())
 }
 
-async fn read_status(client: &reqwest::Client) -> Option<Status> {
-    client
+async fn read_status(client: &reqwest::Client, state_dir: Option<&Path>) -> Option<Status> {
+    let mut req = client
         .get("http://127.0.0.1:8473/status")
-        .timeout(Duration::from_secs(1))
-        .send()
+        .timeout(Duration::from_secs(1));
+    if let Some(dir) = state_dir
+        && let Ok(tok) = tokio::fs::read_to_string(dir.join("api-token")).await
+    {
+        let trimmed = tok.trim();
+        if trimmed.len() >= 16 {
+            req = req.bearer_auth(trimmed);
+        }
+    }
+    req.send()
         .await
         .ok()?
         .error_for_status()
@@ -733,7 +744,7 @@ async fn evaluate(paths: &Paths, clients: &ProbeClients, h: &mut History) -> Sna
                 .unwrap_or_default()
         },
         listening(),
-        read_status(&clients.api),
+        read_status(&clients.api, Some(&paths.state)),
         async {
             match clients
                 .api
@@ -1730,7 +1741,9 @@ impl ManualControl for LiveManualControl<'_> {
         command(self.0.ctl(), &arguments, timeout).await
     }
     async fn verified_paths(&mut self) -> Option<usize> {
-        read_status(self.1).await.map(|s| s.healthy())
+        read_status(self.1, Some(&self.0.state))
+            .await
+            .map(|s| s.healthy())
     }
     async fn healthy(&mut self) -> bool {
         if !listening().await {
@@ -2027,5 +2040,29 @@ mod tests {
         assert_eq!(set.rules.len(), 1);
         apply_app_rule_mutation(&mut set, "docker", |r| r.strategy.clear()).unwrap();
         assert!(set.rules.is_empty());
+    }
+
+    #[test]
+    fn record_connectivity_deduplicates_reordered_failures() {
+        let mut h = History::default();
+        let r1 = crate::control::connectivity::ConnectivityResult {
+            reachable: false,
+            target: String::new(),
+            failures: vec!["google".into(), "cloudflare".into(), "apple".into()],
+            elapsed_ms: 0.0,
+        };
+        let r2 = crate::control::connectivity::ConnectivityResult {
+            reachable: false,
+            target: String::new(),
+            failures: vec!["apple".into(), "google".into(), "cloudflare".into()],
+            elapsed_ms: 0.0,
+        };
+        assert!(!record_connectivity(&mut h, "direct", r1));
+        let (first_msg, first_at) = h.last_direct_err.clone().unwrap();
+        assert_eq!(first_msg, "apple; cloudflare; google");
+        assert!(!record_connectivity(&mut h, "direct", r2));
+        let (second_msg, second_at) = h.last_direct_err.clone().unwrap();
+        assert_eq!(second_msg, first_msg);
+        assert_eq!(second_at, first_at);
     }
 }

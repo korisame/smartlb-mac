@@ -136,7 +136,7 @@ impl NetworkConfig {
             config_dir,
             strategy: "balanced".into(),
             probe_timeout: std::time::Duration::from_secs(5),
-            discovery_interval: std::time::Duration::from_secs(5),
+            discovery_interval: std::time::Duration::from_secs(30),
             fixed_interfaces: None,
             allow_loopback_tests: false,
         }

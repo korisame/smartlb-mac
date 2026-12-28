@@ -6,7 +6,11 @@ use super::{
 };
 use crate::model::HEALTH_PROOF_FRESHNESS;
 use serde::{Deserialize, Serialize};
-use std::{io, path::PathBuf, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -73,12 +77,25 @@ struct Published {
     status: RouteGuardStatus,
     observed_unix: u64,
 }
-fn publish(dir: &std::path::Path, status: RouteGuardStatus) {
+fn publish_throttled(
+    dir: &std::path::Path,
+    status: RouteGuardStatus,
+    last: &mut Option<(String, Instant)>,
+) {
+    let key = serde_json::to_string(&status).unwrap_or_default();
+    let should_write = match last {
+        Some((prev, at)) => *prev != key || at.elapsed() >= Duration::from_secs(3),
+        None => true,
+    };
+    if !should_write {
+        return;
+    }
     if let Ok(data) = serde_json::to_vec(&Published {
         status,
         observed_unix: util::unix_seconds(),
-    }) {
-        let _ = util::atomic_write_no_sync(&dir.join("native-route-status.json"), &data);
+    }) && util::atomic_write_no_sync(&dir.join("native-route-status.json"), &data).is_ok()
+    {
+        *last = Some((key, Instant::now()));
     }
 }
 async fn fetch_snapshot(client: &reqwest::Client, endpoint: &str) -> io::Result<Snapshot> {
@@ -153,6 +170,7 @@ pub async fn run_with_stop(
     let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
     let mut next_maintenance = tokio::time::Instant::now();
     let mut status_failures: u8 = 0;
+    let mut last_published: Option<(String, Instant)> = None;
     loop {
         tokio::select! {_=stop.cancelled()=>break,_=ticker.tick()=>{}}
         // SAFETY: signal zero only checks process existence/permission and
@@ -172,25 +190,27 @@ pub async fn run_with_stop(
                     if let Some(g) = guard.as_mut() {
                         let _ = g.close().await;
                     }
-                    publish(
+                    publish_throttled(
                         &dir,
                         RouteGuardStatus {
                             enabled: apply,
                             reason: "engine_unavailable".into(),
                             ..Default::default()
                         },
+                        &mut last_published,
                     );
                 }
                 continue;
             }
         };
         let Some(g) = guard.as_mut() else {
-            publish(
+            publish_throttled(
                 &dir,
                 RouteGuardStatus {
                     reason: "read_only".into(),
                     ..Default::default()
                 },
+                &mut last_published,
             );
             continue;
         };
@@ -209,7 +229,7 @@ pub async fn run_with_stop(
         if let Err(e) = g.step(&route_paths(&snapshot), &native).await {
             eprintln!("native route: {e}");
         }
-        publish(&dir, g.status());
+        publish_throttled(&dir, g.status(), &mut last_published);
     }
     if let Some(handle) = maintenance {
         handle.abort();

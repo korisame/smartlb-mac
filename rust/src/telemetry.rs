@@ -126,14 +126,14 @@ fn touch_app<'a>(
     app: &str,
     now_unix: i64,
 ) -> &'a mut AppStats {
-    if !apps.contains_key(app) && apps.len() >= MAX_TRACKED_APPS {
-        if let Some(victim) = apps
+    if !apps.contains_key(app)
+        && apps.len() >= MAX_TRACKED_APPS
+        && let Some(victim) = apps
             .iter()
             .min_by_key(|(k, v)| (v.last_seen_unix, v.up.saturating_add(v.down), (*k).clone()))
             .map(|(k, _)| k.clone())
-        {
-            apps.remove(&victim);
-        }
+    {
+        apps.remove(&victim);
     }
     let entry = apps.entry(app.to_owned()).or_default();
     entry.last_seen_unix = now_unix;

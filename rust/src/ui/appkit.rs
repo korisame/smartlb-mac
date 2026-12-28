@@ -249,11 +249,23 @@ define_class!(
             if SHUTDOWN_READY.with(Cell::get) { NSApplicationTerminateReply::TerminateNow }
             else { TERMINATION_REQUESTED.with(|q| q.set(true)); NSApplicationTerminateReply::TerminateLater }
         }
-        #[unsafe(method(applicationWillTerminate:))] fn terminated(&self, _: &NSNotification) { with_ui(|ui| ui.cleanup()); }
+        #[unsafe(method(applicationWillTerminate:))] fn terminated(&self, _: &NSNotification) {
+            unsafe {
+                NSWorkspace::sharedWorkspace()
+                    .notificationCenter()
+                    .removeObserver(self);
+            }
+            with_ui(|ui| ui.cleanup());
+        }
         #[unsafe(method(applicationDidResignActive:))] fn resigned(&self, _: &NSNotification) { with_ui(|ui| unsafe { ui.popover.performClose(None) }); }
     }
     impl Delegate {
-        #[unsafe(method(action:))] fn action(&self, sender: &AnyObject) {
+        #[unsafe(method(action:))] fn action(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return; };
+            let responds: Bool = unsafe { msg_send![sender, respondsToSelector: sel!(tag)] };
+            if !responds.as_bool() {
+                return;
+            }
             let tag: isize = unsafe { msg_send![sender, tag] };
             PENDING_ACTIONS.with(|q| q.borrow_mut().push_back(tag));
         }
@@ -364,15 +376,35 @@ fn lock(paths: &Paths) -> Option<File> {
 }
 
 pub fn write_heartbeat(paths: &Paths) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let value = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
         .to_string();
-    let temp = paths.state.join("app-heartbeat.tmp");
-    std::fs::write(&temp, value)?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(temp, paths.state.join("app-heartbeat"))
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = paths
+        .state
+        .join(format!(".app-heartbeat.{}.{seq}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temp)?;
+    let write_res = file.write_all(value.as_bytes());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp, paths.state.join("app-heartbeat")) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 struct Theme {
@@ -626,7 +658,7 @@ impl Ui {
         }));
         let delegate_retained =
             unsafe { Retained::retain((delegate as *const Delegate).cast_mut()).unwrap() };
-        self.timers.push(main_timer(0.1, move || {
+        self.timers.push(main_timer(0.5, move || {
             with_ui(|ui| ui.tick(&delegate_retained))
         }));
 
@@ -699,6 +731,13 @@ impl Ui {
                         self.evaluating = false;
                     }
                     let s = &self.snapshot;
+                    let keep_awake = s.proxy || self.switching;
+                    self.heartbeat_enabled.set(keep_awake);
+                    if keep_awake {
+                        self.activity.start();
+                    } else {
+                        self.activity.stop();
+                    }
                     portal::with_portal(|p| p.observe(&s.wifi_key, &s.wifi_device, &s.wifi_state));
                     changed = true;
                 }
@@ -755,13 +794,10 @@ impl Ui {
                 }
                 Event::ExtensionPairCode(result) => {
                     self.manual_update_note = Some(match result {
-                        Ok(code) => {
-                            copy_to_pasteboard(&code);
-                            match self.lang() {
-                                Lang::It => format!("Codice estensione: {code} (copiato, 2 min)"),
-                                Lang::En => format!("Extension code: {code} (copied, 2 min)"),
-                            }
-                        }
+                        Ok(code) => match self.lang() {
+                            Lang::It => format!("Codice estensione: {code} (valido 2 min)"),
+                            Lang::En => format!("Extension code: {code} (valid 2 min)"),
+                        },
                         Err(err) => err,
                     });
                     changed = true;
@@ -800,8 +836,23 @@ impl Ui {
                                 RcBlock::new(move |_: NSModalResponse| schedule_terminate(pending));
                             alert.beginSheetModalForWindow_completionHandler(window, Some(&block));
                         } else {
-                            alert.runModal();
-                            schedule_terminate(pending);
+                            let title = if result.is_ok() {
+                                l.panic_ok_title.to_string()
+                            } else {
+                                l.panic_err_title.to_string()
+                            };
+                            let info = result.unwrap_or_else(|s| s);
+                            let btn_title = l.panic_close_btn.to_string();
+                            dispatch2::DispatchQueue::main().exec_async(move || {
+                                if let Some(mtm) = MainThreadMarker::new() {
+                                    let a = NSAlert::new(mtm);
+                                    a.setMessageText(&NSString::from_str(&title));
+                                    a.setInformativeText(&NSString::from_str(&info));
+                                    a.addButtonWithTitle(&NSString::from_str(&btn_title));
+                                    a.runModal();
+                                }
+                                schedule_terminate(pending);
+                            });
                         }
                     } else {
                         if let Err(error) = result {
@@ -2893,7 +2944,7 @@ fn build_overview_tab(
         "",
         rect(PANEL_PAD, y, CONTENT_WIDTH, hero_h),
         ACTION_PROXY_TOGGLE,
-        None,
+        target,
         !switching,
     );
     toggle.setBordered(false);
@@ -2901,7 +2952,7 @@ fn build_overview_tab(
     toggle.setAutoresizingMask(NSAutoresizingMaskOptions::ViewNotSizable);
     toggle.setAccessibilityLabel(Some(ns_string!("Proxy")));
     unsafe {
-        toggle.setTarget(None);
+        toggle.setTarget(target.map(|t| t as &AnyObject));
         toggle.setAction(Some(sel!(action:)));
     }
     toggle.setToolTip(Some(&NSString::from_str(if snapshot.proxy {
@@ -2976,7 +3027,7 @@ fn build_overview_tab(
                 26.,
             ),
             ACTION_PROXY_RETRY,
-            None,
+            target,
             theme.brand.clone(),
             true,
             !switching,
@@ -2991,7 +3042,7 @@ fn build_overview_tab(
             "wifi",
             rect(PANEL_PAD, y, CONTENT_WIDTH, 30.),
             ACTION_WIFI_LOGIN,
-            None,
+            target,
             theme.warn.clone(),
             true,
             true,

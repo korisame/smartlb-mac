@@ -164,6 +164,79 @@ pub struct Address {
     pub ip: IpAddr,
     pub mask: IpAddr,
 }
+/// Extract an IPv4 or IPv6 address from a BSD `sockaddr` pointer without
+/// assuming full `sockaddr_in`/`sockaddr_in6` allocation length (Darwin trims
+/// `RTAX_NETMASK` sockaddrs to the last nonzero byte).
+///
+/// # Safety
+/// `sa` must be non-null and point to a valid, live `libc::sockaddr` readable
+/// for at least `sa_len` bytes (when `is_netmask` is true) or the full
+/// family address field.
+pub(crate) unsafe fn read_sockaddr_ip(
+    sa: *const libc::sockaddr,
+    family: i32,
+    is_netmask: bool,
+) -> Option<IpAddr> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let sa_len = unsafe { (*sa).sa_len as usize };
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let sa_len = if family == libc::AF_INET {
+        std::mem::size_of::<libc::sockaddr_in>()
+    } else if family == libc::AF_INET6 {
+        std::mem::size_of::<libc::sockaddr_in6>()
+    } else {
+        return None;
+    };
+    let bytes = sa.cast::<u8>();
+    if family == libc::AF_INET {
+        let offset = std::mem::offset_of!(libc::sockaddr_in, sin_addr);
+        if !is_netmask && sa_len < offset + 4 {
+            return None;
+        }
+        let mut octets = [0u8; 4];
+        let avail = sa_len.saturating_sub(offset).min(4);
+        if avail > 0 {
+            // SAFETY: caller guarantees `sa` is readable for `sa_len` bytes;
+            // `offset + avail <= sa_len` and `avail <= octets.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.add(offset), octets.as_mut_ptr(), avail);
+            }
+        }
+        Some(IpAddr::V4(Ipv4Addr::from(octets)))
+    } else if family == libc::AF_INET6 {
+        let offset = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
+        if !is_netmask && sa_len < offset + 16 {
+            return None;
+        }
+        let mut octets = [0u8; 16];
+        let avail = sa_len.saturating_sub(offset).min(16);
+        if avail > 0 {
+            // SAFETY: caller guarantees `sa` is readable for `sa_len` bytes;
+            // `offset + avail <= sa_len` and `avail <= octets.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.add(offset), octets.as_mut_ptr(), avail);
+            }
+        }
+        Some(IpAddr::V6(Ipv6Addr::from(octets)))
+    } else {
+        None
+    }
+}
+
 pub fn addresses() -> io::Result<Vec<Address>> {
     let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: libc returns an owned list, released exactly once below.
@@ -176,29 +249,19 @@ pub fn addresses() -> io::Result<Vec<Address>> {
         // SAFETY: each node/name/address is live until freeifaddrs.
         let a = unsafe { &*cur };
         if !a.ifa_addr.is_null() && !a.ifa_netmask.is_null() && !a.ifa_name.is_null() {
+            // SAFETY: `ifa_addr` is non-null and live for the traversal.
             let family = unsafe { (*a.ifa_addr).sa_family as i32 };
-            let pair = if family == libc::AF_INET {
-                let ip = unsafe { &*a.ifa_addr.cast::<libc::sockaddr_in>() };
-                let mask = unsafe { &*a.ifa_netmask.cast::<libc::sockaddr_in>() };
-                Some((
-                    IpAddr::V4(Ipv4Addr::from(ip.sin_addr.s_addr.to_ne_bytes())),
-                    IpAddr::V4(Ipv4Addr::from(mask.sin_addr.s_addr.to_ne_bytes())),
-                ))
-            } else if family == libc::AF_INET6 {
-                let ip = unsafe { &*a.ifa_addr.cast::<libc::sockaddr_in6>() };
-                let mask = unsafe { &*a.ifa_netmask.cast::<libc::sockaddr_in6>() };
-                Some((
-                    IpAddr::V6(Ipv6Addr::from(ip.sin6_addr.s6_addr)),
-                    IpAddr::V6(Ipv6Addr::from(mask.sin6_addr.s6_addr)),
-                ))
-            } else {
-                None
-            };
-            if let Some((ip, mask)) = pair {
+            // SAFETY: both pointers are non-null and live until `freeifaddrs`;
+            // Darwin netmasks are copied strictly within `sa_len`.
+            let ip = unsafe { read_sockaddr_ip(a.ifa_addr, family, false) };
+            let mask = unsafe { read_sockaddr_ip(a.ifa_netmask, family, true) };
+            if let (Some(ip), Some(mask)) = (ip, mask) {
                 result.push(Address {
+                    // SAFETY: `ifa_name` is non-null, NUL-terminated, and live.
                     name: unsafe { CStr::from_ptr(a.ifa_name) }
                         .to_string_lossy()
                         .into_owned(),
+                    // SAFETY: same live NUL-terminated interface name.
                     index: unsafe { libc::if_nametoindex(a.ifa_name) },
                     flags: a.ifa_flags,
                     ip,
@@ -275,5 +338,46 @@ mod tests {
         let relative = Path::new(name);
         atomic_write(relative, b"relative").unwrap();
         assert_eq!(fs::read(file.path()).unwrap(), b"relative");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_sockaddr_ip_handles_truncated_darwin_netmasks() {
+        // Darwin trims RTAX_NETMASK to the last nonzero byte.
+        // /8 netmask: sa_len=5, family=AF_INET, port=0, addr=[255]
+        let v4_slash8: [u8; 5] = [5, libc::AF_INET as u8, 0, 0, 255];
+        let parsed = unsafe { read_sockaddr_ip(v4_slash8.as_ptr().cast(), libc::AF_INET, true) };
+        assert_eq!(parsed, Some(IpAddr::V4(Ipv4Addr::new(255, 0, 0, 0))));
+        // Non-netmask sockaddr with truncated sa_len must be rejected.
+        assert_eq!(
+            unsafe { read_sockaddr_ip(v4_slash8.as_ptr().cast(), libc::AF_INET, false) },
+            None
+        );
+
+        // /24 netmask: sa_len=7, addr=[255, 255, 255]
+        let v4_slash24: [u8; 7] = [7, libc::AF_INET as u8, 0, 0, 255, 255, 255];
+        assert_eq!(
+            unsafe { read_sockaddr_ip(v4_slash24.as_ptr().cast(), libc::AF_INET, true) },
+            Some(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0)))
+        );
+
+        // /0 netmask: sa_len=0
+        let zero_mask: [u8; 4] = [0, libc::AF_INET as u8, 0, 0];
+        assert_eq!(
+            unsafe { read_sockaddr_ip(zero_mask.as_ptr().cast(), libc::AF_INET, true) },
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        );
+
+        // Compressed IPv6 /64 netmask: sa_len=16 (8B header + 8B prefix bytes)
+        let mut v6_slash64 = [0u8; 16];
+        v6_slash64[0] = 16;
+        v6_slash64[1] = libc::AF_INET6 as u8;
+        v6_slash64[8..16].fill(0xff);
+        assert_eq!(
+            unsafe { read_sockaddr_ip(v6_slash64.as_ptr().cast(), libc::AF_INET6, true) },
+            Some(IpAddr::V6(Ipv6Addr::new(
+                0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0
+            )))
+        );
     }
 }

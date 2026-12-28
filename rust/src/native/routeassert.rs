@@ -475,6 +475,10 @@ pub async fn serve_at<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
                             continue;
                         }
                     }
+                    if !peer_executable_allowed(&conn) {
+                        eprintln!("route helper rejected unauthorized peer executable");
+                        continue;
+                    }
                 }
                 let Ok(permit) = semaphore.clone().try_acquire_owned() else {
                     continue;
@@ -488,6 +492,50 @@ pub async fn serve_at<F: FnMut(&str, u32) -> io::Result<Box<dyn Assertion>>>(
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_executable_allowed(conn: &UnixStream) -> bool {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    const SOL_LOCAL: libc::c_int = 0;
+    const LOCAL_PEERPID: libc::c_int = 0x002;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `pid` and `len` are valid initialized stack storage matching `socklen_t`.
+    let rc = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || pid <= 0 {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    // SAFETY: `buf` is valid writable storage of `buf.len()` bytes.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 || n as usize > buf.len() {
+        return false;
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize]));
+    #[cfg(test)]
+    if let Ok(self_exe) = std::env::current_exe()
+        && path == self_exe
+    {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("smartlb-native-supervisor" | "smartlbctl")
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_executable_allowed(_conn: &UnixStream) -> bool {
+    true
 }
 
 fn validate_device(device: &str, rank: u32) -> io::Result<()> {
@@ -624,12 +672,20 @@ mod native {
         if found.is_null() {
             return Err(io::Error::other("physical interface not found"));
         }
-        let mut native = Native {
+        // SAFETY: `found` is retained from SCNetworkInterfaceCopyAll; apply the
+        // initial rank before wrapping it in `Native` so Drop never clears an
+        // unowned existing assertion if the initial set fails.
+        let status = unsafe { SCNetworkInterfaceSetPrimaryRank(found, rank) };
+        if status == 0 {
+            unsafe {
+                CFRelease(found);
+            }
+            return Err(io::Error::other("initial rank assertion failed"));
+        }
+        Ok(Box::new(Native {
             device: device.into(),
             reference: found,
-        };
-        native.set(rank)?;
-        Ok(Box::new(native))
+        }))
     }
 }
 #[cfg(not(target_os = "macos"))]

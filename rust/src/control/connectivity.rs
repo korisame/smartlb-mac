@@ -55,7 +55,6 @@ fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .tls_built_in_native_certs(false)
         .tls_built_in_webpki_certs(true)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .pool_max_idle_per_host(0)

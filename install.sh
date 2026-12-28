@@ -43,13 +43,22 @@ SRC_DIR="${TMPDIR}/smartlb-${TAG}"
 [[ -d "${SRC_DIR}/bin" ]] || die "Unexpected archive layout inside ${ARCHIVE}"
 
 mkdir -p "$PREFIX" "$BIN_DIR"
+if [[ -x "${PREFIX}/bin/smartlb-maintenance" ]]; then
+  info "Stopping existing SmartLB LaunchAgents before upgrade..."
+  SMARTLB_BASE_DIR="$PREFIX" "${PREFIX}/bin/smartlb-maintenance" uninstall || true
+fi
 rm -rf "${PREFIX}.new"
 mv "$SRC_DIR" "${PREFIX}.new"
 if [[ -d "$PREFIX" ]]; then
   rm -rf "${PREFIX}.prev"
   mv "$PREFIX" "${PREFIX}.prev"
 fi
-mv "${PREFIX}.new" "$PREFIX"
+if ! mv "${PREFIX}.new" "$PREFIX"; then
+  if [[ -d "${PREFIX}.prev" ]]; then
+    mv "${PREFIX}.prev" "$PREFIX" || true
+  fi
+  die "Failed to activate new SmartLB installation at ${PREFIX}"
+fi
 rm -rf "${PREFIX}.prev"
 
 xattr -dr com.apple.quarantine "$PREFIX" 2>/dev/null || true
@@ -61,7 +70,7 @@ for cli in smartlbctl smartlb-dl smartlb-maintenance; do
 done
 
 info "Installing LaunchAgents and ~/Applications/SmartLB.app..."
-"${PREFIX}/bin/smartlb-maintenance" install
+SMARTLB_BASE_DIR="$PREFIX" "${PREFIX}/bin/smartlb-maintenance" install
 
 info "SmartLB ${TAG} installed cleanly."
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then

@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{self, Write},
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -183,6 +183,9 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -250,7 +253,44 @@ pub fn should_check_now(st: &UpdateCheckState, now: u64) -> bool {
             || now.saturating_sub(st.last_checked_at) >= UPDATE_CHECK_INTERVAL_SECS)
 }
 
+fn is_valid_release_tag(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let body = s.strip_prefix(['v', 'V']).unwrap_or(s);
+    let (core, pre) = match body.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (body, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let minor = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let patch = parts
+        .next()
+        .is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if !major || !minor || !patch || parts.next().is_some() {
+        return false;
+    }
+    if let Some(p) = pre
+        && (p.is_empty()
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return false;
+    }
+    true
+}
+
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    if !is_valid_release_tag(raw) {
+        return None;
+    }
     let cleaned = raw
         .trim()
         .trim_start_matches(['v', 'V'])
@@ -273,6 +313,36 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+fn is_allowed_release_page_url(raw: &str) -> bool {
+    raw.starts_with("https://github.com/korisame/smartlb-mac/")
+}
+
+fn is_allowed_github_download_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    matches!(
+        url.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some(
+            "github.com"
+                | "api.github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+        )
+    )
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 160 || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 /// Returns `Some((tag, html_url))` when the persisted check state knows about a release
 /// strictly newer than `current_version`. Automatically clears once upgraded.
 pub fn cached_available_update_for(
@@ -290,7 +360,7 @@ pub fn cached_available_update_for(
     let url = st
         .html_url
         .clone()
-        .filter(|u| u.starts_with("https://"))
+        .filter(|u| is_allowed_release_page_url(u))
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
     Some((tag.to_string(), url))
 }
@@ -310,13 +380,14 @@ pub fn record_check_outcome(
 ) -> io::Result<UpdateCheckState> {
     let mut st = load_state(state_dir);
     st.last_checked_at = now;
-    if let Some((info, etag)) = rel {
-        if !info.draft && !info.prerelease {
-            st.latest_tag = Some(info.tag_name.clone());
-            st.html_url = Some(info.html_url.clone());
-            if let Some(tag) = etag {
-                st.etag = Some(tag);
-            }
+    if let Some((info, etag)) = rel
+        && !info.draft
+        && !info.prerelease
+    {
+        st.latest_tag = Some(info.tag_name.clone());
+        st.html_url = Some(info.html_url.clone());
+        if let Some(tag) = etag {
+            st.etag = Some(tag);
         }
     }
     save_state(state_dir, &st)?;
@@ -380,18 +451,28 @@ pub fn find_expected_sha256(checksums: &str, asset_name: &str) -> Option<String>
 pub fn select_macos_asset(rel: &ReleaseInfo) -> Option<&ReleaseAsset> {
     rel.assets
         .iter()
-        .find(|a| a.name.ends_with("-macos-universal.tar.gz"))
+        .find(|a| is_safe_asset_filename(&a.name) && a.name.ends_with("-macos-universal.tar.gz"))
         .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.ends_with("-macos-arm64.tar.gz"))
+            rel.assets.iter().find(|a| {
+                is_safe_asset_filename(&a.name) && a.name.ends_with("-macos-arm64.tar.gz")
+            })
         })
 }
 
 fn webpki_client(timeout: Duration) -> io::Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 8 {
+            return attempt.error("too many redirects");
+        }
+        if !is_allowed_github_download_url(attempt.url().as_str()) {
+            return attempt.error("redirect target not on allowed HTTPS GitHub host");
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .no_proxy()
-        .tls_built_in_native_certs(false)
+        .https_only(true)
+        .redirect(policy)
         .tls_built_in_webpki_certs(true)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .timeout(timeout)
@@ -402,6 +483,7 @@ fn webpki_client(timeout: Duration) -> io::Result<reqwest::Client> {
 fn plain_local_client(timeout: Duration) -> io::Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .tls_built_in_root_certs(false)
         .timeout(timeout)
         .build()
         .map_err(io::Error::other)
@@ -412,6 +494,14 @@ pub async fn fetch_latest_release_conditional(
     etag: Option<&str>,
 ) -> Result<FetchOutcome, String> {
     let client = webpki_client(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    fetch_latest_release_conditional_with_client(&client, url, etag).await
+}
+
+async fn fetch_latest_release_conditional_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+) -> Result<FetchOutcome, String> {
     let mut req = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -460,11 +550,10 @@ pub async fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 }
 
 pub fn send_notification(title: &str, body: &str) {
-    let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{esc_body}\" with title \"{esc_title}\"");
+    let script =
+        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
     let _ = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
+        .args(["-e", script, "--", title, body])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -724,14 +813,80 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let kind = trimmed.chars().next().unwrap_or('?');
+        if matches!(kind, 'l' | 'h' | 'b' | 'c' | 'p' | 's') {
+            return Err(format!(
+                "archive contains disallowed link/special entry: {trimmed}"
+            ));
+        }
+        // `tar -tzvf` format: perms links owner group size month day time path
+        let mut fields = trimmed.split_whitespace();
+        let path_part = fields.nth(8).unwrap_or("");
+        if path_part.is_empty() {
+            continue;
+        }
+        let path_field = trimmed
+            .find(path_part)
+            .map(|idx| &trimmed[idx..])
+            .unwrap_or(path_part);
+        validate_tar_path(path_field)?;
+    }
+    Ok(())
+}
+
+fn validate_tar_path(path_field: &str) -> Result<(), String> {
+    if path_field.starts_with('/') {
+        return Err(format!(
+            "archive contains absolute path entry: {path_field}"
+        ));
+    }
+    if Path::new(path_field)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "archive contains parent traversal entry: {path_field}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tar_plain_paths(paths: &str) -> Result<(), String> {
+    for line in paths.lines() {
+        if !line.is_empty() {
+            validate_tar_path(line)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_not_symlink(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink in extracted bundle: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn find_extracted_root(staging: &Path) -> Result<PathBuf, String> {
     if staging.join("bin/smartlbctl").is_file() {
+        verify_not_symlink(staging)?;
         return Ok(staging.to_path_buf());
     }
     if let Ok(entries) = fs::read_dir(staging) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() && p.join("bin/smartlbctl").is_file() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && p.join("bin/smartlbctl").is_file() {
+                verify_not_symlink(&p)?;
                 return Ok(p);
             }
         }
@@ -742,6 +897,13 @@ fn find_extracted_root(staging: &Path) -> Result<PathBuf, String> {
 /// Verifies every critical binary and the native menu bar app exist in the extracted archive
 /// before touching any running system service or live directory.
 pub fn validate_extracted_bundle(root: &Path) -> Result<(), String> {
+    verify_not_symlink(root)?;
+    for top in ["bin", "menubar", "SmartLB.app"] {
+        let p = root.join(top);
+        if p.exists() {
+            verify_not_symlink(&p)?;
+        }
+    }
     let required = [
         "bin/smartlbd",
         "bin/smartlbctl",
@@ -750,7 +912,9 @@ pub fn validate_extracted_bundle(root: &Path) -> Result<(), String> {
         "SmartLB.app/Contents/MacOS/SmartLB",
     ];
     for rel in required {
-        if !root.join(rel).is_file() {
+        let full = root.join(rel);
+        verify_not_symlink(&full)?;
+        if !full.is_file() {
             return Err(format!("extracted bundle missing required artifact: {rel}"));
         }
     }
@@ -961,8 +1125,14 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
             PathBuf::from("/usr/local/opt/smartlb/libexec/bin/smartlb-maintenance"),
         ] {
             if maint.is_file() {
+                let brew_base = maint
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .unwrap_or_else(|| Path::new("/opt/homebrew/opt/smartlb/libexec"));
                 run_logged_command(
-                    Command::new(&maint).arg("install"),
+                    Command::new(&maint)
+                        .arg("install")
+                        .env("SMARTLB_BASE_DIR", brew_base),
                     "smartlb-maintenance install (brew)",
                 )?;
                 break;
@@ -980,11 +1150,26 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
 
     let archive = select_macos_asset(&rel)
         .ok_or_else(|| format!("release {} has no macOS archive asset", rel.tag_name))?;
+    if !is_safe_asset_filename(&archive.name) {
+        return Err(format!("unsafe release asset filename: {}", archive.name));
+    }
+    if !is_allowed_github_download_url(&archive.browser_download_url) {
+        return Err(format!(
+            "release asset URL not on allowed HTTPS GitHub host: {}",
+            archive.browser_download_url
+        ));
+    }
     let checksums_asset = rel
         .assets
         .iter()
         .find(|a| a.name == "checksums-sha256.txt" || a.name == "SHA256SUMS.txt")
         .ok_or_else(|| format!("release {} is missing checksums-sha256.txt", rel.tag_name))?;
+    if !is_allowed_github_download_url(&checksums_asset.browser_download_url) {
+        return Err(format!(
+            "checksum asset URL not on allowed HTTPS GitHub host: {}",
+            checksums_asset.browser_download_url
+        ));
+    }
 
     let target_tag = rel.tag_name.as_str();
     let client = webpki_client(Duration::from_secs(120)).map_err(|e| e.to_string())?;
@@ -1012,9 +1197,16 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
     let expected_hash = find_expected_sha256(&checksums_txt, &archive.name)
         .ok_or_else(|| format!("no SHA-256 entry for {}", archive.name))?;
 
-    let staging = std::env::temp_dir().join(format!("smartlb-update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let staging = std::env::temp_dir().join(format!(
+        "smartlb-update-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&staging)
+        .map_err(|e| e.to_string())?;
 
     let tgz = staging.join(&archive.name);
     println!("Downloading {}...", archive.name);
@@ -1038,6 +1230,24 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
 
     let unpack = staging.join("unpacked");
     let extract_res: Result<PathBuf, String> = (|| {
+        let listing = Command::new("/usr/bin/tar")
+            .args(["-tzvf"])
+            .arg(&tgz)
+            .output()
+            .map_err(|e| format!("tar inspect failed: {e}"))?;
+        if !listing.status.success() {
+            return Err("tar inspect returned nonzero status".into());
+        }
+        validate_tar_listing(&String::from_utf8_lossy(&listing.stdout))?;
+        let plain = Command::new("/usr/bin/tar")
+            .args(["-tzf"])
+            .arg(&tgz)
+            .output()
+            .map_err(|e| format!("tar path inspect failed: {e}"))?;
+        if !plain.status.success() {
+            return Err("tar path inspect returned nonzero status".into());
+        }
+        validate_tar_plain_paths(&String::from_utf8_lossy(&plain.stdout))?;
         fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
         run_logged_command(
             Command::new("/usr/bin/tar")
@@ -1049,13 +1259,35 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
         )?;
         let extracted = find_extracted_root(&unpack)?;
         validate_extracted_bundle(&extracted)?;
+        // Verify code signatures before removing quarantine or executing any binary.
+        for entry in fs::read_dir(extracted.join("bin")).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                let p = entry.path();
+                let ok = Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict"])
+                    .arg(&p)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !ok {
+                    return Err(format!(
+                        "extracted binary failed codesign verification: {}",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        let app_valid = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(extracted.join("SmartLB.app"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !app_valid {
+            return Err("extracted SmartLB.app failed codesign verification".into());
+        }
         let _ = Command::new("/usr/bin/xattr")
             .args(["-dr", "com.apple.quarantine"])
             .arg(&extracted)
-            .status();
-        let _ = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(extracted.join("SmartLB.app"))
             .status();
         Ok(extracted)
     })();
@@ -1072,9 +1304,16 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
 
     set_progress(state_dir, UpdateStage::Installing, Some(target_tag), None);
     let rollback_bin = target_base.join(".bin.rollback");
+    let rollback_menubar = target_base.join(".menubar.rollback");
     let _ = fs::remove_dir_all(&rollback_bin);
+    let _ = fs::remove_dir_all(&rollback_menubar);
     if target_base.join("bin").is_dir() {
-        let _ = copy_dir_recursive(&target_base.join("bin"), &rollback_bin);
+        copy_dir_recursive(&target_base.join("bin"), &rollback_bin)
+            .map_err(|e| format!("failed to create bin rollback backup: {e}"))?;
+    }
+    if target_base.join("menubar").is_dir() {
+        copy_dir_recursive(&target_base.join("menubar"), &rollback_menubar)
+            .map_err(|e| format!("failed to create menubar rollback backup: {e}"))?;
     }
 
     // Gracefully unload running UI before disabling proxy and updating binaries.
@@ -1129,10 +1368,14 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
         if bin_dst.is_file() {
             let _ = fs::set_permissions(&bin_dst, fs::Permissions::from_mode(0o755));
         }
-        let _ = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
+        let staged_valid = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
             .arg(&app_stage)
-            .status();
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !staged_valid {
+            return Err("staged SmartLB.app failed codesign verification".into());
+        }
         if app_dst.exists() {
             fs::rename(&app_dst, &app_old).map_err(|e| e.to_string())?;
         }
@@ -1145,15 +1388,31 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
         refresh_local_bin_symlinks(&target_base);
         let maint = target_base.join("bin/smartlb-maintenance");
         run_logged_command(
-            Command::new(&maint).arg("install"),
+            Command::new(&maint)
+                .arg("install")
+                .env("SMARTLB_BASE_DIR", &target_base),
             "smartlb-maintenance install",
         )?;
         Ok(())
     })();
 
     let _ = fs::remove_dir_all(&staging);
-    if let Err(err) = swap_res {
-        append_update_log(&format!("install step failed ({err}); attempting rollback"));
+    let final_res = match swap_res {
+        Ok(()) => {
+            set_progress(
+                state_dir,
+                UpdateStage::VerifyingHealth,
+                Some(target_tag),
+                None,
+            );
+            verify_health_at(HEALTHZ_URL, Duration::from_secs(8)).await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(err) = final_res {
+        append_update_log(&format!(
+            "install/health step failed ({err}); attempting rollback"
+        ));
         let _ = fs::remove_dir_all(&app_stage);
         if app_old.exists() {
             let _ = fs::remove_dir_all(&app_dst);
@@ -1169,23 +1428,25 @@ async fn run_update_inner(state_dir: &Path, check_only: bool) -> Result<Option<S
                 }
             }
         }
+        if rollback_menubar.is_dir() {
+            let _ = fs::remove_dir_all(target_base.join("menubar"));
+            let _ = copy_dir_recursive(&rollback_menubar, &target_base.join("menubar"));
+        }
         let old_maint = target_base.join("bin/smartlb-maintenance");
         if old_maint.is_file() {
-            let _ = Command::new(&old_maint).arg("install").status();
+            let _ = Command::new(&old_maint)
+                .arg("install")
+                .env("SMARTLB_BASE_DIR", &target_base)
+                .status();
         }
         let _ = fs::remove_dir_all(&rollback_bin);
+        let _ = fs::remove_dir_all(&rollback_menubar);
         return Err(err);
     }
 
     let _ = fs::remove_dir_all(&rollback_bin);
+    let _ = fs::remove_dir_all(&rollback_menubar);
     let _ = fs::remove_dir_all(&app_old);
-    set_progress(
-        state_dir,
-        UpdateStage::VerifyingHealth,
-        Some(target_tag),
-        None,
-    );
-    verify_health_at(HEALTHZ_URL, Duration::from_secs(8)).await?;
     Ok(Some(rel.tag_name))
 }
 
@@ -1370,7 +1631,8 @@ mod tests {
         });
 
         let rel_url = format!("http://{addr}/release");
-        let first = fetch_latest_release_conditional(&rel_url, None)
+        let local_client = plain_local_client(Duration::from_secs(5)).unwrap();
+        let first = fetch_latest_release_conditional_with_client(&local_client, &rel_url, None)
             .await
             .unwrap();
         let etag = match first {
@@ -1382,9 +1644,10 @@ mod tests {
         };
         assert_eq!(etag, "\"v42\"");
 
-        let second = fetch_latest_release_conditional(&rel_url, Some(&etag))
-            .await
-            .unwrap();
+        let second =
+            fetch_latest_release_conditional_with_client(&local_client, &rel_url, Some(&etag))
+                .await
+                .unwrap();
         assert_eq!(second, FetchOutcome::NotModified);
 
         let dir = tempfile::tempdir().unwrap();
@@ -1415,5 +1678,53 @@ mod tests {
             .await
             .unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn release_url_tag_asset_and_tar_validation_reject_unsafe_inputs() {
+        assert!(is_valid_release_tag("v5.2.0"));
+        assert!(is_valid_release_tag("5.2.0-rc.1"));
+        assert!(!is_valid_release_tag("v5.2.0\ninjected"));
+        assert!(!is_valid_release_tag("v5.2.0\";do shell script \"x"));
+        assert!(is_allowed_release_page_url(
+            "https://github.com/korisame/smartlb-mac/releases/tag/v5.2.0"
+        ));
+        assert!(!is_allowed_release_page_url("https://evil.example/v5.2.0"));
+        assert!(is_allowed_github_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_allowed_github_download_url(
+            "http://github.com/korisame/smartlb-mac/releases/download/v5.2.0/a.tar.gz"
+        ));
+        assert!(!is_allowed_github_download_url(
+            "https://evil.example/a.tar.gz"
+        ));
+        assert!(is_safe_asset_filename(
+            "smartlb-v5.2.0-macos-universal.tar.gz"
+        ));
+        assert!(!is_safe_asset_filename("../evil-macos-universal.tar.gz"));
+        assert!(!is_safe_asset_filename("/tmp/evil-macos-universal.tar.gz"));
+        assert!(!is_safe_asset_filename("sub/evil-macos-universal.tar.gz"));
+        assert!(
+            validate_tar_listing(
+                "-rwxr-xr-x  0 root   wheel  1024 Dec 28 12:00 smartlb-v5.2.0/bin/smartlbd\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tar_listing(
+                "lrwxr-xr-x  0 root   wheel     0 Dec 28 12:00 smartlb-v5.2.0/bin -> /etc\n"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tar_listing("-rw-r--r--  0 root   wheel    10 Dec 28 12:00 ../escape\n")
+                .is_err()
+        );
+        assert!(
+            validate_tar_listing("-rw-r--r--  0 root   wheel    10 Dec 28 12:00 /etc/passwd\n")
+                .is_err()
+        );
+        assert!(webpki_client(Duration::from_secs(5)).is_ok());
     }
 }

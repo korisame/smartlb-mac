@@ -1,12 +1,11 @@
 [package]
 name = "smartlb"
-version = "5.1.1"
+version = "5.2.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 description = "Native macOS multi-link load balancer, parallel range downloader, and captive portal helper written in Rust"
 license = "MIT"
 repository = "https://github.com/korisame/smartlb-mac"
-homepage = "https://github.com/korisame/smartlb-mac"
 readme = "../README.md"
 keywords = ["macos", "load-balancer", "socks5", "multi-wan", "networking"]
 categories = ["network-programming", "command-line-utilities"]
@@ -34,9 +33,9 @@ default = []
 native-ui = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2", "dep:dispatch2"]
 
 [dependencies]
-tokio = { version = "1.53.3", features = ["full"] }
+tokio = { version = "1.53.3", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7.20"
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "json", "socks"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "json", "socks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 axum = "0.8.9"
@@ -66,3 +65,4 @@ rcgen = "0.14.10"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+trim-paths = "object"

@@ -1,11 +1,12 @@
 //! Meeting Mode ("Call Shield"): protects low-jitter call uplinks when a mic or call app is active.
 use crate::{control, model::LinkStatus, network::Network, telemetry::Telemetry};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "macos"))]
+use std::process::Command;
 use std::{
     collections::BTreeSet,
     io,
     path::PathBuf,
-    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -136,6 +137,52 @@ pub fn parse_ps_comm(stdout: &str) -> Vec<String> {
     matched.into_iter().collect()
 }
 
+#[cfg(target_os = "macos")]
+fn scan_conferencing_processes() -> Vec<String> {
+    const PROC_ALL_PIDS: u32 = 1;
+    // SAFETY: passing null buffer with size 0 queries required byte count.
+    let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return Vec::new();
+    }
+    let count = (needed as usize / std::mem::size_of::<i32>())
+        .saturating_add(64)
+        .min(8192);
+    let mut pids = vec![0i32; count];
+    // SAFETY: `pids` is writable storage of `count * size_of::<i32>()` bytes.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_ALL_PIDS,
+            0,
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<i32>()) as i32,
+        )
+    };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    let actual = (bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
+    let mut paths = String::new();
+    let mut path_buf = [0u8; 4096];
+    for &pid in &pids[..actual] {
+        if pid <= 0 {
+            continue;
+        }
+        // SAFETY: `path_buf` is valid writable storage of `path_buf.len()` bytes.
+        let n =
+            unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
+        if n > 0
+            && (n as usize) <= path_buf.len()
+            && let Ok(s) = std::str::from_utf8(&path_buf[..n as usize])
+        {
+            paths.push_str(s);
+            paths.push('\n');
+        }
+    }
+    parse_ps_comm(&paths)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn scan_conferencing_processes() -> Vec<String> {
     let Ok(out) = Command::new("/bin/ps").args(["-axo", "comm="]).output() else {
         return Vec::new();
@@ -299,31 +346,46 @@ impl CallShield {
     }
 
     pub fn set_mode(&self, mode: CallShieldMode) -> io::Result<CallShieldStatus> {
-        control::write_private_json_atomic(
-            &self.config_dir,
-            CALL_SHIELD_FILE,
-            &PersistedConfig { mode },
-        )?;
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            control::write_private_json_atomic(
+                &self.config_dir,
+                CALL_SHIELD_FILE,
+                &PersistedConfig { mode },
+            )?;
             guard.mode = mode;
         }
         Ok(self.refresh_now())
     }
 
     pub fn refresh_now(&self) -> CallShieldStatus {
-        let detection = self.detector.detect();
+        self.refresh_internal(true)
+    }
+
+    fn refresh_internal(&self, force_scan: bool) -> CallShieldStatus {
         let links = self.network.snapshot();
         let profile_mode = self.network.profile_call_shield_mode();
+        let (mode, effective_mode, was_active) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mode = guard.mode;
+            let effective = match mode {
+                CallShieldMode::Auto => profile_mode.unwrap_or(CallShieldMode::Auto),
+                explicit => explicit,
+            };
+            (mode, effective, guard.status.active)
+        };
+        let eligible_links = links.iter().filter(|l| l.eligible).count();
+        let detection = if effective_mode == CallShieldMode::Auto
+            && (force_scan || eligible_links >= 2 || was_active)
+        {
+            self.detector.detect()
+        } else {
+            DetectionSnapshot::default()
+        };
         let now_unix = chrono::Utc::now().timestamp();
 
         let (transition, status) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mode = guard.mode;
-            let effective_mode = match mode {
-                CallShieldMode::Auto => profile_mode.unwrap_or(CallShieldMode::Auto),
-                explicit => explicit,
-            };
             let mut reasons = Vec::new();
             let active = match effective_mode {
                 CallShieldMode::On => {
@@ -405,12 +467,15 @@ impl CallShield {
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
+                    tick_count = tick_count.wrapping_add(1);
+                    let force = tick_count % 4 == 1;
                     let cs = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || cs.refresh_now()).await;
+                    let _ = tokio::task::spawn_blocking(move || cs.refresh_internal(force)).await;
                 }
             }
         }

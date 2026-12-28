@@ -68,14 +68,24 @@ pub fn json_object(value: &Value) -> Retained<AnyObject> {
 }
 pub unsafe fn object_json(object: *mut AnyObject) -> Option<Value> {
     let object = unsafe { object.as_ref() }?;
+    // Wrap any JS fragment in a 1-element NSArray and check `isValidJSONObject`
+    // before invoking NSJSONSerialization so non-JSON objects (e.g. NSDate, NaN)
+    // cannot raise an ObjC NSInvalidArgumentException across the FFI boundary.
+    let wrapped = NSArray::from_slice(&[object]);
+    if !unsafe { NSJSONSerialization::isValidJSONObject(&wrapped) } {
+        return None;
+    }
     let data = unsafe {
         NSJSONSerialization::dataWithJSONObject_options_error(
-            object,
-            NSJSONWritingOptions::FragmentsAllowed,
+            &wrapped,
+            NSJSONWritingOptions::empty(),
         )
     }
     .ok()?;
-    serde_json::from_slice(&data.to_vec()).ok()
+    let Value::Array(mut items) = serde_json::from_slice::<Value>(&data.to_vec()).ok()? else {
+        return None;
+    };
+    items.pop()
 }
 pub fn javascript(
     view: &WKWebView,
@@ -83,6 +93,10 @@ pub fn javascript(
     args: Value,
     completion: impl Fn(Result<Value, String>) + 'static,
 ) {
+    if !args.is_object() {
+        completion(Err("Parametri JavaScript non validi".into()));
+        return;
+    }
     let object = json_object(&args);
     let args: Retained<NSDictionary<NSString, AnyObject>> =
         unsafe { Retained::cast_unchecked(object) };
@@ -348,9 +362,16 @@ impl Portal {
     }
     fn begin(&mut self, key: &str, device: &str, auto: bool) {
         if auto {
-            self.profile = std::fs::read(&self.profile_path)
-                .ok()
-                .and_then(|d| serde_json::from_slice(&d).ok());
+            use std::os::unix::fs::PermissionsExt;
+            let private_ok = std::fs::metadata(&self.profile_path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 == 0);
+            self.profile = if private_ok {
+                std::fs::read(&self.profile_path)
+                    .ok()
+                    .and_then(|d| serde_json::from_slice(&d).ok())
+            } else {
+                None
+            };
             if self.profile.is_none() {
                 self.status("Profilo mancante: usa Login Wi-Fi");
                 self.record(key);
@@ -624,8 +645,12 @@ impl Portal {
                 }
                 self.busy = true;
                 self.last_action = Some(Instant::now());
+                let Some(web) = self.web.as_ref() else {
+                    self.busy = false;
+                    return;
+                };
                 javascript(
-                    self.web.as_ref().unwrap(),
+                    web,
                     &portal_script::submit(),
                     json!({"actionToken":token}),
                     move |result| with_portal(|p| p.submitted(generation, result)),
@@ -886,9 +911,10 @@ fn dialog(
     completion: impl Fn(bool, Option<String>) + 'static,
 ) {
     let state = PORTAL.with(|s| {
-        s.borrow()
-            .as_ref()
-            .and_then(|p| p.interactive().then(|| p.window.clone()).flatten())
+        s.try_borrow().ok().and_then(|b| {
+            b.as_ref()
+                .and_then(|p| p.interactive().then(|| p.window.clone()).flatten())
+        })
     });
     let Some(window) = state else {
         with_portal(|p| p.needs_manual("Il portale richiede una verifica: premi Login Wi-Fi"));

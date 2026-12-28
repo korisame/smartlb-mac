@@ -120,6 +120,21 @@ pub struct ProxyConfig {
     pub call_shield: Option<Arc<CallShield>>,
     pub budgets: Option<Arc<BudgetManager>>,
 }
+pub struct ProxyServer {
+    inner: Arc<Server>,
+    flow_slots: Arc<Semaphore>,
+}
+
+impl ProxyServer {
+    pub fn new(config: ProxyConfig) -> Self {
+        let flow_limit = active_flow_limit();
+        Self {
+            inner: Arc::new(Server::new(config)),
+            flow_slots: Arc::new(Semaphore::new(flow_limit)),
+        }
+    }
+}
+
 struct Server {
     network: Arc<Network>,
     config_dir: PathBuf,
@@ -181,6 +196,34 @@ impl Server {
         r.2.clone()
     }
 }
+pub async fn serve_socks_with_server(
+    listener: TcpListener,
+    proxy: Arc<ProxyServer>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    serve_listener_with_protocol_and_slots(
+        listener,
+        proxy.inner.clone(),
+        proxy.flow_slots.clone(),
+        ProxyProtocol::Socks5,
+        cancel,
+    )
+    .await
+}
+pub async fn serve_http_connect_with_server(
+    listener: TcpListener,
+    proxy: Arc<ProxyServer>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    serve_listener_with_protocol_and_slots(
+        listener,
+        proxy.inner.clone(),
+        proxy.flow_slots.clone(),
+        ProxyProtocol::HttpConnect,
+        cancel,
+    )
+    .await
+}
 pub async fn serve(config: ProxyConfig, cancel: CancellationToken) -> io::Result<()> {
     let listener = TcpListener::bind(config.bind).await?;
     serve_socks_listener(listener, config, cancel).await
@@ -190,8 +233,15 @@ pub async fn serve_socks_listener(
     config: ProxyConfig,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    let server = Arc::new(Server::new(config));
-    serve_listener_with_protocol(listener, server, ProxyProtocol::Socks5, cancel).await
+    let proxy = ProxyServer::new(config);
+    serve_listener_with_protocol_and_slots(
+        listener,
+        proxy.inner,
+        proxy.flow_slots,
+        ProxyProtocol::Socks5,
+        cancel,
+    )
+    .await
 }
 pub async fn serve_http_connect(config: ProxyConfig, cancel: CancellationToken) -> io::Result<()> {
     let listener = TcpListener::bind(config.bind).await?;
@@ -202,8 +252,15 @@ pub async fn serve_http_connect_listener(
     config: ProxyConfig,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    let server = Arc::new(Server::new(config));
-    serve_listener_with_protocol(listener, server, ProxyProtocol::HttpConnect, cancel).await
+    let proxy = ProxyServer::new(config);
+    serve_listener_with_protocol_and_slots(
+        listener,
+        proxy.inner,
+        proxy.flow_slots,
+        ProxyProtocol::HttpConnect,
+        cancel,
+    )
+    .await
 }
 fn active_flow_limit() -> usize {
     let mut limit = libc::rlimit {
@@ -247,13 +304,29 @@ async fn serve_listener_with_protocol(
     cancel: CancellationToken,
 ) -> io::Result<()> {
     let flow_limit = active_flow_limit();
+    serve_listener_with_protocol_and_slots(
+        listener,
+        server,
+        Arc::new(Semaphore::new(flow_limit)),
+        protocol,
+        cancel,
+    )
+    .await
+}
+async fn serve_listener_with_protocol_and_slots(
+    listener: TcpListener,
+    server: Arc<Server>,
+    slots: Arc<Semaphore>,
+    protocol: ProxyProtocol,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let flow_limit = active_flow_limit();
     if protocol == ProxyProtocol::Socks5 {
         eprintln!(
             "smartlbd-rust ev=proxy_resource_budget active_flows={flow_limit} pending_connects={}",
             flow_limit.min(MAX_PENDING_CONNECTS)
         );
     }
-    let slots = Arc::new(Semaphore::new(flow_limit));
     let mut tasks = JoinSet::new();
     let mut accept_backoff = ACCEPT_BACKOFF_MIN;
     loop {
@@ -1315,7 +1388,11 @@ impl Server {
             None
         };
         let app = match listener {
-            Some(l) => self.classifier.process(peer, l).await,
+            Some(l) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                found = self.classifier.process(peer, l) => found,
+            },
             None => String::new(),
         };
         let probe = probe_app(&app);
@@ -1331,12 +1408,14 @@ impl Server {
             None
         };
         let client_udp: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(initial_client));
+        let assoc_epoch = Instant::now();
+        let assoc_last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         struct UdpSession {
             socket: Arc<UdpSocket>,
             lease: Option<PathLease>,
             bulk: bool,
-            last_used: Instant,
+            last_used_ms: Arc<std::sync::atomic::AtomicU64>,
             task: JoinHandle<()>,
         }
         impl Drop for UdpSession {
@@ -1349,9 +1428,16 @@ impl Server {
         let mut dns_cache: HashMap<(String, u16), (Vec<SocketAddr>, Instant)> = HashMap::new();
         let mut recv_buf = vec![0u8; MAX_UDP_DATAGRAM];
         let mut tcp_eof = [0u8; 1];
-        let mut idle_deadline = tokio::time::Instant::now() + UDP_ASSOC_IDLE_TIMEOUT;
 
         loop {
+            let last_ms = assoc_last_ms.load(std::sync::atomic::Ordering::Relaxed);
+            let now_ms = assoc_epoch.elapsed().as_millis() as u64;
+            let remaining = UDP_ASSOC_IDLE_TIMEOUT
+                .saturating_sub(Duration::from_millis(now_ms.saturating_sub(last_ms)));
+            if remaining.is_zero() {
+                break;
+            }
+            let idle_deadline = tokio::time::Instant::now() + remaining;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
@@ -1361,7 +1447,13 @@ impl Server {
                         break;
                     }
                 }
-                _ = tokio::time::sleep_until(idle_deadline) => break,
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    let latest = assoc_last_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    if assoc_epoch.elapsed().as_millis() as u64 >= latest.saturating_add(UDP_ASSOC_IDLE_TIMEOUT.as_millis() as u64) {
+                        break;
+                    }
+                    continue;
+                }
                 res = relay.recv_from(&mut recv_buf) => {
                     let Ok((n, src)) = res else {
                         break;
@@ -1378,12 +1470,15 @@ impl Server {
                             None => *lock = Some(src),
                         }
                     }
-                    idle_deadline = tokio::time::Instant::now() + UDP_ASSOC_IDLE_TIMEOUT;
+                    let tick_ms = assoc_epoch.elapsed().as_millis() as u64;
+                    assoc_last_ms.store(tick_ms, std::sync::atomic::Ordering::Relaxed);
                     let Some((dst, payload)) = parse_socks5_udp_datagram(&recv_buf[..n]) else {
                         continue;
                     };
-                    let now = Instant::now();
-                    sessions.retain(|_, s| now.saturating_duration_since(s.last_used) < UDP_SESSION_IDLE_TIMEOUT);
+                    sessions.retain(|_, s| {
+                        tick_ms.saturating_sub(s.last_used_ms.load(std::sync::atomic::Ordering::Relaxed))
+                            < UDP_SESSION_IDLE_TIMEOUT.as_millis() as u64
+                    });
                     let decision = self
                         .rules()
                         .evaluate(&app, &dst.host, dst.port, &self.network.strategy());
@@ -1402,10 +1497,39 @@ impl Server {
                         {
                             cached.clone()
                         } else {
-                            let resolved = self
-                                .system_addresses(&dst)
-                                .await
-                                .unwrap_or_default();
+                            let dns_res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                r = self.system_addresses(&dst) => r,
+                            };
+                            let resolved = match dns_res {
+                                Ok(found) if !found.is_empty() => found,
+                                Err(e) if dns::is_sinkhole(&e) => {
+                                    self.stats.begin(probe, &strategy);
+                                    self.stats.outcome(probe, Outcome::Blocked, None, Duration::ZERO);
+                                    if !probe && !app.is_empty() {
+                                        self.stats.record_app_blocked(&app);
+                                    }
+                                    continue;
+                                }
+                                _ => {
+                                    let mut scoped = Vec::new();
+                                    let snapshot = self.network.snapshot();
+                                    for link in snapshot.into_iter().filter(|l| l.eligible).take(2) {
+                                        if let Ok(found) = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => break,
+                                            r = dns::resolve_on_interface(&link.iface, &dst.host, dst.port, Duration::from_millis(600)) => r,
+                                        } {
+                                            scoped.extend(found);
+                                            if !scoped.is_empty() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    scoped
+                                }
+                            };
                             if !resolved.is_empty() {
                                 if dns_cache.len() >= UDP_DNS_CACHE_MAX
                                     && let Some(oldest) = dns_cache
@@ -1433,7 +1557,7 @@ impl Server {
                             Some(lease) => self.network.validate_addr(&lease.iface, remote, existing.bulk),
                         };
                         if still_valid {
-                            existing.last_used = now;
+                            existing.last_used_ms.store(tick_ms, std::sync::atomic::Ordering::Relaxed);
                             if existing.socket.send_to(payload, remote).await.is_ok()
                                 && let Some(lease) = &existing.lease
                             {
@@ -1451,7 +1575,7 @@ impl Server {
                     if sessions.len() >= MAX_UDP_SESSIONS_PER_ASSOC
                         && let Some(lru) = sessions
                             .iter()
-                            .min_by_key(|(_, s)| s.last_used)
+                            .min_by_key(|(_, s)| s.last_used_ms.load(std::sync::atomic::Ordering::Relaxed))
                             .map(|(k, _)| *k)
                     {
                         sessions.remove(&lru);
@@ -1534,14 +1658,28 @@ impl Server {
                     let rx_iface = lease.as_ref().map(|l| l.iface.clone());
                     let rx_app = app.clone();
                     let rx_cancel = cancel.clone();
+                    let rx_assoc_last = assoc_last_ms.clone();
+                    let sess_last_ms = Arc::new(std::sync::atomic::AtomicU64::new(tick_ms));
+                    let rx_sess_last = sess_last_ms.clone();
+                    let mut rx_changes = self.network.subscribe_admission_changes();
                     let task = tokio::spawn(async move {
                         let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
                         loop {
                             tokio::select! {
                                 biased;
                                 _ = rx_cancel.cancelled() => break,
+                                _ = rx_changes.changed(), if rx_iface.is_some() => {
+                                    if let Some(ref iface) = rx_iface
+                                        && !rx_net.can_continue_stream(iface)
+                                    {
+                                        break;
+                                    }
+                                }
                                 res = rx_sock.recv_from(&mut buf) => {
                                     let Ok((len, from)) = res else { break; };
+                                    let now_ms = assoc_epoch.elapsed().as_millis() as u64;
+                                    rx_assoc_last.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                                    rx_sess_last.store(now_ms, std::sync::atomic::Ordering::Relaxed);
                                     let from = canonical_address(from);
                                     let target = *rx_client.lock().unwrap_or_else(|e| e.into_inner());
                                     let Some(target) = target else { continue; };
@@ -1562,7 +1700,7 @@ impl Server {
                             socket,
                             lease,
                             bulk,
-                            last_used: now,
+                            last_used_ms: sess_last_ms,
                             task,
                         },
                     );

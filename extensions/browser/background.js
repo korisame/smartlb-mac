@@ -83,8 +83,6 @@ async function smartlbRequest(path, options = {}) {
       };
     }
     headers.set("Authorization", `Bearer ${settings.apiToken}`);
-  } else if (settings.apiToken) {
-    headers.set("Authorization", `Bearer ${settings.apiToken}`);
   }
   if (options.json !== undefined) {
     headers.set("Content-Type", "application/json");
@@ -377,7 +375,7 @@ async function fetchFullState() {
   const settings = await getSettings();
   const origin = getExtensionOrigin();
   const [statusRes, downloadsRes, speedtestRes] = await Promise.all([
-    smartlbRequest("/status", { requireAuth: false }),
+    smartlbRequest("/status", { requireAuth: Boolean(settings.apiToken) }),
     settings.apiToken
       ? smartlbRequest("/downloads", { requireAuth: true })
       : Promise.resolve({ ok: false, status: 401, error: "API token missing", data: null }),
@@ -396,7 +394,10 @@ async function fetchFullState() {
   };
 }
 
-ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (sender?.id && ext.runtime?.id && sender.id !== ext.runtime.id) {
+    return false;
+  }
   (async () => {
     switch (msg?.type) {
       case "getState":

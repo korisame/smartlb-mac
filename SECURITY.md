@@ -12,7 +12,7 @@ SmartLB is built to minimize attack surface on macOS:
 
 ## Supported Versions
 
-Only the latest minor release line (`4.1.x`) receives security and bug-fix updates.
+Only the latest minor release line (`5.2.x`) receives security and bug-fix updates.
 
 ## Reporting a Vulnerability
 

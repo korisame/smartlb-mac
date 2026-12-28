@@ -1574,7 +1574,6 @@ impl Network {
             .interface(&iface.name)
             .resolve_to_addrs(host, addrs)
             .redirect(reqwest::redirect::Policy::none())
-            .tls_built_in_native_certs(false)
             .tls_built_in_webpki_certs(true)
             .connect_timeout(self.config.probe_timeout)
             .read_timeout(self.config.probe_timeout)

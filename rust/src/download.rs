@@ -213,32 +213,46 @@ impl Job {
     fn request_cancel(&self) -> bool {
         // This lock only arbitrates the decision. Native filesystem operations
         // never hold it, and snapshots never acquire it.
-        let publication = self.publication.lock().unwrap();
-        if *publication != Publication::Open {
-            return false;
+        let mut remove_paths: Option<(PathBuf, PathBuf)> = None;
+        let cancelled = {
+            let publication = self.publication.lock().unwrap();
+            if *publication != Publication::Open {
+                return false;
+            }
+            let mut status = self.status.lock().unwrap();
+            if status.state == "paused" {
+                self.cancel.cancel();
+                self.clear_idle_clients();
+                status.state = "cancelled".into();
+                status.error = Some("download cancelled".into());
+                *self.ended.lock().unwrap() = Some(Instant::now());
+                remove_paths = Some((self.part_path.clone(), sidecar_path(&self.output_path)));
+                true
+            } else if matches!(
+                status.state.as_str(),
+                "queued" | "running" | "pausing" | "verifying" | "cancelling"
+            ) {
+                let fresh = !self.cancel.is_cancelled();
+                self.cancel.cancel();
+                self.clear_idle_clients();
+                status.state = "cancelling".into();
+                fresh
+            } else {
+                false
+            }
+        };
+        if let Some((part, sidecar)) = remove_paths {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(part);
+                    let _ = std::fs::remove_file(sidecar);
+                });
+            } else {
+                let _ = std::fs::remove_file(part);
+                let _ = std::fs::remove_file(sidecar);
+            }
         }
-        let mut status = self.status.lock().unwrap();
-        if status.state == "paused" {
-            self.cancel.cancel();
-            self.clear_idle_clients();
-            status.state = "cancelled".into();
-            status.error = Some("download cancelled".into());
-            *self.ended.lock().unwrap() = Some(Instant::now());
-            let _ = std::fs::remove_file(&self.part_path);
-            let _ = std::fs::remove_file(sidecar_path(&self.output_path));
-            return true;
-        }
-        if matches!(
-            status.state.as_str(),
-            "queued" | "running" | "pausing" | "verifying" | "cancelling"
-        ) {
-            let fresh = !self.cancel.is_cancelled();
-            self.cancel.cancel();
-            self.clear_idle_clients();
-            status.state = "cancelling".into();
-            return fresh;
-        }
-        false
+        cancelled
     }
     fn build_manifest(&self) -> Option<ResumeManifest> {
         let meta = self.resume_meta.lock().unwrap().clone()?;
@@ -703,8 +717,10 @@ impl DownloadManager {
                 .ok_or_else(|| "download job not found".to_string())?
         };
         // If pause() was just called, wait briefly for task unwind and manifest flush.
-        if job.status.lock().unwrap().state == "pausing" {
+        {
             let notified = job.pause_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if job.status.lock().unwrap().state == "pausing" {
                 let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
             }
@@ -714,22 +730,31 @@ impl DownloadManager {
             if *publication != Publication::Open {
                 return Err("download is already publishing or finished".into());
             }
-            let status = job.status.lock().unwrap();
+            let mut status = job.status.lock().unwrap();
             if status.state != "paused" {
                 return Err(format!(
                     "download cannot be resumed from state {}",
                     status.state
                 ));
             }
+            status.state = "resuming".into();
         }
+        let restore_paused = || {
+            let mut status = job.status.lock().unwrap();
+            if status.state == "resuming" {
+                status.state = "paused".into();
+            }
+        };
         let part_path = job.part_path.clone();
         let output_path = job.output_path.clone();
         let req_url = job.request.url.clone();
         let loaded = tokio::task::spawn_blocking(
             move || -> Result<(File, Option<(ResumeMeta, RangeSet)>), String> {
+                use std::os::unix::fs::OpenOptionsExt;
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&part_path)
                     .map_err(|_| "partial file is missing; cannot resume".to_string())?;
                 let sidecar = sidecar_path(&output_path);
@@ -761,31 +786,44 @@ impl DownloadManager {
             },
         )
         .await
-        .map_err(|_| "resume preparation task failed".to_string())??;
+        .map_err(|_| {
+            restore_paused();
+            "resume preparation task failed".to_string()
+        })?
+        .inspect_err(|_| {
+            restore_paused();
+        })?;
         let (file, disk_resume) = loaded;
-        let expected_meta = match disk_resume {
-            Some((meta, ranges)) => {
-                *job.completed_ranges.lock().unwrap() = ranges;
-                *job.resume_meta.lock().unwrap() = Some(meta.clone());
-                Some(meta)
-            }
-            None => job.resume_meta.lock().unwrap().clone(),
-        };
-        let resumed_bytes = unique_range_bytes(&job.completed_ranges.lock().unwrap());
-        {
+        let resumed_bytes = {
             let mut status = job.status.lock().unwrap();
-            if status.state != "paused" {
+            if status.state != "resuming" {
                 return Err(format!(
                     "download cannot be resumed from state {}",
                     status.state
                 ));
             }
-            status.state = "queued".into();
-            status.error = None;
-            status.completed_bytes = resumed_bytes;
-            status.resumed_bytes = resumed_bytes;
-            *job.ended.lock().unwrap() = None;
-        }
+            if let Some((meta, ranges)) = disk_resume {
+                *job.completed_ranges.lock().unwrap() = ranges;
+                *job.resume_meta.lock().unwrap() = Some(meta.clone());
+                let bytes = unique_range_bytes(&job.completed_ranges.lock().unwrap());
+                status.state = "queued".into();
+                status.error = None;
+                status.completed_bytes = bytes;
+                status.resumed_bytes = bytes;
+                *job.ended.lock().unwrap() = None;
+                (Some(meta), bytes)
+            } else {
+                let meta = job.resume_meta.lock().unwrap().clone();
+                let bytes = unique_range_bytes(&job.completed_ranges.lock().unwrap());
+                status.state = "queued".into();
+                status.error = None;
+                status.completed_bytes = bytes;
+                status.resumed_bytes = bytes;
+                *job.ended.lock().unwrap() = None;
+                (meta, bytes)
+            }
+        };
+        let (expected_meta, _) = resumed_bytes;
         let pause = job.reset_pause_token();
         let snap = job.snapshot();
         self.spawn_job_task(job, file, pause, expected_meta);
@@ -1263,6 +1301,9 @@ impl DownloadManager {
                         return Ok(());
                     }
                     check_cancel(job)?;
+                    let notified = chunk_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     let (has_gaps, all_done, probe_backlog, tail_hedge, wait_until) = {
                         let p = plan.lock().unwrap();
                         let remaining: u64 = p.gaps.iter().map(|(s, e)| e - s + 1).sum();
@@ -1308,7 +1349,6 @@ impl DownloadManager {
                     if !has_gaps && tail_hedge.is_none() {
                         // Release any unused initial lease before waiting so idle paths stay unpinned.
                         initial = None;
-                        let notified = chunk_notify.notified();
                         if let Some(due) = wait_until {
                             let sleep_dur = due.saturating_duration_since(Instant::now());
                             tokio::select! {
@@ -1447,7 +1487,8 @@ impl DownloadManager {
                                         success = true;
                                         break;
                                     }
-                                    return Err(format!("{last}; {error}"));
+                                    last = format!("{last}; {error}");
+                                    break;
                                 }
                             },
                         };
@@ -1528,12 +1569,17 @@ impl DownloadManager {
                                 return Ok::<(), String>(());
                             }
                             let destination = file.clone();
-                            tokio::task::spawn_blocking(move || {
+                            let write_res = tokio::task::spawn_blocking(move || {
                                 write_all_at(&destination, &body, start)
                             })
                             .await
-                            .map_err(|_| "artifact write task failed")?
-                            .map_err(|_| "cannot write partial artifact".to_string())?;
+                            .map_err(|_| "artifact write task failed".to_string())
+                            .and_then(|r| r.map_err(|_| "cannot write partial artifact".to_string()));
+                            if let Err(err) = write_res {
+                                plan.lock().unwrap().done.remove(&start);
+                                chunk_notify.notify_waiters();
+                                return Err(format!("fatal_io:{err}"));
+                            }
                             job.committed(iface, length);
                             job.record_chunk_range(start, end, is_hedge);
                             chunk_notify.notify_waiters();
@@ -1555,6 +1601,9 @@ impl DownloadManager {
                                 break;
                             }
                             Err(error) => {
+                                if let Some(msg) = error.strip_prefix("fatal_io:") {
+                                    return Err(msg.to_string());
+                                }
                                 if plan.lock().unwrap().done.contains(&start) {
                                     success = true;
                                     break;
@@ -1754,6 +1803,29 @@ impl DownloadManager {
         families
     }
 
+    fn is_public_routable_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                !v4.is_loopback()
+                    && !v4.is_private()
+                    && !v4.is_link_local()
+                    && !v4.is_broadcast()
+                    && !v4.is_multicast()
+                    && !v4.is_unspecified()
+                    && !v4.is_documentation()
+                    && !(o[0] == 100 && (64..=127).contains(&o[1]))
+            }
+            IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !v6.is_multicast()
+                    && !v6.is_unspecified()
+                    && !v6.is_unicast_link_local()
+                    && !v6.is_unique_local()
+            }
+        }
+    }
+
     async fn resolve_admitted(
         &self,
         cancel: &CancellationToken,
@@ -1780,11 +1852,13 @@ impl DownloadManager {
             value = pending.next() => value,
         } {
             match result {
-                Ok(found) => addresses.extend(
-                    found
-                        .into_iter()
-                        .filter(|addr| self.network.validate_addr(iface, *addr, true)),
-                ),
+                Ok(found) => {
+                    let allow_local = self.network.allow_loopback_tests();
+                    addresses.extend(found.into_iter().filter(|addr| {
+                        (allow_local || Self::is_public_routable_ip(addr.ip()))
+                            && self.network.validate_addr(iface, *addr, true)
+                    }));
+                }
                 Err(error) if dns::is_sinkhole(&error) => {
                     return Err("transport: interface DNS blocked the artifact hostname".into());
                 }
@@ -1903,7 +1977,6 @@ impl DownloadManager {
             .http1_only()
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(10))
-            .tls_built_in_native_certs(false)
             .tls_built_in_webpki_certs(true)
             .user_agent("SmartLB/3 artifact-client");
         #[cfg(test)]

@@ -24,6 +24,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Build & Test (macOS)
@@ -61,12 +64,24 @@ jobs:
       - name: Run native UI action hit-tests
         run: SmartLB.app/Contents/MacOS/SmartLB --self-test-ui-actions
 
+      - name: Run native UI login self-test
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-login
+
+      - name: Run native UI monitor activity self-test
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-monitor-activity
+
+      - name: Run native UI heartbeat self-test
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-heartbeat
+
+      - name: Run native UI portal coordinator self-test
+        run: SmartLB.app/Contents/MacOS/SmartLB --self-test-portal-coordinator
+
       - name: Run portal form self-tests
         run: bash tests/run-portal-form-tests.sh
 
       - name: Run shell and extension syntax checks
         run: |
-          bash -n install.sh uninstall.sh scripts/package-dmg.sh
+          bash -n install.sh uninstall.sh scripts/package-dmg.sh integrations/raycast/smartlb-download.sh
           if command -v node >/dev/null 2>&1; then
             node --check extensions/browser/background.js
             node --check extensions/browser/popup.js

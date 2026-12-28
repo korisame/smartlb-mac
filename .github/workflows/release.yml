@@ -50,6 +50,14 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' rust/Cargo.toml | head -n 1)"
+          if [ "${TAG#v}" != "$CARGO_VER" ]; then
+            echo "error: tag ${TAG} does not match rust/Cargo.toml version ${CARGO_VER}" >&2
+            exit 1
+          fi
+
+      - name: Run release tests before packaging
+        run: cargo test --manifest-path rust/Cargo.toml --release --locked --features native-ui
 
       - name: Build arm64 binaries
         run: |
@@ -71,7 +79,7 @@ jobs:
           rust/target/release/smartlb-maintenance bundle
           codesign --verify --strict bin/*
           codesign --verify --deep --strict SmartLB.app
-          cp -R bin SmartLB.app menubar README.md LICENSE "stage-arm64/smartlb-${TAG}/"
+          cp -R bin SmartLB.app menubar extensions integrations scripts README.md LICENSE "stage-arm64/smartlb-${TAG}/"
           tar -C stage-arm64 -czf "dist/smartlb-${TAG}-macos-arm64.tar.gz" "smartlb-${TAG}"
 
       - name: Package universal tarball, DMG, extension zip & checksums

@@ -315,7 +315,14 @@ async fn status(addr: &str, json_output: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let response = match client.get(format!("http://{addr}/status")).send().await {
+    let mut req = client.get(format!("http://{addr}/status"));
+    if let Ok(tok) = std::fs::read_to_string(super::proxyctl::default_dir().join("api-token")) {
+        let trimmed = tok.trim();
+        if trimmed.len() >= 16 {
+            req = req.bearer_auth(trimmed);
+        }
+    }
+    let response = match req.send().await {
         Ok(r) => r,
         Err(e) => return fail(format!("smartlbd non raggiungibile su {addr}: {e}")),
     };
@@ -1605,6 +1612,7 @@ async fn handle_extension(addr: &str, rest: &[String]) -> i32 {
             let res: Result<serde_json::Value, String> = async {
                 let client = reqwest::Client::builder()
                     .no_proxy()
+                    .tls_built_in_root_certs(false)
                     .timeout(std::time::Duration::from_secs(5))
                     .build()
                     .map_err(|e| e.to_string())?;

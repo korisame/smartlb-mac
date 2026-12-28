@@ -4,4 +4,4 @@ pub mod netcfg;
 pub mod portaltransport;
 pub mod routeassert;
 pub mod supervisor;
-mod util;
+pub(crate) mod util;

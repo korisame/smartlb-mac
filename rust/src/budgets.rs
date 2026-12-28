@@ -356,6 +356,7 @@ impl BudgetManager {
 
     pub fn replace_config(&self, cfg: BudgetConfig) -> Result<(), String> {
         cfg.validate()?;
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         control::write_private_json_atomic(&self.config_dir, BUDGETS_FILE, &cfg)
             .map_err(|e| format!("cannot save {BUDGETS_FILE}: {e}"))?;
         let today = Local::now().date_naive();

@@ -504,7 +504,9 @@ mod mac_proxy {
 pub async fn any_socks_enabled() -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
-        mac_proxy::smartlb_socks_enabled()
+        tokio::task::spawn_blocking(mac_proxy::smartlb_socks_enabled)
+            .await
+            .map_err(io::Error::other)?
     }
     #[cfg(not(target_os = "macos"))]
     {

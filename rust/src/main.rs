@@ -229,32 +229,23 @@ async fn run() -> io::Result<()> {
     };
     let mut health_task = tokio::spawn(network.clone().run(cancel.child_token()));
     let call_shield_task = tokio::spawn(call_shield.clone().run(cancel.child_token()));
-    let mut proxy_task = tokio::spawn(proxy::serve_socks_listener(
+    let shared_proxy = Arc::new(proxy::ProxyServer::new(ProxyConfig {
+        bind: socks_bound,
+        network: network.clone(),
+        config_dir: config_dir.clone(),
+        stats: stats.clone(),
+        call_shield: Some(call_shield.clone()),
+        budgets: Some(budgets.clone()),
+    }));
+    let mut proxy_task = tokio::spawn(proxy::serve_socks_with_server(
         socks_listener,
-        ProxyConfig {
-            bind: socks_bound,
-            network: network.clone(),
-            config_dir: config_dir.clone(),
-            stats: stats.clone(),
-            call_shield: Some(call_shield.clone()),
-            budgets: Some(budgets.clone()),
-        },
+        shared_proxy.clone(),
         cancel.child_token(),
     ));
     let mut http_proxy_task = http_listener.map(|listener| {
-        let bind = listener
-            .local_addr()
-            .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080)));
-        tokio::spawn(proxy::serve_http_connect_listener(
+        tokio::spawn(proxy::serve_http_connect_with_server(
             listener,
-            ProxyConfig {
-                bind,
-                network: network.clone(),
-                config_dir: config_dir.clone(),
-                stats,
-                call_shield: Some(call_shield),
-                budgets: Some(budgets),
-            },
+            shared_proxy.clone(),
             cancel.child_token(),
         ))
     });

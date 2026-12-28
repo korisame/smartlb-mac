@@ -251,7 +251,6 @@ pub(crate) async fn build_bound_client_with_ua(
         .http1_only()
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(10))
-        .tls_built_in_native_certs(false)
         .tls_built_in_webpki_certs(true)
         .user_agent(user_agent);
     #[cfg(test)]
@@ -470,7 +469,7 @@ pub async fn upload_multipart(
     let per_iface = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
     let streams = req.streams.clamp(1, 16).min(req.part_urls.len());
     let started = Instant::now();
-    let abort = CancellationToken::new();
+    let abort = cancel.child_token();
 
     let mut initial_leases = Vec::new();
     let mut excluded = Vec::new();
@@ -517,20 +516,20 @@ pub async fn upload_multipart(
                     let lease = match candidate {
                         Some(l) => l,
                         None => {
-                            acquire_or_wait_upload_path(&network, &mut excluded, attempt, &cancel)
+                            acquire_or_wait_upload_path(&network, &mut excluded, attempt, &abort)
                                 .await?
                         }
                     };
                     let iface = lease.iface.clone();
                     let res: Result<UploadedPart, String> = async {
-                        let client = build_bound_client(&network, &cancel, &url, &iface).await?;
+                        let client = build_bound_client(&network, &abort, &url, &iface).await?;
                         let body = stream_file_slice(
                             file.clone(),
                             start,
                             len,
                             network.clone(),
                             iface.clone(),
-                            cancel.clone(),
+                            abort.clone(),
                         );
                         let req_builder = client
                             .put(url.clone())
@@ -712,6 +711,8 @@ pub async fn upload_tus(
     let mut per_interface_bytes = BTreeMap::new();
     let mut parts = Vec::new();
     let mut chunk_index = 0usize;
+    let mut consecutive_conflicts: u32 = 0;
+    const MAX_TUS_CONFLICTS: u32 = 5;
 
     while offset < total_bytes {
         chunk_index += 1;
@@ -781,12 +782,23 @@ pub async fn upload_tus(
                         iface: iface.name.clone(),
                     });
                     offset = new_offset;
+                    consecutive_conflicts = 0;
                     synced = true;
                     break;
                 }
                 Ok(PatchOutcome::Conflict) => {
+                    consecutive_conflicts = consecutive_conflicts.saturating_add(1);
+                    if consecutive_conflicts > MAX_TUS_CONFLICTS {
+                        return Err(format!(
+                            "tus PATCH repeated HTTP 409 Conflict ({MAX_TUS_CONFLICTS} times without progress)"
+                        ));
+                    }
                     excluded.push(iface.name.clone());
-                    offset = tus_head_offset(network, &url, total_bytes, &cancel).await?;
+                    let new_offset = tus_head_offset(network, &url, total_bytes, &cancel).await?;
+                    if new_offset > offset {
+                        consecutive_conflicts = 0;
+                    }
+                    offset = new_offset;
                     synced = true;
                     break;
                 }

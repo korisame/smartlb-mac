@@ -50,8 +50,13 @@ pub struct ApiState {
 }
 
 pub fn load_token(dir: &FsPath) -> io::Result<String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    std::fs::create_dir_all(dir)?;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if !dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
     let path = dir.join("api-token");
     match std::fs::read_to_string(&path) {
         Ok(token) if token.trim().len() >= 32 => {
@@ -66,19 +71,50 @@ pub fn load_token(dir: &FsPath) -> io::Result<String> {
             "invalid existing API token",
         )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            use std::ffi::CString;
             use std::io::Write;
+            use std::os::unix::ffi::OsStrExt;
             let token = format!(
                 "{}{}",
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
+            let tmp = dir.join(format!(".api-token-{}.tmp", uuid::Uuid::new_v4().simple()));
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(path)?;
-            file.write_all(token.as_bytes())?;
-            file.sync_all()?;
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)?;
+            let write_res = (|| -> io::Result<()> {
+                file.write_all(token.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            drop(file);
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            let src = CString::new(tmp.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid temp path"))?;
+            let dst = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid token path"))?;
+            #[cfg(target_os = "macos")]
+            let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+            #[cfg(not(target_os = "macos"))]
+            let rc = unsafe { libc::rename(src.as_ptr(), dst.as_ptr()) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                let _ = std::fs::remove_file(&tmp);
+                if err.raw_os_error() == Some(libc::EEXIST) {
+                    return load_token(dir);
+                }
+                return Err(err);
+            }
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
             Ok(token)
         }
         Err(e) => Err(e),
@@ -89,6 +125,9 @@ pub fn load_token(dir: &FsPath) -> io::Result<String> {
 struct ExtensionOriginsFile {
     #[serde(default)]
     origins: Vec<String>,
+    /// Per-extension revocable Bearer tokens keyed by exact origin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tokens: BTreeMap<String, String>,
 }
 
 pub fn is_extension_origin(raw: &str) -> bool {
@@ -113,22 +152,34 @@ pub fn is_extension_origin(raw: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub fn load_extension_origins(dir: &FsPath) -> Vec<String> {
+fn load_extension_origins_file(dir: &FsPath) -> ExtensionOriginsFile {
     let Ok(bytes) = std::fs::read(dir.join("extension-origins.json")) else {
-        return Vec::new();
+        return ExtensionOriginsFile::default();
     };
     let Ok(parsed) = serde_json::from_slice::<ExtensionOriginsFile>(&bytes) else {
-        return Vec::new();
+        return ExtensionOriginsFile::default();
     };
-    parsed
+    let origins: Vec<String> = parsed
         .origins
         .into_iter()
         .map(|s| s.trim().to_owned())
         .filter(|s| is_extension_origin(s))
-        .collect()
+        .collect();
+    let tokens: BTreeMap<String, String> = parsed
+        .tokens
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .filter(|(k, v)| is_extension_origin(k) && v.len() >= 32 && origins.contains(k))
+        .collect();
+    ExtensionOriginsFile { origins, tokens }
+}
+
+pub fn load_extension_origins(dir: &FsPath) -> Vec<String> {
+    load_extension_origins_file(dir).origins
 }
 
 pub fn save_extension_origins(dir: &FsPath, origins: &[String]) -> io::Result<()> {
+    let existing = load_extension_origins_file(dir);
     let mut set = std::collections::BTreeSet::new();
     for origin in origins {
         let trimmed = origin.trim();
@@ -146,31 +197,47 @@ pub fn save_extension_origins(dir: &FsPath, origins: &[String]) -> io::Result<()
             "at most 16 extension origins may be allowlisted",
         ));
     }
+    let clean_tokens: BTreeMap<String, String> = existing
+        .tokens
+        .into_iter()
+        .filter(|(k, _)| set.contains(k))
+        .collect();
     let clean = ExtensionOriginsFile {
         origins: set.into_iter().collect(),
+        tokens: clean_tokens,
     };
     control::write_private_json_atomic(dir, "extension-origins.json", &clean)
 }
 
-fn has_valid_bearer(headers: &HeaderMap, token: &str) -> bool {
-    let Some(value) = headers
+fn save_extension_origin_with_token(dir: &FsPath, origin: &str, token: &str) -> io::Result<()> {
+    let mut file = load_extension_origins_file(dir);
+    if !file.origins.iter().any(|o| o == origin) {
+        if file.origins.len() >= 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "at most 16 extension origins may be allowlisted",
+            ));
+        }
+        file.origins.push(origin.to_owned());
+    }
+    file.origins.sort();
+    file.origins.dedup();
+    file.tokens.insert(origin.to_owned(), token.to_owned());
+    control::write_private_json_atomic(dir, "extension-origins.json", &file)
+}
+
+fn bearer_value(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    else {
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+fn has_valid_bearer(headers: &HeaderMap, token: &str) -> bool {
+    let Some(supplied) = bearer_value(headers) else {
         return false;
     };
-    let Some(supplied) = value.strip_prefix("Bearer ") else {
-        return false;
-    };
-    if supplied.len() != token.len() {
-        return false;
-    }
-    supplied
-        .as_bytes()
-        .iter()
-        .zip(token.as_bytes())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    constant_time_eq_str(supplied, token)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -188,31 +255,35 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
 }
 
 fn authorized_request(headers: &HeaderMap, state: &ApiState) -> bool {
-    if !has_valid_bearer(headers, &state.token) {
+    let Some(supplied) = bearer_value(headers) else {
         return false;
-    }
+    };
     let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
     if let Some(raw_origin) = headers.get(header::ORIGIN) {
         let Ok(origin) = raw_origin.to_str().map(str::trim) else {
             return false;
         };
-        if is_extension_origin(origin)
-            && load_extension_origins(&state.config_dir)
-                .iter()
-                .any(|allowed| allowed == origin)
-        {
-            return true;
+        if is_extension_origin(origin) {
+            let ext_file = load_extension_origins_file(&state.config_dir);
+            if !ext_file.origins.iter().any(|allowed| allowed == origin) {
+                return false;
+            }
+            if let Some(scoped) = ext_file.tokens.get(origin) {
+                return constant_time_eq_str(supplied, scoped);
+            }
+            return constant_time_eq_str(supplied, &state.token);
         }
         if site == Some("same-origin")
             && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
             && allowed_host_header(host)
             && origin.eq_ignore_ascii_case(&format!("http://{}", host.trim()))
         {
-            return true;
+            return constant_time_eq_str(supplied, &state.token);
         }
         return false;
     }
     matches!(site, None | Some("none") | Some("same-origin"))
+        && constant_time_eq_str(supplied, &state.token)
 }
 
 async fn extension_cors(State(state): State<ApiState>, req: Request, next: Next) -> Response {
@@ -291,12 +362,12 @@ fn allowed_host_header(raw: &str) -> bool {
 }
 
 async fn validate_host_header(req: Request, next: Next) -> Response {
-    if let Some(host) = req
+    let valid = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        && !allowed_host_header(host)
-    {
+        .is_some_and(allowed_host_header);
+    if !valid {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
@@ -390,7 +461,8 @@ async fn recheck_networks(State(state): State<ApiState>, headers: HeaderMap) -> 
         .into_response()
 }
 
-async fn status(State(state): State<ApiState>) -> Json<Value> {
+async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Json<Value> {
+    let authed = authorized_request(&headers, &state);
     let mut route = json!({"enabled":false,"active":false,"reason":"supervisor_not_running"});
     if let Ok(bytes) = tokio::fs::read(state.config_dir.join("native-route-status.json")).await
         && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
@@ -403,20 +475,31 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
             route = value;
         }
     }
-    let telemetry = state.stats.snapshot();
+    let mut telemetry = state.stats.snapshot();
     let (link_structs, iphone_usb_without_address) = state.network.snapshot_with_diagnostics();
     let ssid = state.network.ssid();
     let cell_policy = state.network.cellular_policy();
     let (recovered_today, hedge_wins_today) = state.stats.daily_recovery_counts();
-    let call_shield_status = state
+    let mut call_shield_status = state
         .call_shield
         .as_ref()
         .map(|cs| cs.status())
         .unwrap_or_default();
-    let budgets_snap = state
-        .budgets
-        .as_ref()
-        .map(|b| b.snapshot_for(&link_structs, &ssid, cell_policy));
+    let budgets_snap = if authed {
+        state
+            .budgets
+            .as_ref()
+            .map(|b| b.snapshot_for(&link_structs, &ssid, cell_policy))
+    } else {
+        call_shield_status.detected_apps.clear();
+        call_shield_status.mic_active = false;
+        call_shield_status.reasons.clear();
+        if let Some(obj) = telemetry.as_object_mut() {
+            obj.insert("top_apps".into(), json!([]));
+        }
+        None
+    };
+    let exposed_ssid = if authed { ssid } else { String::new() };
     let mut links = serde_json::to_value(&link_structs).unwrap_or_else(|_| json!([]));
     if let Some(rows) = links.as_array_mut() {
         for link in rows {
@@ -465,7 +548,7 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
         "http_proxy":state.http_proxy_addr.map(|a| a.to_string()),
         "rtt_metric":"tcp_rtt_verified", "route_protection":route,
         "iphone_usb_without_address":iphone_usb_without_address,
-        "time":chrono::Local::now().to_rfc3339(), "ssid":ssid,
+        "time":chrono::Local::now().to_rfc3339(), "ssid":exposed_ssid,
         "strategy":state.network.strategy(), "scheduler":"directional_load_with_bounded_exploration", "month":state.network.month(),
         "active_profile_preset":state.network.active_profile_preset(),
         "cellular_policy":cell_policy,
@@ -484,14 +567,21 @@ async fn get_timeline(State(state): State<ApiState>) -> Json<Value> {
     Json(json!(state.stats.timeline()))
 }
 
-async fn get_call_shield(State(state): State<ApiState>) -> Json<CallShieldStatus> {
-    Json(
-        state
-            .call_shield
-            .as_ref()
-            .map(|cs| cs.status())
-            .unwrap_or_default(),
-    )
+async fn get_call_shield(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Json<CallShieldStatus> {
+    let mut st = state
+        .call_shield
+        .as_ref()
+        .map(|cs| cs.status())
+        .unwrap_or_default();
+    if !authorized_request(&headers, &state) {
+        st.detected_apps.clear();
+        st.mic_active = false;
+        st.reasons.clear();
+    }
+    Json(st)
 }
 
 async fn set_call_shield(
@@ -520,11 +610,17 @@ async fn set_call_shield(
         )
             .into_response();
     };
-    match cs.set_mode(mode) {
-        Ok(st) => Json(st).into_response(),
-        Err(err) => (
+    let cs = cs.clone();
+    match tokio::task::spawn_blocking(move || cs.set_mode(mode)).await {
+        Ok(Ok(st)) => Json(st).into_response(),
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "call shield task failed"})),
         )
             .into_response(),
     }
@@ -582,16 +678,27 @@ async fn put_rules(
     if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match RuleSet::save_user(&state.config_dir, &rules) {
-        Ok(()) => Json(RuleSet::load_user_only(&state.config_dir)).into_response(),
-        Err(err) if err.kind() == io::ErrorKind::InvalidInput => (
+    let dir = state.config_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        RuleSet::save_user(&dir, &rules)?;
+        Ok::<_, io::Error>(RuleSet::load_user_only(&dir))
+    })
+    .await
+    {
+        Ok(Ok(loaded)) => Json(loaded).into_response(),
+        Ok(Err(err)) if err.kind() == io::ErrorKind::InvalidInput => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": err.to_string()})),
         )
             .into_response(),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "rules save task failed"})),
         )
             .into_response(),
     }
@@ -620,20 +727,32 @@ async fn put_profiles(
     if let Err(err) = validate_profiles(&profiles) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": err}))).into_response();
     }
-    if let Err(err) =
-        control::write_private_json_atomic(&state.config_dir, "profiles.json", &profiles)
+    let dir = state.config_dir.clone();
+    let profiles_copy = profiles.clone();
+    let net = state.network.clone();
+    let cs = state.call_shield.clone();
+    match tokio::task::spawn_blocking(move || -> io::Result<()> {
+        control::write_private_json_atomic(&dir, "profiles.json", &profiles_copy)?;
+        net.reload_configuration();
+        if let Some(cs) = cs {
+            cs.refresh_now();
+        }
+        Ok(())
+    })
+    .await
     {
-        return (
+        Ok(Ok(())) => Json(profiles).into_response(),
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err.to_string()})),
         )
-            .into_response();
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "profiles save task failed"})),
+        )
+            .into_response(),
     }
-    state.network.reload_configuration();
-    if let Some(cs) = &state.call_shield {
-        cs.refresh_now();
-    }
-    Json(profiles).into_response()
 }
 
 async fn get_speedtest(State(state): State<ApiState>) -> Response {
@@ -699,14 +818,16 @@ fn normalize_pair_code(raw: &str) -> String {
 }
 
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
     }
-    a.as_bytes()
-        .iter()
-        .zip(b.as_bytes())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
+    std::hint::black_box(diff) == 0
 }
 
 async fn start_extension_pair(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -808,23 +929,124 @@ async fn complete_extension_pair(
         )
             .into_response();
     }
-    let mut origins = load_extension_origins(&state.config_dir);
-    if !origins.contains(&origin) {
-        origins.push(origin.clone());
-    }
-    if let Err(err) = save_extension_origins(&state.config_dir, &origins) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": err.to_string()})),
-        )
-            .into_response();
+    let ext_token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let dir = state.config_dir.clone();
+    let origin_saved = origin.clone();
+    let token_saved = ext_token.clone();
+    let pairing_guard = state.pairing.clone();
+    let save_res = tokio::task::spawn_blocking(move || {
+        // Hold pairing lock briefly to serialize concurrent extension origin writes.
+        let _guard = pairing_guard.lock().unwrap_or_else(|e| e.into_inner());
+        save_extension_origin_with_token(&dir, &origin_saved, &token_saved)
+    })
+    .await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "extension save task failed"})),
+            )
+                .into_response();
+        }
     }
     Json(json!({
         "ok": true,
         "origin": origin,
-        "token": state.token.as_str()
+        "token": ext_token
     }))
     .into_response()
+}
+
+pub(crate) fn validate_api_download_output(
+    raw: &str,
+    allow_loopback_tests: bool,
+) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("output filename is required".into());
+    }
+    let path = FsPath::new(raw);
+    if !path.is_absolute() {
+        return Err("API download output must be an absolute path".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("output path must not contain '..'".into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "output filename is required".to_string())?;
+    if name.starts_with('.') {
+        return Err("hidden dotfiles are not permitted as API download targets".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "output directory is required".to_string())?;
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|_| "output directory must already exist".to_string())?;
+    let parent_str = canon_parent.to_string_lossy();
+    for forbidden in [
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/.ssh",
+        "/.gnupg",
+        "/.config",
+        "/.local/bin",
+        "/System",
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+    ] {
+        if parent_str.contains(forbidden) {
+            return Err(format!("output directory is not allowed: {forbidden}"));
+        }
+    }
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(p) = home.join("Downloads").canonicalize() {
+            allowed_roots.push(p);
+        }
+        if let Ok(p) = home.join("Desktop").canonicalize() {
+            allowed_roots.push(p);
+        }
+    }
+    if let Some(extra) = std::env::var_os("SMARTLB_DOWNLOAD_DIRS") {
+        for entry in std::env::split_paths(&extra) {
+            if let Ok(p) = entry.canonicalize() {
+                allowed_roots.push(p);
+            }
+        }
+    }
+    if allow_loopback_tests && let Ok(tmp) = std::env::temp_dir().canonicalize() {
+        allowed_roots.push(tmp);
+    }
+    if !allowed_roots
+        .iter()
+        .any(|root| canon_parent == *root || canon_parent.starts_with(root))
+    {
+        return Err(
+            "API download output must live inside ~/Downloads, ~/Desktop, or SMARTLB_DOWNLOAD_DIRS"
+                .into(),
+        );
+    }
+    Ok(canon_parent.join(name))
 }
 
 async fn list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -836,11 +1058,19 @@ async fn list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Re
 async fn start_download(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<DownloadRequest>,
+    Json(mut request): Json<DownloadRequest>,
 ) -> Response {
     if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let validated =
+        match validate_api_download_output(&request.output, state.network.allow_loopback_tests()) {
+            Ok(p) => p,
+            Err(message) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response();
+            }
+        };
+    request.output = validated.to_string_lossy().into_owned();
     match state.downloads.start(request).await {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response(),
@@ -849,7 +1079,7 @@ async fn start_download(
 async fn start_verified_download(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<DownloadRequest>,
+    Json(mut request): Json<DownloadRequest>,
 ) -> Response {
     if !authorized_request(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -861,6 +1091,14 @@ async fn start_verified_download(
         )
             .into_response();
     }
+    let validated =
+        match validate_api_download_output(&request.output, state.network.allow_loopback_tests()) {
+            Ok(p) => p,
+            Err(message) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response();
+            }
+        };
+    request.output = validated.to_string_lossy().into_owned();
     match state.downloads.start(request).await {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response(),
@@ -1793,9 +2031,16 @@ function render(s) {
       document.getElementById("tok-input").focus();
       return;
     }
+    if (!rulesLoaded) {
+      const check = await fetch("/rules", { cache: "no-store", headers: { "Authorization": "Bearer " + tok } }).catch(() => null);
+      if (!check || !check.ok) return;
+      lastRules = await check.json();
+      rulesLoaded = true;
+    }
     const clean = String(appName || "").trim().toLowerCase();
     if (!clean) return;
-    const nextRules = rulesList.map((r) => Object.assign({}, r));
+    const baseRules = Array.isArray(lastRules.rules) ? lastRules.rules : [];
+    const nextRules = baseRules.map((r) => Object.assign({}, r));
     let idx = nextRules.findIndex((r) => String(r.app || "").toLowerCase() === clean && !r.host && !(Number(r.port) > 0));
     if (idx === -1) {
       nextRules.push({ app: clean, host: "", port: 0, strategy: "", category: "", block_on_cellular: false });
@@ -1911,9 +2156,8 @@ document.getElementById("pair-ext-btn").addEventListener("click", async (e) => {
       setTimeout(() => { btn.textContent = "Pair Extension"; }, 1800);
       return;
     }
-    try { await navigator.clipboard.writeText(data.code); } catch {}
     btn.textContent = data.code + " (2m)";
-    setTimeout(() => { btn.textContent = "Pair Extension"; }, 15000);
+    setTimeout(() => { btn.textContent = "Pair Extension"; }, 120000);
   } catch {
     btn.textContent = "Error";
     setTimeout(() => { btn.textContent = "Pair Extension"; }, 1800);
@@ -1930,18 +2174,22 @@ document.getElementById("st-copy-btn").addEventListener("click", (e) => {
     flashCopy(e.target, lastSpeedtest.markdown_card, I18N[lang] || I18N.en);
   }
 });
+let rulesLoaded = false;
 async function update() {
   const t = I18N[lang] || I18N.en;
   try {
     const tok = sessionToken();
+    const authHeaders = tok ? { "Authorization": "Bearer " + tok } : undefined;
     const reqs = [
-      fetch("/status", { cache: "no-store" }),
-      fetch("/timeline", { cache: "no-store" }),
-      fetch("/speedtest", { cache: "no-store" }),
-      fetch("/rules", { cache: "no-store" })
+      fetch("/status", { cache: "no-store", headers: authHeaders }),
+      fetch("/timeline", { cache: "no-store", headers: authHeaders }),
+      fetch("/speedtest", { cache: "no-store", headers: authHeaders })
     ];
     if (tok) {
-      reqs.push(fetch("/downloads", { cache: "no-store", headers: { "Authorization": "Bearer " + tok } }));
+      reqs.push(fetch("/rules", { cache: "no-store", headers: authHeaders }));
+      reqs.push(fetch("/downloads", { cache: "no-store", headers: authHeaders }));
+    } else {
+      rulesLoaded = false;
     }
     const [rStatus, rTl, rSt, rRules, rDl] = await Promise.all(reqs);
     if (!rStatus.ok) throw new Error("HTTP " + rStatus.status);
@@ -1949,7 +2197,12 @@ async function update() {
     lastStatus = s;
     if (rTl && rTl.ok) lastTimeline = await rTl.json();
     if (rSt && rSt.ok) lastSpeedtest = await rSt.json();
-    if (rRules && rRules.ok) lastRules = await rRules.json();
+    if (rRules && rRules.ok) {
+      lastRules = await rRules.json();
+      rulesLoaded = true;
+    } else if (tok) {
+      rulesLoaded = false;
+    }
     if (rDl && rDl.ok) lastDownloads = await rDl.json();
     const ifaces = Array.isArray(s.ifaces) ? s.ifaces : [];
     const sumD = ifaces.reduce((a, i) => a + Number(i.down_mbps || 0), 0);
@@ -2049,7 +2302,26 @@ mod tests {
             .unwrap();
         assert_eq!(status["engine"], "rust");
         assert_eq!(status["telemetry_scope"], "socks_user_payload");
+        assert_eq!(status["ssid"], "");
+        assert!(status["budgets"].is_null());
         assert!(!status.to_string().contains("test-only-private-token"));
+        assert_eq!(
+            client
+                .get(format!("{base}/status"))
+                .header("Host", "evil.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            validate_api_download_output("/Users/example/Library/LaunchAgents/bad.plist", true)
+                .is_err()
+        );
+        assert!(validate_api_download_output("relative/file.bin", true).is_err());
+        assert!(validate_api_download_output("/tmp/.zshrc", true).is_err());
+        assert!(validate_api_download_output("/tmp/../etc/passwd", true).is_err());
         assert_eq!(
             client
                 .post(format!("{base}/networks/recheck"))
@@ -2644,7 +2916,7 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(ext_origin)
         );
-        // Valid completion succeeds and returns token + persists origin.
+        // Valid completion succeeds and returns a dedicated scoped token + persists origin.
         let paired_resp = client
             .post(format!("{base}/extension/pair/complete"))
             .header("Origin", ext_origin)
@@ -2654,20 +2926,60 @@ mod tests {
             .unwrap();
         assert_eq!(paired_resp.status(), StatusCode::OK);
         let paired: Value = paired_resp.json().await.unwrap();
-        assert_eq!(paired["token"].as_str(), Some(tok));
+        let ext_tok = paired["token"].as_str().unwrap().to_owned();
+        assert_ne!(
+            ext_tok, tok,
+            "extension must receive a scoped token, not master token"
+        );
+        assert!(ext_tok.len() >= 32);
         assert!(load_extension_origins(dir.path()).contains(&ext_origin.to_owned()));
 
-        // Returned token + origin now work on protected endpoint.
+        // Returned scoped token + origin now work on protected endpoint.
         assert_eq!(
             client
                 .get(format!("{base}/downloads"))
-                .bearer_auth(tok)
+                .bearer_auth(&ext_tok)
                 .header("Origin", ext_origin)
                 .send()
                 .await
                 .unwrap()
                 .status(),
             StatusCode::OK
+        );
+        // Scoped extension token cannot authenticate non-extension callers or mint pairing codes.
+        assert_eq!(
+            client
+                .get(format!("{base}/downloads"))
+                .bearer_auth(&ext_tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/extension/pair/start"))
+                .bearer_auth(&ext_tok)
+                .header("Origin", ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Revoking the origin immediately invalidates the scoped token.
+        save_extension_origins(dir.path(), &[]).unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/downloads"))
+                .bearer_auth(&ext_tok)
+                .header("Origin", ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
         // Replaying consumed code fails.
         assert_eq!(

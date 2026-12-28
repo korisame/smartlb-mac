@@ -61,13 +61,17 @@ ln -s /Applications "$STAGE_DIR/Applications"
 if [ -d "$BIN_DIR" ]; then
   mkdir -p "$STAGE_DIR/CLI"
   cp -R "$BIN_DIR" "$STAGE_DIR/CLI/bin"
+  if [ -d "${ROOT_DIR}/menubar" ]; then
+    cp -R "${ROOT_DIR}/menubar" "$STAGE_DIR/CLI/menubar"
+  fi
   cat >"$STAGE_DIR/CLI/Install CLI & LaunchAgents.txt" <<EOF
 SmartLB ${VERSION} (100% local, zero external relays)
 
 1. Drag SmartLB.app into Applications.
 2. Optional terminal CLI & background daemon install:
-   cp -R bin/* ~/.local/share/smartlb/bin/
-   ~/.local/share/smartlb/bin/smartlb-maintenance install
+   mkdir -p ~/.local/share/smartlb
+   cp -R ../SmartLB.app bin menubar ~/.local/share/smartlb/
+   SMARTLB_BASE_DIR=~/.local/share/smartlb ~/.local/share/smartlb/bin/smartlb-maintenance install
 EOF
 fi
 

@@ -254,25 +254,27 @@ async fn outage(generation: u64, cancel: CancellationToken) -> Observation {
     out
 }
 async fn by_ip(cancel: CancellationToken) -> bool {
-    // An authenticated literal-IP request distinguishes broken name resolution.
-    // curl is an OS utility; all SmartLB decisions remain in Rust.
-    let mut cmd = tokio::process::Command::new("/usr/bin/curl");
-    cmd.args([
-        "--socks5-hostname",
-        DAEMON,
-        "-s",
-        "--connect-timeout",
-        "1",
-        "--max-time",
-        "2",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code}",
-        "https://1.1.1.1/",
-    ])
-    .kill_on_drop(true);
-    tokio::select! {_ = cancel.cancelled()=>false,_ = tokio::time::sleep(Duration::from_millis(2500))=>false,result=cmd.output()=>result.is_ok_and(|o|{let code=String::from_utf8_lossy(&o.stdout);!code.trim().is_empty()&&code.trim()!="000"})}
+    // An authenticated literal-IP request distinguishes broken name resolution
+    // without spawning /usr/bin/curl.
+    let Ok(proxy) = reqwest::Proxy::all(format!("socks5h://{DAEMON}")) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .proxy(proxy)
+        .tls_built_in_webpki_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        res = client.get("https://1.1.1.1/").send() => {
+            res.is_ok_and(|resp| resp.status().as_u16() < 500)
+        }
+    }
 }
 pub struct Config {
     pub every: Duration,

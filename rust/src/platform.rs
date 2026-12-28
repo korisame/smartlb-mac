@@ -279,7 +279,10 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
         // SAFETY: cur is a non-null node obtained from this still-live list;
         // following ifa_next preserves the allocation and alignment guarantee.
         let i = unsafe { &*cur };
-        if !i.ifa_addr.is_null() && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0 {
+        if !i.ifa_addr.is_null()
+            && !i.ifa_name.is_null()
+            && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
+        {
             // SAFETY: each getifaddrs node supplies a valid NUL-terminated
             // ifa_name that remains allocated until freeifaddrs below.
             let name = unsafe { CStr::from_ptr(i.ifa_name) }
@@ -302,42 +305,29 @@ fn addresses() -> io::Result<BTreeMap<String, Addresses>> {
             // aligned sockaddr storage live for the whole list traversal.
             let family = unsafe { (*i.ifa_addr).sa_family as i32 };
             if !i.ifa_netmask.is_null() {
-                if family == libc::AF_INET {
-                    // SAFETY: getifaddrs supplies a netmask compatible with
-                    // this AF_INET address in aligned sockaddr_in storage;
-                    // the non-null allocation stays live until freeifaddrs.
-                    let mask = unsafe { &*i.ifa_netmask.cast::<libc::sockaddr_in>() };
-                    entry.masks.push(format!(
-                        "v4mask={}",
-                        Ipv4Addr::from(mask.sin_addr.s_addr.to_ne_bytes())
-                    ));
-                } else if family == libc::AF_INET6 {
-                    // SAFETY: the associated AF_INET6 netmask has correctly
-                    // aligned sockaddr_in6 storage owned by this live list;
-                    // ifa_netmask was checked non-null above.
-                    let mask = unsafe { &*i.ifa_netmask.cast::<libc::sockaddr_in6>() };
-                    entry
-                        .masks
-                        .push(format!("v6mask={}", Ipv6Addr::from(mask.sin6_addr.s6_addr)));
+                // SAFETY: ifa_netmask is non-null and live until freeifaddrs;
+                // bytes are copied strictly within Darwin `sa_len`.
+                match unsafe { crate::native::util::read_sockaddr_ip(i.ifa_netmask, family, true) }
+                {
+                    Some(IpAddr::V4(mask)) => entry.masks.push(format!("v4mask={mask}")),
+                    Some(IpAddr::V6(mask)) => entry.masks.push(format!("v6mask={mask}")),
+                    None => {}
                 }
             }
 
-            if family == libc::AF_INET {
-                // SAFETY: the checked AF_INET discriminator identifies a full,
-                // aligned sockaddr_in in the live libc address allocation.
-                let sa = unsafe { &*i.ifa_addr.cast::<libc::sockaddr_in>() };
-                let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
-                if !ip.is_unspecified() && !ip.is_link_local() && !ip.is_loopback() {
+            // SAFETY: ifa_addr is non-null and live until freeifaddrs; length checked.
+            match unsafe { crate::native::util::read_sockaddr_ip(i.ifa_addr, family, false) } {
+                Some(IpAddr::V4(ip))
+                    if !ip.is_unspecified() && !ip.is_link_local() && !ip.is_loopback() =>
+                {
                     entry.v4.push(ip);
                 }
-            } else if family == libc::AF_INET6 {
-                // SAFETY: the checked AF_INET6 discriminator identifies a full,
-                // aligned sockaddr_in6 in the live libc address allocation.
-                let sa = unsafe { &*i.ifa_addr.cast::<libc::sockaddr_in6>() };
-                let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
-                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+                Some(IpAddr::V6(ip))
+                    if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() =>
+                {
                     entry.v6.push(ip);
                 }
+                _ => {}
             }
         }
         cur = i.ifa_next;

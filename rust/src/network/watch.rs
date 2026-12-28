@@ -57,7 +57,7 @@ async fn read_routes(cancel: CancellationToken, tx: mpsc::Sender<()>) -> io::Res
     let fd = unsafe {
         tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
     }?;
-    let mut packet = [0u8; 64 * 1024];
+    let mut packet = vec![0u8; 64 * 1024];
     loop {
         let mut ready = tokio::select! { biased; _ = cancel.cancelled() => return Ok(()), ready = fd.readable() => ready? };
         match ready.try_io(|fd| {

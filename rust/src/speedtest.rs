@@ -1142,7 +1142,28 @@ impl SpeedtestManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
+            struct PanicGuard {
+                mgr: Arc<SpeedtestManager>,
+                finished: bool,
+            }
+            impl Drop for PanicGuard {
+                fn drop(&mut self) {
+                    if !self.finished {
+                        let mut guard = self.mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.0.state = "failed".into();
+                        guard.0.stage = "failed".into();
+                        guard.0.error = Some("speedtest task aborted unexpectedly".into());
+                        guard.0.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                        guard.1 = None;
+                    }
+                }
+            }
+            let mut guard = PanicGuard {
+                mgr: mgr.clone(),
+                finished: false,
+            };
             mgr.run_job(targets, cancel).await;
+            guard.finished = true;
         });
         Ok(initial)
     }

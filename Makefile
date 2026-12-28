@@ -30,5 +30,7 @@ install: all
 uninstall:
 	$(CARGO_TARGET_DIR)/release/smartlb-maintenance uninstall
 
+# Post-install cleanup: once installed binaries are verified and no cargo build
+# is active, `make clean` removes $(CARGO_TARGET_DIR) (reproducible artifacts).
 clean:
 	$(CARGO) clean --manifest-path rust/Cargo.toml

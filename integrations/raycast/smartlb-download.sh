@@ -15,7 +15,8 @@ set -euo pipefail
 SMARTLB_DL="${SMARTLB_DL:-$(command -v smartlb-dl || echo "$HOME/.local/share/smartlb/bin/smartlb-dl")}"
 url="${1:?Missing URL}"
 sha="${2:-}"
-fname="$(basename "${url%%\?*}")"
+clean_url="${url%%#*}"
+fname="$(basename "${clean_url%%\?*}")"
 [ -n "$fname" ] || fname="download.bin"
 out="$HOME/Downloads/$fname"
 
@@ -24,5 +25,5 @@ if [ -n "$sha" ]; then
   args+=(--sha256 "$sha")
 fi
 
-job_id="$("$SMARTLB_DL" "${args[@]}")"
+job_id="$("$SMARTLB_DL" -- "${args[@]}")"
 echo "Queued job $job_id -> $out"

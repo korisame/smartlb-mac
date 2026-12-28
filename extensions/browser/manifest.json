@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SmartLB Connect",
-  "version": "5.1.1",
+  "version": "5.2.0",
   "description": "Monitor SmartLB multi-link throughput, toggle Call Shield, and route large downloads through local parallel links.",
   "icons": {
     "16": "icons/icon16.png",
@@ -17,6 +17,10 @@
     "alarms"
   ],
   "host_permissions": [
+    "http://127.0.0.1:8473/*",
+    "http://localhost:8473/*"
+  ],
+  "optional_host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],

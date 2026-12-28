@@ -16,6 +16,7 @@ fn normalized_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let _log_guard = smartlb::control::logfile::install_stderr_rotation_from_env();
     let args = Args::parse_from(normalized_args(std::env::args_os()));
     if let Err(e) = smartlb::native::routeassert::serve(args.uid).await {
         eprintln!("{e}");

@@ -1,7 +1,7 @@
 //! Reproducible Rust build, bundle and service preparation. No proxy mutation.
 use std::{
     env, fs, io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -20,27 +20,39 @@ const BINARIES: &[(&str, &str)] = &[
     ("smartlb-maintenance", "smartlb-maintenance"),
 ];
 
-fn root() -> PathBuf {
-    if let Some(base) = env::var_os("SMARTLB_BASE_DIR") {
-        return PathBuf::from(base);
+fn is_bundle_root(base: &Path) -> bool {
+    base.join("bin/smartlbctl").is_file() && base.join("bin/smartlb-service-launcher").is_file()
+}
+
+fn is_source_or_bundle_root(base: &Path) -> bool {
+    base.join("rust/Cargo.toml").is_file() || is_bundle_root(base)
+}
+
+fn resolve_root_from(
+    env_override: Option<PathBuf>,
+    executable: Option<&Path>,
+    current: Option<&Path>,
+) -> PathBuf {
+    if let Some(base) = env_override
+        && !base.as_os_str().is_empty()
+    {
+        return base;
     }
-    if let Ok(executable) = env::current_exe()
+    if let Some(executable) = executable
         && let Some(directory) = executable.parent()
         && directory.file_name().is_some_and(|name| name == "bin")
         && let Some(base) = directory.parent()
-        && base.join("rust/Cargo.toml").is_file()
+        && is_source_or_bundle_root(base)
     {
         return base.into();
     }
-    if let Ok(current) = env::current_dir()
-        && current.join("rust/Cargo.toml").is_file()
+    if let Some(current) = current
+        && is_source_or_bundle_root(current)
     {
-        return current;
+        return current.into();
     }
-    if let Ok(executable) = env::current_exe()
-        && let Some(base) = executable
-            .ancestors()
-            .find(|p| p.join("rust/Cargo.toml").is_file())
+    if let Some(executable) = executable
+        && let Some(base) = executable.ancestors().find(|p| is_source_or_bundle_root(p))
     {
         return base.into();
     }
@@ -48,6 +60,14 @@ fn root() -> PathBuf {
         .parent()
         .unwrap()
         .into()
+}
+
+fn root() -> PathBuf {
+    resolve_root_from(
+        env::var_os("SMARTLB_BASE_DIR").map(PathBuf::from),
+        env::current_exe().ok().as_deref(),
+        env::current_dir().ok().as_deref(),
+    )
 }
 
 fn run(program: &str, args: &[&str], dir: &Path) -> Result<()> {
@@ -224,7 +244,7 @@ fn render_agent_plist(
     exit_timeout: u32,
     stdout: &str,
     stderr: &str,
-    rotate_stderr: Option<&str>,
+    rotation: Option<(&str, bool)>,
 ) -> String {
     let arguments_xml: String = arguments
         .iter()
@@ -235,8 +255,12 @@ fn render_agent_plist(
     } else {
         "<dict><key>SuccessfulExit</key><false/></dict>"
     };
-    let env_xml = match rotate_stderr {
-        Some(path) => format!(
+    let env_xml = match rotation {
+        Some((path, true)) => format!(
+            "<key>EnvironmentVariables</key><dict><key>SMARTLB_ROTATE_STDERR</key><string>{}</string><key>SMARTLB_ROTATE_STDOUT</key><string>1</string></dict>",
+            xml(path)
+        ),
+        Some((path, false)) => format!(
             "<key>EnvironmentVariables</key><dict><key>SMARTLB_ROTATE_STDERR</key><string>{}</string></dict>",
             xml(path)
         ),
@@ -258,7 +282,10 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
     fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700))?;
     let smartlbd_out = logs_dir.join("smartlbd.out.log").display().to_string();
     let smartlbd_err = logs_dir.join("smartlbd.err.log").display().to_string();
-    let guard_log = logs_dir.join("smartlb-guard.log").display().to_string();
+    let guard_boot_log = logs_dir
+        .join("smartlb-guard.boot.log")
+        .display()
+        .to_string();
     let menubar_log = logs_dir.join("smartlb-menubar.log").display().to_string();
     let services = [
         (
@@ -281,8 +308,8 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
             USER_GUARD_LABEL,
             "SmartLB - Connection Guard",
             vec![base.join("bin/smartlb-guard").display().to_string()],
-            guard_log.clone(),
-            guard_log,
+            guard_boot_log.clone(),
+            guard_boot_log,
             true,
         ),
         (
@@ -325,8 +352,8 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
         } else {
             20
         };
-        let rotate_stderr =
-            matches!(label, USER_DAEMON_LABEL | USER_MENUBAR_LABEL).then_some(stderr.as_str());
+        let rotation = matches!(label, USER_DAEMON_LABEL | USER_MENUBAR_LABEL)
+            .then_some((stderr.as_str(), label == USER_MENUBAR_LABEL));
         write_file(
             &agents.join(format!("{label}.plist")),
             &render_agent_plist(
@@ -336,7 +363,7 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
                 exit_timeout,
                 &stdout,
                 &stderr,
-                rotate_stderr,
+                rotation,
             ),
         )?;
     }
@@ -506,6 +533,22 @@ fn install_route_helper(source: &Path, uid: u32) -> Result<()> {
                 .into(),
         );
     }
+    if metadata.uid() != 0 && metadata.uid() != uid {
+        return Err("route-helper source must be owned by root or the target user UID".into());
+    }
+    for ancestor in source.ancestors().skip(1) {
+        let am = fs::metadata(ancestor)?;
+        if am.permissions().mode() & 0o002 != 0 {
+            return Err(format!(
+                "route-helper ancestor directory is world-writable: {}",
+                ancestor.display()
+            )
+            .into());
+        }
+    }
+    if !check_codesign_valid(source) {
+        return Err("route-helper source failed codesign --verify --strict verification".into());
+    }
     let label = ROUTE_HELPER_LABEL;
     let binary =
         Path::new("/Library/PrivilegedHelperTools/io.github.korisame.smartlb-route-helper");
@@ -578,10 +621,14 @@ fn install_route_helper(source: &Path, uid: u32) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     copy_open_file(&mut input, binary, 0o755)?;
+    if !check_codesign_valid(binary) {
+        let _ = fs::remove_file(binary);
+        return Err("installed route-helper failed codesign verification".into());
+    }
     write_file(
         plist,
         &format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{}</string><string>--uid</string><string>{uid}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Background</string><key>ThrottleInterval</key><integer>10</integer><key>StandardOutPath</key><string>/var/log/smartlb-route-helper.log</string><key>StandardErrorPath</key><string>/var/log/smartlb-route-helper.log</string></dict></plist>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{}</string><string>--uid</string><string>{uid}</string></array><key>EnvironmentVariables</key><dict><key>SMARTLB_ROTATE_STDERR</key><string>/var/log/smartlb-route-helper.log</string><key>SMARTLB_ROTATE_MAX_BYTES</key><string>4194304</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Background</string><key>ThrottleInterval</key><integer>10</integer><key>StandardOutPath</key><string>/var/log/smartlb-route-helper.log</string><key>StandardErrorPath</key><string>/var/log/smartlb-route-helper.log</string></dict></plist>\n",
             binary.display()
         ),
     )?;
@@ -592,6 +639,25 @@ fn install_route_helper(source: &Path, uid: u32) -> Result<()> {
         Path::new("/"),
     )?;
     println!("Installed and started the SmartLB Rust privileged route helper for UID {uid}");
+    Ok(())
+}
+
+fn uninstall_route_helper(uid: u32) -> Result<()> {
+    // SAFETY: geteuid has no pointer arguments and only reads this process ID.
+    if unsafe { libc::geteuid() } != 0 || uid < 501 {
+        return Err("route-helper removal requires root and a regular user UID".into());
+    }
+    let domain = format!("system/{ROUTE_HELPER_LABEL}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &domain])
+        .status();
+    let _ = fs::remove_file("/Library/LaunchDaemons/io.github.korisame.smartlb-route-helper.plist");
+    let _ =
+        fs::remove_file("/Library/PrivilegedHelperTools/io.github.korisame.smartlb-route-helper");
+    let _ = fs::remove_file(format!(
+        "/var/run/io.github.korisame.smartlb-route-{uid}.sock"
+    ));
+    println!("Removed SmartLB privileged route helper for UID {uid}");
     Ok(())
 }
 
@@ -859,7 +925,8 @@ fn main() -> ExitCode {
         }
         Some("prepare-services") if args.len() == 4 => prepare_services(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3])),
         Some("install-route-helper") if args.len() == 3 => args[2].parse::<u32>().map_err(Into::into).and_then(|uid| install_route_helper(Path::new(&args[1]), uid)),
-        _ => Err("usage: smartlb-maintenance bundle | verify | icon | doctor | install | uninstall | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root)".into()),
+        Some("uninstall-route-helper") if args.len() == 2 => args[1].parse::<u32>().map_err(Into::into).and_then(uninstall_route_helper),
+        _ => Err("usage: smartlb-maintenance bundle | verify | icon | doctor | install | uninstall | prepare-services ABSOLUTE_BASE ABSOLUTE_APPLICATIONS ABSOLUTE_AGENTS | install-route-helper ABSOLUTE_BINARY UID (root) | uninstall-route-helper UID (root)".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -990,21 +1057,55 @@ mod tests {
             20,
             "/tmp/out.log",
             "/tmp/err&1.log",
-            Some("/tmp/err&1.log"),
+            Some(("/tmp/err&1.log", false)),
         );
         assert!(with_env.contains("<key>EnvironmentVariables</key><dict><key>SMARTLB_ROTATE_STDERR</key><string>/tmp/err&amp;1.log</string></dict>"));
         assert_eq!(plist_exit_timeout(&with_env), Some(20));
+
+        let with_stdout = render_agent_plist(
+            USER_MENUBAR_LABEL,
+            &["/opt/smartlb/SmartLB.app/Contents/MacOS/SmartLB".into()],
+            false,
+            45,
+            "/tmp/menu.log",
+            "/tmp/menu.log",
+            Some(("/tmp/menu.log", true)),
+        );
+        assert!(with_stdout.contains("<key>SMARTLB_ROTATE_STDOUT</key><string>1</string>"));
 
         let without_env = render_agent_plist(
             USER_GUARD_LABEL,
             &["/opt/smartlb/bin/smartlb-guard".into()],
             true,
             45,
-            "/tmp/guard.log",
-            "/tmp/guard.log",
+            "/tmp/guard.boot.log",
+            "/tmp/guard.boot.log",
             None,
         );
         assert!(!without_env.contains("SMARTLB_ROTATE_STDERR"));
         assert_eq!(plist_exit_timeout(&without_env), Some(45));
+    }
+
+    #[test]
+    fn resolve_root_finds_release_bundle_without_rust_cargo_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let ctl = bin_dir.join("smartlbctl");
+        let launcher = bin_dir.join("smartlb-service-launcher");
+        let maint = bin_dir.join("smartlb-maintenance");
+        fs::write(&ctl, b"").unwrap();
+        fs::write(&launcher, b"").unwrap();
+        fs::write(&maint, b"").unwrap();
+        assert!(!dir.path().join("rust/Cargo.toml").exists());
+        assert_eq!(
+            resolve_root_from(None, Some(&maint), None),
+            dir.path().to_path_buf()
+        );
+        let override_dir = dir.path().join("override");
+        assert_eq!(
+            resolve_root_from(Some(override_dir.clone()), Some(&maint), None),
+            override_dir
+        );
     }
 }

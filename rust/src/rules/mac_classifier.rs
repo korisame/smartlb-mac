@@ -201,7 +201,7 @@ fn process_name(pid: i32) -> Option<String> {
         // on macOS) and does not outlive this synchronous libc call.
         let path_len =
             unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
-        if path_len <= 0 {
+        if !(1..=path_buf.len() as i32).contains(&path_len) {
             return None;
         }
         let full_path = std::str::from_utf8(&path_buf[..path_len as usize]).ok()?;

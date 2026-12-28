@@ -4,6 +4,24 @@ All notable changes to SmartLB are documented in this file.
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-28
+
+### Fixed
+- **Release bundle root resolution**: `smartlb-maintenance` now detects release, Homebrew, and DMG bundle layouts (`bin/smartlbctl` + `bin/smartlb-service-launcher`) without requiring `rust/Cargo.toml`, fixes `uninstall` skipping `sysproxy-off`, passes `SMARTLB_BASE_DIR` across `install.sh`/`uninstall.sh`/updater, and updates DMG CLI instructions to include `SmartLB.app` and `menubar/`.
+- **Web Dashboard Top Apps `rules.json` protection**: Authenticated `/rules` fetches in the loopback dashboard and added a `rulesLoaded` guard so 1-click Top Apps toggles never overwrite existing rules from an empty state.
+- **`getifaddrs` truncated Darwin netmask safety**: Replaced direct `sockaddr_in`/`sockaddr_in6` reference casts on `ifa_netmask` with `sa_len`-bounded byte copying (`read_sockaddr_ip`) and guarded null `ifa_name` in `platform.rs`.
+- **Parallel downloader reliability**: Fixed lost-wakeup deadlocks (`Notify::notified().enable()` before checking `plan`/`pausing`), stopped swallowing `write_all_at` disk errors as peer wins, prevented failed tail-hedges from aborting healthy primary attempts, serialized concurrent `resume()`, and added `O_NOFOLLOW` on resume.
+- **SOCKS5 UDP ASSOCIATE, FD budget, upload & speedtest**: Shared one `ProxyServer` and FD semaphore across SOCKS5 and HTTP CONNECT listeners; updated UDP idle deadlines from both tx and rx traffic with epoch-invalidation exit, cancel-aware classifier/DNS, sinkhole blocking, and scoped interface DNS fallback; wired `abort` into multipart upload workers; capped repeated TUS `409 Conflict` retries; added speedtest panic recovery guard.
+- **Log rotation & offline dedupe**: Added `SMARTLB_ROTATE_STDOUT=1` so `SmartLB.app` rotates both stdout and stderr into one bounded file; separated `smartlb-guard.boot.log`; added rotation to `smartlb-route-helper`; sorted and deduplicated connectivity failure summaries (300s backoff).
+
+### Security
+- **Auto-updater hardening**: Enforced HTTPS + GitHub host allowlists and redirect validation, single-component asset filenames, `tar -tzvf`/`-tzf` symlink and traversal inspection, `codesign --verify` before stripping quarantine (removing blind ad-hoc re-signing), randomized `0700` staging dirs, `osascript` `argv` passing, strict tag validation, and moved `/healthz` verification before removing rollback backups (including `menubar/`).
+- **Local API, extension & helper boundaries**: Made `validate_host_header` fail closed; redacted `ssid`, `budgets`, `top_apps`, and `call_shield` details from unauthenticated `/status` and `/call-shield`; restricted `POST /downloads` output paths and non-public IP targets; issued scoped revocable per-extension Bearer tokens without clipboard auto-copy of pairing codes; tightened extension `host_permissions` to `:8473/*` and fixed Bearer leakage on `requireAuth: false`; hardened `install-route-helper` (owner, ancestor perms, `codesign`) and added `uninstall-route-helper` + `LOCAL_PEERPID` executable verification; made `api-token` creation atomic and quarantined corrupt `usage.json`.
+- **Native UI ObjC/FFI & supply-chain hardening**: Validated JSON objects before `NSJSONSerialization` serialization, guarded `portal::javascript` args, removed panicking `borrow()`/`unwrap()` in WebKit callbacks, checked `portal-profile.json` permissions (`0600`), guarded `Delegate::action:` sender, dispatched panic quit modal outside `RefCell` borrow, added `trim-paths = "object"` (zero build-machine home paths in release binaries), removed unused `rustls-tls-native-roots` and `tokio` `full` features, updated `rust-version = "1.89"`, and hardened `ci.yml`/`release.yml`.
+
+### Improved
+- **Lower idle CPU and SSD wear**: Replaced `/bin/ps` polling in Call Shield with in-process macOS `libproc` (skipping scans when Off/On or `< 2` eligible links), widened fallback discovery to `30s` alongside live `PF_ROUTE`, moved `SCDynamicStoreCopyProxies` and config writes off Tokio workers, replaced `guard` `/usr/bin/curl` fallback with in-process `reqwest`, throttled `native-route-status.json` writes to change or `3s`, and tuned `SmartLB.app` idle timer/App Nap/heartbeat gating.
+
 ## [5.1.1] - 2026-12-28
 
 ### Fixed
