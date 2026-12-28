@@ -8,14 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner label (default Intel avoids arm64 queue congestion)"
+        description: "macOS runner label (fallback when macos-15 queue is saturated)"
         required: false
         type: choice
         options:
-          - macos-15-intel
           - macos-15
           - macos-26
-        default: macos-15-intel
+          - macos-15-intel
+        default: macos-15
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -27,7 +27,7 @@ env:
 jobs:
   verify:
     name: Build & Test (macOS)
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
