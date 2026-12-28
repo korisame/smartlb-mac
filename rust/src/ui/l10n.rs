@@ -151,6 +151,7 @@ pub struct Strings {
     pub settings_proxy_title: &'static str,
     pub settings_copy_env: &'static str,
     pub settings_copy_pac: &'static str,
+    pub settings_pair_ext: &'static str,
     pub settings_ext_hint: &'static str,
     pub dl_pause: &'static str,
     pub dl_resume: &'static str,
@@ -306,7 +307,8 @@ const EN: Strings = Strings {
     settings_proxy_title: "Local Proxy & Shell",
     settings_copy_env: "Copy shell-env",
     settings_copy_pac: "Copy PAC URL",
-    settings_ext_hint: "Browser extension: smartlbctl extension allow <origin>",
+    settings_pair_ext: "Pair browser extension",
+    settings_ext_hint: "Generates a 2-minute one-time code for SmartLB Connect",
     dl_pause: "Pause",
     dl_resume: "Resume",
 };
@@ -461,7 +463,8 @@ const IT: Strings = Strings {
     settings_proxy_title: "Proxy locale e terminale",
     settings_copy_env: "Copia shell-env",
     settings_copy_pac: "Copia URL PAC",
-    settings_ext_hint: "Estensione: smartlbctl extension allow <origin>",
+    settings_pair_ext: "Abbina estensione browser",
+    settings_ext_hint: "Genera un codice monouso (2 min) per SmartLB Connect",
     dl_pause: "Pausa",
     dl_resume: "Riprendi",
 };

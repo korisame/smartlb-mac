@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SmartLB Connect",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Monitor SmartLB multi-link throughput, toggle Call Shield, and route large downloads through local parallel links.",
   "browser_specific_settings": {
     "gecko": {

@@ -316,7 +316,7 @@ impl FamilyHealth {
             .iter()
             .rev()
             .filter(|(ok, _)| *ok)
-            .take(10)
+            .take(7)
             .map(|(_, rtt)| *rtt)
             .collect();
         values.reverse();
@@ -327,38 +327,42 @@ impl FamilyHealth {
         if values.is_empty() {
             return 0.0;
         }
+        if values.len() == 1 {
+            return values[0];
+        }
         values.sort_by(f64::total_cmp);
-        let len = values.len();
-        let slice = if len >= 5 {
-            // Trimmed mean over the middle 80% drops isolated outlier spikes.
-            let trim = (len / 5).max(1);
-            &values[trim..len - trim]
-        } else if len >= 3 {
-            // Median for 3-4 samples ignores a single spike cleanly.
-            let mid = len / 2;
-            if len % 2 == 1 {
-                &values[mid..=mid]
+        if values.len() == 2 {
+            // Avoid a single startup spike doubling the initial RTT estimate.
+            return if values[1] > values[0] * 2.5 {
+                values[0]
             } else {
-                &values[mid - 1..=mid]
-            }
+                (values[0] + values[1]) * 0.5
+            };
+        }
+        let mid = values.len() / 2;
+        if values.len() % 2 == 1 {
+            values[mid]
         } else {
-            &values[..]
-        };
-        slice.iter().sum::<f64>() / slice.len() as f64
+            (values[mid - 1] + values[mid]) * 0.5
+        }
     }
     pub fn jitter(&self) -> f64 {
         let values = self.recent_ok_rtts();
         if values.len() < 2 {
             return 0.0;
         }
-        let mut deltas: Vec<f64> = values.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
-        deltas.sort_by(f64::total_cmp);
-        let mid = deltas.len() / 2;
-        if deltas.len() % 2 == 1 {
-            deltas[mid]
+        let med = self.rtt();
+        let mut deviations: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
+        deviations.sort_by(f64::total_cmp);
+        let mid = deviations.len() / 2;
+        let mad = if deviations.len() % 2 == 1 {
+            deviations[mid]
         } else {
-            (deltas[mid - 1] + deltas[mid]) / 2.0
-        }
+            (deviations[mid - 1] + deviations[mid]) * 0.5
+        };
+        // Scale MAD to match standard jitter magnitude while keeping a 50%
+        // outlier breakdown point against back-to-back Wi-Fi spikes.
+        mad * 1.4826
     }
     pub fn loss(&self) -> f64 {
         if self.samples.is_empty() {
@@ -679,6 +683,30 @@ mod tests {
         assert!(
             h.jitter() < 10.0,
             "spike distorted median jitter: {}",
+            h.jitter()
+        );
+    }
+    #[test]
+    fn median_rtt_and_mad_jitter_resist_double_wifi_spikes() {
+        let t = Instant::now();
+        let mut h = FamilyHealth::new(true, true, t);
+        for (i, rtt) in [25.0, 220.0, 28.0, 240.0, 30.0].into_iter().enumerate() {
+            h.observe(
+                (i + 1) as u64,
+                1,
+                1,
+                rtt,
+                t + Duration::from_secs(i as u64 + 1),
+            );
+        }
+        assert!(
+            h.rtt() <= 35.0,
+            "double spike skewed median rtt: {}",
+            h.rtt()
+        );
+        assert!(
+            h.jitter() <= 10.0,
+            "double spike skewed MAD jitter: {}",
             h.jitter()
         );
     }

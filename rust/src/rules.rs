@@ -2,7 +2,7 @@
 use crate::control;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
     path::Path,
@@ -261,10 +261,23 @@ impl RuleSet {
 type Flow = (SocketAddr, SocketAddr);
 pub struct Classifier {
     state: Mutex<ClassState>,
+    pending: Mutex<HashSet<Flow>>,
     refresh: tokio::sync::Mutex<()>,
 }
 struct ClassState {
     flows: HashMap<Flow, (String, Instant)>,
+}
+struct PendingFlowGuard<'a> {
+    pending: &'a Mutex<HashSet<Flow>>,
+    key: Flow,
+}
+impl Drop for PendingFlowGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 impl Default for Classifier {
     fn default() -> Self {
@@ -272,6 +285,7 @@ impl Default for Classifier {
             state: Mutex::new(ClassState {
                 flows: HashMap::new(),
             }),
+            pending: Mutex::new(HashSet::new()),
             refresh: tokio::sync::Mutex::new(()),
         }
     }
@@ -356,17 +370,62 @@ where
     }
 }
 impl Classifier {
+    fn cache_lookup(&self, key: Flow, ttl: Duration) -> Option<String> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((app, at)) = s.flows.get(&key)
+            && at.elapsed() < ttl
+        {
+            return Some(app.clone());
+        }
+        None
+    }
+    fn cache_merge(&self, flows: HashMap<Flow, String>, ttl: Duration) {
+        if flows.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.flows
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
+        for (flow, app) in flows {
+            if s.flows.len() >= 4096
+                && !s.flows.contains_key(&flow)
+                && let Some(old) = s
+                    .flows
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| *k)
+            {
+                s.flows.remove(&old);
+            }
+            s.flows.insert(flow, (app, now));
+        }
+    }
     pub async fn process(&self, peer: SocketAddr, listener: SocketAddr) -> String {
         let key = (peer, listener);
         let ttl = Duration::from_secs(2);
-        {
-            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((app, at)) = s.flows.get(&key)
-                && at.elapsed() < ttl
-            {
-                return app.clone();
+        if let Some(app) = self.cache_lookup(key, ttl) {
+            return app;
+        }
+        // Fast path: check recently active proxy-client PIDs in-process via
+        // libproc (< 1 ms, zero fork/exec, zero contention on refresh mutex).
+        #[cfg(target_os = "macos")]
+        if let Some(flows) = mac_classifier::fast_lookup(key).await {
+            let answer = flows.get(&key).cloned().unwrap_or_default();
+            self.cache_merge(flows, ttl);
+            if !answer.is_empty() {
+                return answer;
             }
         }
+        // Register as waiting so a concurrent snapshot can batch our PID too.
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+        let _pending_guard = PendingFlowGuard {
+            pending: &self.pending,
+            key,
+        };
         // At most one snapshot runs at a time. Waiting for an in-progress
         // lookup is bounded and lets concurrent flows reuse cached results.
         let Ok(_guard) =
@@ -374,23 +433,35 @@ impl Classifier {
         else {
             return String::new();
         };
-        {
-            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((app, at)) = s.flows.get(&key)
-                && at.elapsed() < ttl
-            {
-                return app.clone();
+        if let Some(app) = self.cache_lookup(key, ttl) {
+            return app;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(flows) = mac_classifier::fast_lookup(key).await {
+            let answer = flows.get(&key).cloned().unwrap_or_default();
+            self.cache_merge(flows, ttl);
+            if !answer.is_empty() {
+                return answer;
             }
         }
+        #[cfg(target_os = "macos")]
+        let extras: Vec<Flow> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|f| *f != key && f.1 == listener)
+            .collect();
         // Every client in a burst shares the listener port. On macOS, verify
-        // only the target flow's PID through libproc; fall back to lsof if
-        // missing or slow. A short head start keeps lsof off the fast path.
+        // only the target flow's PID (plus waiting batch peers) through libproc;
+        // fall back to lsof if missing or slow.
         let flows = tokio::time::timeout(Duration::from_millis(300), async {
             #[cfg(target_os = "macos")]
             {
                 hedged_snapshot(
                     key,
-                    mac_classifier::snapshot(key),
+                    mac_classifier::snapshot(key, extras),
                     lsof_snapshot(peer, listener),
                     Duration::from_millis(25),
                 )
@@ -407,25 +478,7 @@ impl Classifier {
             _ => HashMap::new(),
         };
         let answer = flows.get(&key).cloned().unwrap_or_default();
-        if !flows.is_empty() {
-            let now = Instant::now();
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.flows
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
-            for (flow, app) in flows {
-                if s.flows.len() >= 4096
-                    && !s.flows.contains_key(&flow)
-                    && let Some(old) = s
-                        .flows
-                        .iter()
-                        .min_by_key(|(_, (_, at))| *at)
-                        .map(|(k, _)| *k)
-                {
-                    s.flows.remove(&old);
-                }
-                s.flows.insert(flow, (app, now));
-            }
-        }
+        self.cache_merge(flows, ttl);
         answer
     }
 }
@@ -568,7 +621,10 @@ mod tests {
             31,
             "fixture must exercise truncated-name fallback"
         );
-        assert_eq!(Classifier::default().process(peer, address).await, expected);
+        let attributed = Classifier::default().process(peer, address).await;
+        // proc_pidpath resolves the complete executable name without lsof's 31-byte cap.
+        assert_eq!(attributed, "smartlb-guard-very-long-process-name-fixture");
+        assert!(attributed.starts_with(&expected));
         child.kill().await.unwrap();
         let _ = child.wait().await;
         drop(server);

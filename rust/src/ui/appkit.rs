@@ -80,6 +80,7 @@ const ACTION_CAP_5GB: isize = 123;
 const ACTION_CAP_10GB: isize = 124;
 const ACTION_COPY_SHELL_ENV: isize = 130;
 const ACTION_COPY_PAC: isize = 131;
+const ACTION_PAIR_EXTENSION: isize = 132;
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
@@ -752,6 +753,19 @@ impl Ui {
                         self.evaluate();
                     }
                 }
+                Event::ExtensionPairCode(result) => {
+                    self.manual_update_note = Some(match result {
+                        Ok(code) => {
+                            copy_to_pasteboard(&code);
+                            match self.lang() {
+                                Lang::It => format!("Codice estensione: {code} (copiato, 2 min)"),
+                                Lang::En => format!("Extension code: {code} (copied, 2 min)"),
+                            }
+                        }
+                        Err(err) => err,
+                    });
+                    changed = true;
+                }
                 Event::Migration(ok) => {
                     if ok {
                         NSUserDefaults::standardUserDefaults()
@@ -1304,6 +1318,9 @@ impl Ui {
                     Lang::En => "Copied PAC URL".into(),
                 });
                 self.render_panel(delegate);
+            }
+            ACTION_PAIR_EXTENSION => {
+                self.send(Request::StartExtensionPair);
             }
             ACTION_PREF_AUTO | ACTION_PREF_ON | ACTION_PREF_OFF => {
                 if !self.switching && !self.quitting {
@@ -4192,7 +4209,7 @@ fn build_settings_tab(
     y += c3_h + 10.;
 
     // Card 4: Local Proxy & Shell Integration
-    let c4_h = 116.;
+    let c4_h = 148.;
     card(&view, rect(PANEL_PAD, y, CONTENT_WIDTH, c4_h), theme, 12.);
     symbol(
         &view,
@@ -4263,10 +4280,23 @@ fn build_settings_tab(
         false,
         Some(theme.brand.colorWithAlphaComponent(0.20)),
     );
+    soft_button(
+        &view,
+        l.settings_pair_ext,
+        "puzzlepiece.extension",
+        rect(PANEL_PAD + 14., y + 100., CONTENT_WIDTH - 28., 24.),
+        ACTION_PAIR_EXTENSION,
+        target,
+        theme.brand.clone(),
+        false,
+        true,
+        false,
+        Some(theme.brand.colorWithAlphaComponent(0.20)),
+    );
     single_label(
         &view,
         l.settings_ext_hint,
-        rect(PANEL_PAD + 14., y + 97., CONTENT_WIDTH - 28., 14.),
+        rect(PANEL_PAD + 14., y + 128., CONTENT_WIDTH - 28., 14.),
         9.5,
         false,
         true,

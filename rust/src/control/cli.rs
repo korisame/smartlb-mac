@@ -280,7 +280,7 @@ Senza comando: tabella stato live\n\n\
   profiles [set|clear] [--json]       Profili automatici per SSID Wi-Fi\n\
   timeline [--json]                   Ultimi 30 minuti di eventi reali\n\
   speedtest [--markdown] [--json] [--cancel]  Test aggregato locale HTTPS\n\
-  extension list|allow|remove         Gestisce origini estensioni browser\n\
+  extension list|allow|remove|pair    Gestisce origini e pairing estensioni browser\n\
   shell-env         Stampa variabili proxy zsh/sh (--unset per rimuoverle)\n\
   run <cmd> [...]   Esegue un comando CLI instradato attraverso SmartLB\n\
   sysproxy-on       Attiva SOCKS5 di sistema (solo se il daemon e' vivo)\n\
@@ -654,7 +654,7 @@ pub async fn run(mut args: Vec<String>) -> i32 {
         "profiles" => handle_profiles(&addr, rest).await,
         "timeline" => handle_timeline(&addr, rest).await,
         "speedtest" => handle_speedtest(&addr, rest).await,
-        "extension" => handle_extension(rest),
+        "extension" => handle_extension(&addr, rest).await,
         "shell-env" => {
             let parsed = match parse_shell_env_args(rest) {
                 Ok(parsed) => parsed,
@@ -1589,13 +1589,59 @@ fn print_extension_list(dir: &std::path::Path, json_out: bool) -> i32 {
     0
 }
 
-fn handle_extension(rest: &[String]) -> i32 {
+async fn handle_extension(addr: &str, rest: &[String]) -> i32 {
     let dir = super::proxyctl::default_dir();
     match rest {
         [] => print_extension_list(&dir, false),
         [flag] if flag == "--json" => print_extension_list(&dir, true),
         [cmd, flag] if cmd == "list" && flag == "--json" => print_extension_list(&dir, true),
         [cmd] if cmd == "list" => print_extension_list(&dir, false),
+        [cmd] if cmd == "pair" => {
+            let token_path = dir.join("api-token");
+            let token = match std::fs::read_to_string(&token_path) {
+                Ok(t) if t.trim().len() >= 16 => t.trim().to_owned(),
+                _ => return fail("api-token non trovato in ~/.config/smartlb/api-token"),
+            };
+            let res: Result<serde_json::Value, String> = async {
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let resp = client
+                    .post(format!("http://{addr}/extension/pair/start"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .send()
+                    .await
+                    .map_err(|e| format!("daemon non raggiungibile: {e}"))?;
+                let status = resp.status();
+                let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(data
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pairing rifiutato")
+                        .to_owned());
+                }
+                Ok(data)
+            }
+            .await;
+            match res {
+                Ok(data) => {
+                    let code = data
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let ttl = data
+                        .get("expires_in_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(120);
+                    println!("Codice pairing estensione: {code} (valido {ttl}s)");
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
         [cmd, origin] if cmd == "allow" => {
             let clean = origin.trim().to_owned();
             if !crate::api::is_extension_origin(&clean) {
@@ -1632,7 +1678,9 @@ fn handle_extension(rest: &[String]) -> i32 {
                 Err(e) => fail(e),
             }
         }
-        _ => fail("uso: smartlbctl extension [list [--json] | allow <origin> | remove <origin>]"),
+        _ => fail(
+            "uso: smartlbctl extension [list [--json] | pair | allow <origin> | remove <origin>]",
+        ),
     }
 }
 

@@ -457,6 +457,22 @@ ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         });
         return { ...res, state: await fetchFullState() };
       }
+      case "pairWithCode": {
+        const code = String(msg.code || "").trim();
+        if (!code) {
+          return { ok: false, error: "Enter the pairing code from SmartLB" };
+        }
+        const res = await smartlbRequest("/extension/pair/complete", {
+          method: "POST",
+          json: { code },
+          requireAuth: false
+        });
+        if (!res.ok || !res.data?.token) {
+          return { ok: false, error: res.error || "Pairing failed", state: await fetchFullState() };
+        }
+        await storageSet({ apiToken: String(res.data.token).trim() });
+        return { ok: true, origin: res.data.origin, state: await fetchFullState() };
+      }
       default:
         return { ok: false, error: "Unknown message type" };
     }

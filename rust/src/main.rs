@@ -225,6 +225,7 @@ async fn run() -> io::Result<()> {
         call_shield: Some(call_shield.clone()),
         budgets: Some(budgets.clone()),
         speedtest: Some(speedtest.clone()),
+        pairing: Default::default(),
     };
     let mut health_task = tokio::spawn(network.clone().run(cancel.child_token()));
     let call_shield_task = tokio::spawn(call_shield.clone().run(cancel.child_token()));

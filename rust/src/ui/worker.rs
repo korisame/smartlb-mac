@@ -204,6 +204,7 @@ pub enum Request {
     StartSpeedtest,
     CancelSpeedtest,
     PollSpeedtest,
+    StartExtensionPair,
     SetSsidPreset {
         ssid: String,
         preset: Option<String>,
@@ -227,6 +228,7 @@ pub enum Event {
     },
     Downloads(Result<Vec<DownloadJob>, String>),
     Speedtest(Option<SpeedtestView>),
+    ExtensionPairCode(Result<String, String>),
     Migration(bool),
     Quit(Result<String, String>),
 }
@@ -1480,6 +1482,17 @@ pub fn start(paths: Paths) -> Worker {
                                     _ => None,
                                 };
                                 let _ = events.send(Event::Speedtest(st));
+                            }
+                            Request::StartExtensionPair => {
+                                let res = api_request(&paths, client, "/extension/pair/start", Some(json!({})))
+                                    .await
+                                    .and_then(|v| {
+                                        v.get("code")
+                                            .and_then(|c| c.as_str())
+                                            .map(str::to_owned)
+                                            .ok_or_else(|| "Risposta pairing non valida.".to_string())
+                                    });
+                                let _ = events.send(Event::ExtensionPairCode(res));
                             }
                             Request::SetSsidPreset { ssid, preset } => {
                                 let result = async {

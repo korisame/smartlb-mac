@@ -2628,6 +2628,7 @@ mod tests {
             call_shield: None,
             budgets: None,
             speedtest: None,
+            pairing: Default::default(),
         });
         let api_server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();

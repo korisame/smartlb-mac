@@ -303,6 +303,26 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("settings-chevron").textContent = open ? "+" : "-";
   });
 
+  document.getElementById("btn-pair-code").addEventListener("click", async () => {
+    const input = document.getElementById("pair-code");
+    const code = input.value.trim();
+    if (!code) {
+      document.getElementById("settings-status").textContent = "Enter pairing code";
+      return;
+    }
+    const res = await sendMsg({ type: "pairWithCode", code });
+    if (!res.ok) {
+      setBanner(res.error || "Pairing failed", true);
+      document.getElementById("settings-status").textContent = res.error || "Pairing failed";
+    } else {
+      setBanner("Paired with SmartLB", false);
+      input.value = "";
+      delete document.getElementById("set-token").dataset.dirty;
+      document.getElementById("settings-status").textContent = "Paired";
+    }
+    if (res.state) renderState(res.state);
+  });
+
   document.getElementById("btn-copy-allow").addEventListener("click", async () => {
     const origin = document.getElementById("ext-origin").value.trim();
     if (!origin) return;

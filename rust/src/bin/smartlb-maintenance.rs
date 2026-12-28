@@ -136,15 +136,50 @@ fn write_file(path: &Path, value: &str) -> Result<()> {
     result
 }
 
+fn codesign_identity() -> String {
+    env::var("CODESIGN_IDENTITY")
+        .or_else(|_| env::var("SMARTLB_CODESIGN_IDENTITY"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn sign_path(path: &Path, deep: bool, base: &Path) -> Result<()> {
+    let path_str = path.to_str().ok_or("path is not UTF-8")?;
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-cr", path_str])
+        .status();
+    let identity = codesign_identity();
+    let mut sign_args = vec!["--force"];
+    if deep {
+        sign_args.push("--deep");
+    }
+    if identity != "-" {
+        sign_args.push("--options");
+        sign_args.push("runtime");
+        sign_args.push("--timestamp");
+    }
+    sign_args.push("--sign");
+    sign_args.push(&identity);
+    sign_args.push(path_str);
+    run("/usr/bin/codesign", &sign_args, base)?;
+    let mut verify_args = vec!["--verify", "--strict"];
+    if deep {
+        verify_args.push("--deep");
+    }
+    verify_args.push(path_str);
+    run("/usr/bin/codesign", &verify_args, base)?;
+    Ok(())
+}
+
 fn bundle() -> Result<()> {
     let base = root();
     let release = target().join("release");
     for (source, destination) in BINARIES {
-        atomic_copy(
-            &release.join(source),
-            &base.join("bin").join(destination),
-            0o755,
-        )?;
+        let dest = base.join("bin").join(destination);
+        atomic_copy(&release.join(source), &dest, 0o755)?;
+        sign_path(&dest, false, &base)?;
     }
     let app = base.join("SmartLB.app");
     atomic_copy(
@@ -162,21 +197,7 @@ fn bundle() -> Result<()> {
         &app.join("Contents/Resources/SmartLB.icns"),
         0o644,
     )?;
-    run(
-        "/usr/bin/codesign",
-        &[
-            "--force",
-            "--sign",
-            "-",
-            app.to_str().ok_or("app path is not UTF-8")?,
-        ],
-        &base,
-    )?;
-    run(
-        "/usr/bin/codesign",
-        &["--verify", "--strict", app.to_str().unwrap()],
-        &base,
-    )?;
+    sign_path(&app, true, &base)?;
     println!(
         "SmartLB {} Rust binaries and signed native app bundled",
         env!("CARGO_PKG_VERSION")
@@ -295,21 +316,7 @@ fn prepare_services(base: &Path, applications: &Path, agents: &Path) -> Result<(
                 env!("CARGO_PKG_VERSION")
             ),
         )?;
-        run(
-            "/usr/bin/codesign",
-            &[
-                "--force",
-                "--sign",
-                "-",
-                app.to_str().ok_or("app path is not UTF-8")?,
-            ],
-            base,
-        )?;
-        run(
-            "/usr/bin/codesign",
-            &["--verify", "--strict", app.to_str().unwrap()],
-            base,
-        )?;
+        sign_path(&app, true, base)?;
         arguments.insert(0, executable.display().to_string());
         // Both guard and menubar may run an emergency/quit proxy rollback on exit:
         // lock 8s + mutation 30s + teardown margin.
@@ -638,8 +645,13 @@ fn doctor() -> Result<()> {
         let p = base.join("bin").join(destination);
         if !p.is_file() {
             issues.push(format!("missing binary: {}", p.display()));
+        } else if !check_codesign_valid(&p) {
+            issues.push(format!(
+                "unsigned or invalid binary signature: {}",
+                p.display()
+            ));
         } else {
-            println!("ok binary {}", p.display());
+            println!("ok codesign {}", p.display());
         }
     }
     let app = base.join("SmartLB.app");

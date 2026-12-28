@@ -7,9 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package (e.g. v4.1.0)"
+        description: "Release tag to package (e.g. v5.1.0)"
         required: true
         type: string
+      runner:
+        description: "macOS runner label (fallback when macos-15 queue is saturated)"
+        required: false
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-15-intel
+        default: macos-15
 
 permissions:
   contents: write
@@ -20,7 +29,8 @@ env:
 jobs:
   build-and-release:
     name: Build Universal macOS Release
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -60,6 +70,8 @@ jobs:
             cp -f "rust/target/aarch64-apple-darwin/release/${bin}" "rust/target/release/${bin}"
           done
           rust/target/release/smartlb-maintenance bundle
+          codesign --verify --strict bin/*
+          codesign --verify --deep --strict SmartLB.app
           cp -R bin SmartLB.app menubar README.md LICENSE "stage-arm64/smartlb-${TAG}/"
           tar -C stage-arm64 -czf "dist/smartlb-${TAG}-macos-arm64.tar.gz" "smartlb-${TAG}"
 
@@ -75,6 +87,8 @@ jobs:
               -output "rust/target/release/${bin}"
           done
           rust/target/release/smartlb-maintenance bundle
+          codesign --verify --strict bin/*
+          codesign --verify --deep --strict SmartLB.app
           cp -R bin SmartLB.app menubar extensions integrations scripts README.md LICENSE "stage-uni/smartlb-${TAG}/"
           tar -C stage-uni -czf "dist/smartlb-${TAG}-macos-universal.tar.gz" "smartlb-${TAG}"
           bash scripts/package-dmg.sh --version "${VER}" --out "dist/SmartLB-${TAG}.dmg"

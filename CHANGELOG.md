@@ -4,6 +4,19 @@ All notable changes to SmartLB are documented in this file.
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-28
+
+### Added
+- **SOCKS5 UDP ASSOCIATE (RFC 1928)**: Local loopback UDP relay bound strictly per interface (`SO_BOUND_IF` / `IP_BOUND_IF`), enabling QUIC/HTTP3/WebRTC and UDP flows with sticky 5-tuple sessions, Call Shield pinning, policy enforcement, and automatic teardown on TCP control close (`capabilities.udp: true`).
+- **In-process MRU client classifier fast path**: `mac_classifier::fast_lookup` verifies recently active proxy-client PIDs directly via `libproc` without `netstat`/`lsof` fork/exec or refresh mutex contention, and `verified_for_targets` batches concurrent waiters into a single pass.
+- **Persistent privacy-safe capacity cache**: Stores EWMA download/upload bandwidth estimates per hashed network identity (`capacity-cache.json`, mode `0600`, no plaintext SSID or gateway) so reconnects and restarts inherit accurate link weighting immediately while preserving live `CAPACITY_TTL` decay.
+- **1-click browser extension pairing**: Single-use, 120-second pairing codes with 5-attempt lockout (`/extension/pair/start`, `/extension/pair/complete`, `smartlbctl extension pair`, AppKit Settings button, Dashboard button, and SmartLB Connect popup input).
+
+### Improved
+- **Spike-resistant RTT & jitter**: `FamilyHealth` now uses a 7-sample median RTT and median absolute deviation (MAD) jitter to resist back-to-back Wi-Fi latency spikes cleanly.
+- **Signed CLI binaries & modern DMG packaging**: `smartlb-maintenance bundle` signs and verifies every binary in `bin/` alongside `SmartLB.app`, `doctor` validates all binary signatures, and `scripts/package-dmg.sh` signs DMG CLI binaries and prefers `diskutil image create from` on macOS 26+.
+- **Resilient CI & Release workflows**: Added explicit job timeouts, CI concurrency cancellation, selectable fallback macOS runner inputs (`macos-15`, `macos-14`, `macos-15-intel`), shell/extension syntax checks, and post-bundle `codesign --verify` gates.
+
 ## [5.0.1] - 2026-12-28
 
 ### Fixed

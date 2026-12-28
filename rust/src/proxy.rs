@@ -12,7 +12,7 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -24,9 +24,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{Semaphore, mpsc},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +34,13 @@ const MAX_ACTIVE_FLOWS: usize = 1024;
 const DESCRIPTOR_RESERVE: usize = 128;
 const DESCRIPTORS_PER_FLOW: usize = 4;
 const MAX_PENDING_CONNECTS: usize = 64;
+const MAX_ACTIVE_UDP_ASSOCS: usize = 64;
+const MAX_UDP_SESSIONS_PER_ASSOC: usize = 32;
+const MAX_UDP_DATAGRAM: usize = 65507;
+const UDP_ASSOC_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const UDP_DNS_CACHE_MAX: usize = 128;
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 const READMISSION_GRACE: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
@@ -123,6 +130,7 @@ struct Server {
     rules: Mutex<(Instant, Option<std::time::SystemTime>, Arc<RuleSet>)>,
     traffic: Arc<TrafficMemory>,
     connect_slots: Arc<Semaphore>,
+    udp_slots: Arc<Semaphore>,
     #[cfg(test)]
     legacy_loopback_wan_fixture: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -152,6 +160,7 @@ impl Server {
             connect_slots: Arc::new(Semaphore::new(
                 active_flow_limit().min(MAX_PENDING_CONNECTS),
             )),
+            udp_slots: Arc::new(Semaphore::new(MAX_ACTIVE_UDP_ASSOCS)),
             #[cfg(test)]
             legacy_loopback_wan_fixture: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -401,7 +410,107 @@ where
         }
     }
 }
-async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<Destination> {
+enum SocksRequest {
+    Connect(Destination),
+    UdpAssociate(SocketAddr),
+}
+
+fn parse_socks5_udp_datagram(pkt: &[u8]) -> Option<(Destination, &[u8])> {
+    if pkt.len() < 10 || pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0 {
+        // RFC 1928: RSV must be 0 and FRAG != 0 is dropped.
+        return None;
+    }
+    match pkt[3] {
+        1 => {
+            if pkt.len() < 10 {
+                return None;
+            }
+            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
+            if port == 0 {
+                return None;
+            }
+            Some((
+                Destination {
+                    host: ip.to_string(),
+                    port,
+                },
+                &pkt[10..],
+            ))
+        }
+        4 => {
+            if pkt.len() < 22 {
+                return None;
+            }
+            let octets: [u8; 16] = pkt[4..20].try_into().ok()?;
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            if port == 0 {
+                return None;
+            }
+            Some((
+                Destination {
+                    host: ip.to_string(),
+                    port,
+                },
+                &pkt[22..],
+            ))
+        }
+        3 => {
+            let len = *pkt.get(4)? as usize;
+            let end = 5usize.checked_add(len)?;
+            let port_end = end.checked_add(2)?;
+            if len == 0 || pkt.len() < port_end {
+                return None;
+            }
+            let host = std::str::from_utf8(&pkt[5..end]).ok()?;
+            if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return None;
+            }
+            let port = u16::from_be_bytes([pkt[end], pkt[end + 1]]);
+            if port == 0 {
+                return None;
+            }
+            Some((
+                Destination {
+                    host: host.to_owned(),
+                    port,
+                },
+                &pkt[port_end..],
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn encode_socks5_udp_datagram(src: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    let header_len = match src.ip() {
+        IpAddr::V4(_) => 10,
+        IpAddr::V6(_) => 22,
+    };
+    if header_len + payload.len() > MAX_UDP_DATAGRAM {
+        return None;
+    }
+    let mut out = Vec::with_capacity(header_len + payload.len());
+    out.extend_from_slice(&[0, 0, 0]);
+    match src.ip() {
+        IpAddr::V4(ip) => {
+            out.push(1);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(4);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> io::Result<SocksRequest> {
     let mut hello = [0u8; 2];
     stream.read_exact(&mut hello).await?;
     if hello[0] != 5 {
@@ -421,7 +530,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Res
     stream.read_exact(&mut header).await?;
     let failure = if header[0] != 5 || header[2] != 0 {
         Some(1)
-    } else if header[1] != 1 {
+    } else if !matches!(header[1], 1 | 3) {
         Some(7)
     } else if ![1, 3, 4].contains(&header[3]) {
         Some(8)
@@ -435,6 +544,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Res
             "unsupported SOCKS request",
         ));
     }
+    let cmd = header[1];
     let host = match header[3] {
         1 => {
             let mut b = [0; 4];
@@ -464,14 +574,37 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Res
         _ => unreachable!(),
     };
     let port = stream.read_u16().await?;
-    if port == 0 {
-        reply(stream, 4, None).await?;
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid destination port",
-        ));
+    if cmd == 1 {
+        if port == 0 {
+            reply(stream, 4, None).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid destination port",
+            ));
+        }
+        Ok(SocksRequest::Connect(Destination { host, port }))
+    } else {
+        // RFC 1928 UDP ASSOCIATE: client may send 0.0.0.0:0 or [::]:0.
+        let hint = host
+            .parse::<IpAddr>()
+            .map(|ip| canonical_address(SocketAddr::new(ip, port)))
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+        Ok(SocksRequest::UdpAssociate(hint))
     }
-    Ok(Destination { host, port })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<Destination> {
+    match socks5_handshake(stream).await? {
+        SocksRequest::Connect(dst) => Ok(dst),
+        SocksRequest::UdpAssociate(_) => {
+            reply(stream, 7, None).await?;
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected SOCKS CONNECT",
+            ))
+        }
+    }
 }
 async fn reply<S: AsyncWrite + Unpin>(
     s: &mut S,
@@ -653,10 +786,15 @@ impl Server {
             ProxyProtocol::Socks5 => {
                 let req = tokio::select! {
                     _ = cancel.cancelled() => return Ok(()),
-                    r = tokio::time::timeout(Duration::from_secs(5), handshake(&mut client)) =>
+                    r = tokio::time::timeout(Duration::from_secs(5), socks5_handshake(&mut client)) =>
                         r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS handshake deadline"))??
                 };
-                (req, Vec::new())
+                match req {
+                    SocksRequest::Connect(dst) => (dst, Vec::new()),
+                    SocksRequest::UdpAssociate(hint) => {
+                        return self.handle_udp_associate(client, peer, hint, cancel).await;
+                    }
+                }
             }
             ProxyProtocol::HttpConnect => tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -1083,6 +1221,356 @@ impl Server {
             cw.shutdown().await
         };
         drive_half_close_relay(upload, download, cancel).await
+    }
+
+    fn build_flow_policy(
+        &self,
+        decision: &crate::rules::RuleDecision,
+        strategy: &str,
+        bulk: bool,
+        is_critical: bool,
+        probe: bool,
+    ) -> FlowPolicy {
+        if probe {
+            return FlowPolicy::default();
+        }
+        let mut hard_excluded = Vec::new();
+        let mut soft_avoid = Vec::new();
+        let mut preferred_pin = None;
+        let links = self.network.snapshot();
+        if decision.block_on_cellular {
+            for l in &links {
+                if l.iface.cellular {
+                    hard_excluded.push(l.iface.name.clone());
+                }
+            }
+        }
+        if let Some(budgets) = &self.budgets {
+            let ssid = self.network.ssid();
+            let cell_policy = self.network.cellular_policy();
+            let (hard, soft) =
+                budgets.exclusions_for(&links, &ssid, cell_policy, bulk, is_critical);
+            for h in hard {
+                if !hard_excluded.contains(&h) {
+                    hard_excluded.push(h);
+                }
+            }
+            for s in soft {
+                if !soft_avoid.contains(&s) && !hard_excluded.contains(&s) {
+                    soft_avoid.push(s);
+                }
+            }
+        }
+        if let Some(ref pin) = decision.pin_iface
+            && !hard_excluded.contains(pin)
+        {
+            preferred_pin = Some(pin.clone());
+        }
+        if let Some(cs) = &self.call_shield
+            && let Some(pref) = cs.preferred_call_iface()
+        {
+            if preferred_pin.is_none()
+                && (strategy == "latency" || decision.category == "call")
+                && !hard_excluded.contains(&pref)
+            {
+                preferred_pin = Some(pref.clone());
+            }
+            if bulk
+                && preferred_pin.as_deref() != Some(pref.as_str())
+                && !hard_excluded.contains(&pref)
+                && !soft_avoid.contains(&pref)
+            {
+                soft_avoid.push(pref);
+            }
+        }
+        FlowPolicy {
+            hard_excluded,
+            soft_avoid,
+            preferred_pin,
+        }
+    }
+
+    async fn handle_udp_associate(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        hint: SocketAddr,
+        cancel: CancellationToken,
+    ) -> io::Result<()> {
+        let Ok(_udp_permit) = self.udp_slots.clone().try_acquire_owned() else {
+            let _ = reply(&mut client, 1, None).await;
+            return Err(io::Error::other("UDP association limit reached"));
+        };
+        let local_addr = client.local_addr()?;
+        let relay_ip = if local_addr.ip().is_loopback() {
+            canonical_ip(local_addr.ip())
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let relay = Arc::new(UdpSocket::bind(SocketAddr::new(relay_ip, 0)).await?);
+        let relay_addr = relay.local_addr()?;
+        let listener = if peer.ip().is_loopback() && !self.network.allow_loopback_tests() {
+            Some(local_addr)
+        } else {
+            None
+        };
+        let app = match listener {
+            Some(l) => self.classifier.process(peer, l).await,
+            None => String::new(),
+        };
+        let probe = probe_app(&app);
+        reply(&mut client, 0, Some(relay_addr)).await?;
+
+        let expected_client_ip = canonical_ip(peer.ip());
+        let initial_client = if !hint.ip().is_unspecified()
+            && hint.port() != 0
+            && canonical_ip(hint.ip()) == expected_client_ip
+        {
+            Some(canonical_address(hint))
+        } else {
+            None
+        };
+        let client_udp: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(initial_client));
+
+        struct UdpSession {
+            socket: Arc<UdpSocket>,
+            lease: Option<PathLease>,
+            bulk: bool,
+            last_used: Instant,
+            task: JoinHandle<()>,
+        }
+        impl Drop for UdpSession {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
+        let mut dns_cache: HashMap<(String, u16), (Vec<SocketAddr>, Instant)> = HashMap::new();
+        let mut recv_buf = vec![0u8; MAX_UDP_DATAGRAM];
+        let mut tcp_eof = [0u8; 1];
+        let mut idle_deadline = tokio::time::Instant::now() + UDP_ASSOC_IDLE_TIMEOUT;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = client.read(&mut tcp_eof) => {
+                    // RFC 1928: UDP association terminates when TCP control closes.
+                    if matches!(res, Ok(0) | Err(_)) {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(idle_deadline) => break,
+                res = relay.recv_from(&mut recv_buf) => {
+                    let Ok((n, src)) = res else {
+                        break;
+                    };
+                    let src = canonical_address(src);
+                    if src.ip() != expected_client_ip {
+                        continue;
+                    }
+                    {
+                        let mut lock = client_udp.lock().unwrap_or_else(|e| e.into_inner());
+                        match *lock {
+                            Some(locked) if locked != src => continue,
+                            Some(_) => {}
+                            None => *lock = Some(src),
+                        }
+                    }
+                    idle_deadline = tokio::time::Instant::now() + UDP_ASSOC_IDLE_TIMEOUT;
+                    let Some((dst, payload)) = parse_socks5_udp_datagram(&recv_buf[..n]) else {
+                        continue;
+                    };
+                    let now = Instant::now();
+                    sessions.retain(|_, s| now.saturating_duration_since(s.last_used) < UDP_SESSION_IDLE_TIMEOUT);
+                    let decision = self
+                        .rules()
+                        .evaluate(&app, &dst.host, dst.port, &self.network.strategy());
+                    let strategy = decision.strategy.clone();
+                    let bulk = strategy == "bandwidth";
+                    let is_critical = !probe
+                        && (matches!(strategy.as_str(), "latency" | "stability")
+                            || matches!(decision.category.as_str(), "call" | "critical")
+                            || matches!(dst.port, 22 | 993 | 3478 | 53));
+                    let addrs = if let Ok(ip) = dst.host.parse::<IpAddr>() {
+                        vec![canonical_address(SocketAddr::new(ip, dst.port))]
+                    } else {
+                        let key = (dst.host.to_ascii_lowercase(), dst.port);
+                        if let Some((cached, at)) = dns_cache.get(&key)
+                            && at.elapsed() < UDP_DNS_CACHE_TTL
+                        {
+                            cached.clone()
+                        } else {
+                            let resolved = self
+                                .system_addresses(&dst)
+                                .await
+                                .unwrap_or_default();
+                            if !resolved.is_empty() {
+                                if dns_cache.len() >= UDP_DNS_CACHE_MAX
+                                    && let Some(oldest) = dns_cache
+                                        .iter()
+                                        .min_by_key(|(_, (_, at))| *at)
+                                        .map(|(k, _)| k.clone())
+                                {
+                                    dns_cache.remove(&oldest);
+                                }
+                                dns_cache.insert(key, (resolved.clone(), Instant::now()));
+                            }
+                            resolved
+                        }
+                    };
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    let direct_lan = self.direct_lan_only(&addrs);
+                    let mut chosen_remote = addrs.iter().copied().find(|a| sessions.contains_key(a));
+                    if let Some(remote) = chosen_remote
+                        && let Some(existing) = sessions.get_mut(&remote)
+                    {
+                        let still_valid = match &existing.lease {
+                            None => true,
+                            Some(lease) => self.network.validate_addr(&lease.iface, remote, existing.bulk),
+                        };
+                        if still_valid {
+                            existing.last_used = now;
+                            if existing.socket.send_to(payload, remote).await.is_ok()
+                                && let Some(lease) = &existing.lease
+                            {
+                                let n = payload.len() as u64;
+                                self.network.add_bytes(&lease.iface, n, 0);
+                                self.stats.add_bytes_for_app(probe, &lease.iface.name, lease.iface.cellular, &app, n, 0);
+                            }
+                            continue;
+                        } else {
+                            sessions.remove(&remote);
+                            chosen_remote = None;
+                        }
+                    }
+                    let _ = chosen_remote;
+                    if sessions.len() >= MAX_UDP_SESSIONS_PER_ASSOC
+                        && let Some(lru) = sessions
+                            .iter()
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(k, _)| *k)
+                    {
+                        sessions.remove(&lru);
+                    }
+                    let (socket, lease, remote) = if direct_lan {
+                        let remote = addrs[0];
+                        let bind_ip = if remote.is_ipv6() {
+                            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                        } else {
+                            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                        };
+                        let Ok(sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await else {
+                            continue;
+                        };
+                        (Arc::new(sock), None, remote)
+                    } else {
+                        let mut policy = self.build_flow_policy(&decision, &strategy, bulk, is_critical, probe);
+                        if !bulk
+                            && !probe
+                            && policy.preferred_pin.is_none()
+                            && let Some(cs) = &self.call_shield
+                            && let Some(pref) = cs.preferred_call_iface()
+                            && !policy.hard_excluded.contains(&pref)
+                        {
+                            policy.preferred_pin = Some(pref);
+                        }
+                        let acquire_with_policy = || {
+                            if !probe
+                                && let Some(ref pin) = policy.preferred_pin
+                                && !policy.hard_excluded.contains(pin)
+                                && let Some(pinned) = self.network.acquire_named(pin, bulk)
+                            {
+                                return Some(pinned);
+                            }
+                            if !policy.soft_avoid.is_empty() {
+                                let mut with_soft = policy.hard_excluded.clone();
+                                with_soft.extend(policy.soft_avoid.iter().cloned());
+                                if let Some(l) = self.network.acquire_for(&strategy, FlowDirection::Unknown, &with_soft) {
+                                    return Some(l);
+                                }
+                            }
+                            self.network.acquire_for(&strategy, FlowDirection::Unknown, &policy.hard_excluded)
+                        };
+                        let Some(lease) = acquire_with_policy() else {
+                            if !probe && !policy.hard_excluded.is_empty() && !app.is_empty() {
+                                self.stats.record_app_blocked(&app);
+                            }
+                            continue;
+                        };
+                        let order = dial_order(&addrs, self.network.prefer_ipv6(&lease.iface), |a| {
+                            self.network.validate_addr(&lease.iface, a, bulk)
+                        });
+                        let Some(remote) = order.into_iter().next() else {
+                            continue;
+                        };
+                        let Ok(sock) = platform::bind_udp_bound(&lease.iface, remote.is_ipv6()) else {
+                            continue;
+                        };
+                        self.stats.begin(probe, &strategy);
+                        self.stats.outcome(probe, Outcome::Success, Some(&lease.iface.name), Duration::ZERO);
+                        if !probe && !app.is_empty() {
+                            self.stats.record_app_connection(&app);
+                        }
+                        self.network.connected(&lease.iface);
+                        (Arc::new(sock), Some(lease), remote)
+                    };
+                    if socket.send_to(payload, remote).await.is_err() {
+                        continue;
+                    }
+                    if let Some(ref lease) = lease {
+                        let n = payload.len() as u64;
+                        self.network.add_bytes(&lease.iface, n, 0);
+                        self.stats.add_bytes_for_app(probe, &lease.iface.name, lease.iface.cellular, &app, n, 0);
+                    }
+                    let rx_sock = socket.clone();
+                    let rx_relay = relay.clone();
+                    let rx_client = client_udp.clone();
+                    let rx_net = self.network.clone();
+                    let rx_stats = self.stats.clone();
+                    let rx_iface = lease.as_ref().map(|l| l.iface.clone());
+                    let rx_app = app.clone();
+                    let rx_cancel = cancel.clone();
+                    let task = tokio::spawn(async move {
+                        let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = rx_cancel.cancelled() => break,
+                                res = rx_sock.recv_from(&mut buf) => {
+                                    let Ok((len, from)) = res else { break; };
+                                    let from = canonical_address(from);
+                                    let target = *rx_client.lock().unwrap_or_else(|e| e.into_inner());
+                                    let Some(target) = target else { continue; };
+                                    if let Some(encoded) = encode_socks5_udp_datagram(from, &buf[..len])
+                                        && rx_relay.send_to(&encoded, target).await.is_ok()
+                                        && let Some(ref iface) = rx_iface
+                                    {
+                                        rx_net.add_bytes(iface, 0, len as u64);
+                                        rx_stats.add_bytes_for_app(probe, &iface.name, iface.cellular, &rx_app, 0, len as u64);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    sessions.insert(
+                        remote,
+                        UdpSession {
+                            socket,
+                            lease,
+                            bulk,
+                            last_used: now,
+                            task,
+                        },
+                    );
+                }
+            }
+        }
+        drop(sessions);
+        Ok(())
     }
     async fn system_addresses(&self, dst: &Destination) -> io::Result<Vec<SocketAddr>> {
         Ok(if let Ok(ip) = dst.host.parse::<IpAddr>() {
@@ -4004,5 +4492,244 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lease2.iface.name, "en0");
+    }
+
+    #[test]
+    fn socks5_udp_datagram_roundtrip_and_frag_rejection() {
+        let v4: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let enc = encode_socks5_udp_datagram(v4, b"hello").unwrap();
+        let (dst, payload) = parse_socks5_udp_datagram(&enc).unwrap();
+        assert_eq!(dst.host, "1.1.1.1");
+        assert_eq!(dst.port, 53);
+        assert_eq!(payload, b"hello");
+
+        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let enc6 = encode_socks5_udp_datagram(v6, b"quic").unwrap();
+        let (dst6, payload6) = parse_socks5_udp_datagram(&enc6).unwrap();
+        assert_eq!(dst6.host, "2606:4700:4700::1111");
+        assert_eq!(dst6.port, 443);
+        assert_eq!(payload6, b"quic");
+
+        // Domain ATYP 3 roundtrip.
+        let mut dom = vec![0, 0, 0, 3, 11];
+        dom.extend_from_slice(b"example.com");
+        dom.extend_from_slice(&443u16.to_be_bytes());
+        dom.extend_from_slice(b"ping");
+        let (dd, dp) = parse_socks5_udp_datagram(&dom).unwrap();
+        assert_eq!(dd.host, "example.com");
+        assert_eq!(dd.port, 443);
+        assert_eq!(dp, b"ping");
+
+        // Non-zero FRAG must be rejected.
+        let mut frag = enc.clone();
+        frag[2] = 1;
+        assert!(parse_socks5_udp_datagram(&frag).is_none());
+
+        // Zero port must be rejected.
+        let mut zero_port = enc;
+        zero_port[8] = 0;
+        zero_port[9] = 0;
+        assert!(parse_socks5_udp_datagram(&zero_port).is_none());
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_relays_datagrams_and_tears_down_on_tcp_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |name: &str| Interface {
+            name: name.into(),
+            hardware_port: name.into(),
+            index: 1,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: false,
+        };
+        let mut cfg = crate::model::NetworkConfig::new(dir.path().to_path_buf());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![mk("en0")]);
+        let net = Network::new(cfg).unwrap();
+        net.set_fixture_admitted("en0", true);
+        let stats = Telemetry::new();
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+            let mut reply = b"echo:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            echo.send_to(&reply, peer).await.unwrap();
+        });
+
+        let srv = Arc::new(Server::new(ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            network: net.clone(),
+            config_dir: dir.path().into(),
+            stats: stats.clone(),
+            call_shield: None,
+            budgets: None,
+        }));
+        srv.legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_listener(listener, srv, cancel.clone()));
+
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        tcp.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        // UDP ASSOCIATE with 0.0.0.0:0
+        tcp.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut resp = [0u8; 10];
+        tcp.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[1], 0);
+        let relay_ip = Ipv4Addr::new(resp[4], resp[5], resp[6], resp[7]);
+        let relay_port = u16::from_be_bytes([resp[8], resp[9]]);
+        let relay_addr = SocketAddr::new(IpAddr::V4(relay_ip), relay_port);
+        assert!(relay_ip.is_loopback());
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pkt = encode_socks5_udp_datagram(echo_addr, b"quic-test").unwrap();
+        client_udp.send_to(&pkt, relay_addr).await.unwrap();
+        let mut rbuf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (src, payload) = parse_socks5_udp_datagram(&rbuf[..n]).unwrap();
+        assert_eq!(src.host, "127.0.0.1");
+        assert_eq!(src.port, echo_addr.port());
+        assert_eq!(payload, b"echo:quic-test");
+
+        drop(tcp);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let _ = server_task.await;
+        let _ = echo_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_ignores_non_client_source_and_distributes_across_two_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |name: &str| Interface {
+            name: name.into(),
+            hardware_port: name.into(),
+            index: 1,
+            ipv4: "127.0.0.1".into(),
+            ipv6: vec![],
+            gateway: String::new(),
+            dns: vec![],
+            network: String::new(),
+            epoch: 0,
+            cellular: false,
+        };
+        let mut cfg = crate::model::NetworkConfig::new(dir.path().to_path_buf());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![mk("en0"), mk("en1")]);
+        let net = Network::new(cfg).unwrap();
+        net.set_fixture_admitted("en0", true);
+        net.set_fixture_admitted("en1", true);
+        let stats = Telemetry::new();
+
+        let echo1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a1 = echo1.local_addr().unwrap();
+        let a2 = echo2.local_addr().unwrap();
+        let t1 = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            for _ in 0..2 {
+                let (n, peer) = echo1.recv_from(&mut buf).await.unwrap();
+                echo1.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, peer) = echo2.recv_from(&mut buf).await.unwrap();
+            echo2.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let srv = Arc::new(Server::new(ProxyConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            network: net.clone(),
+            config_dir: dir.path().into(),
+            stats: stats.clone(),
+            call_shield: None,
+            budgets: None,
+        }));
+        srv.legacy_loopback_wan_fixture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_listener(listener, srv, cancel.clone()));
+
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        tcp.read_exact(&mut method).await.unwrap();
+        // Bind client socket first and declare exact port hint so spoofed port is dropped.
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_udp.local_addr().unwrap();
+        let mut assoc = vec![5, 3, 0, 1, 127, 0, 0, 1];
+        assoc.extend_from_slice(&client_addr.port().to_be_bytes());
+        tcp.write_all(&assoc).await.unwrap();
+        let mut resp = [0u8; 10];
+        tcp.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[1], 0);
+        let relay_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(resp[4], resp[5], resp[6], resp[7])),
+            u16::from_be_bytes([resp[8], resp[9]]),
+        );
+
+        // Unauthorized UDP sender port must be ignored silently.
+        let rogue_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rogue_pkt = encode_socks5_udp_datagram(a1, b"rogue").unwrap();
+        rogue_udp.send_to(&rogue_pkt, relay_addr).await.unwrap();
+        let mut rbuf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), rogue_udp.recv_from(&mut rbuf))
+                .await
+                .is_err()
+        );
+
+        // Authorized client sends to echo1 twice (sticky session) and once to echo2 (second link).
+        for (dst, msg) in [
+            (a1, b"first".as_slice()),
+            (a1, b"again".as_slice()),
+            (a2, b"other".as_slice()),
+        ] {
+            let pkt = encode_socks5_udp_datagram(dst, msg).unwrap();
+            client_udp.send_to(&pkt, relay_addr).await.unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut rbuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (_, payload) = parse_socks5_udp_datagram(&rbuf[..n]).unwrap();
+            assert_eq!(payload, msg);
+        }
+        let snaps = net.snapshot();
+        let used_links = snaps
+            .iter()
+            .filter(|l| l.up_bytes > 0 && l.down_bytes > 0)
+            .count();
+        assert_eq!(
+            used_links, 2,
+            "expected UDP flows distributed across both admitted links"
+        );
+
+        drop(tcp);
+        cancel.cancel();
+        let _ = server_task.await;
+        let _ = t1.await;
+        let _ = t2.await;
     }
 }

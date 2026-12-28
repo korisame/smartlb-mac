@@ -83,14 +83,21 @@
       </button>
       <div id="settings-panel" class="settings-panel hidden">
         <div class="field">
-          <label for="ext-origin">1. Allow extension origin in terminal</label>
+          <label for="pair-code">1-Click Pair (SmartLB &gt; Settings &gt; Pair browser extension)</label>
+          <div class="copy-row">
+            <input id="pair-code" type="text" placeholder="XXXX-XXXX" maxlength="12" autocomplete="off">
+            <button id="btn-pair-code" class="btn-primary" type="button">Pair</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="ext-origin">Manual fallback: allow extension origin</label>
           <div class="copy-row">
             <input id="ext-origin" type="text" readonly>
             <button id="btn-copy-allow" class="btn-secondary" type="button">Copy cmd</button>
           </div>
         </div>
         <div class="field">
-          <label for="set-token">2. Paste ~/.config/smartlb/api-token</label>
+          <label for="set-token">Manual fallback: ~/.config/smartlb/api-token</label>
           <input id="set-token" type="password" placeholder="Bearer token from ~/.config/smartlb/api-token">
         </div>
         <div class="field">

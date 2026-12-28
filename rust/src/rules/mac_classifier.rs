@@ -2,11 +2,11 @@
 //! process inspection, ABI changes and ambiguous sockets fall back to lsof.
 use super::Flow;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     process::Stdio,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore};
@@ -16,7 +16,43 @@ const MAX_FLOWS: usize = 512;
 #[cfg(test)]
 const MAX_PROCESSES: usize = 128;
 const MAX_FDS: usize = 4096;
+const MAX_RECENT_PIDS: usize = 16;
+const MAX_UID_PIDS: usize = 4096;
+const PROC_UID_ONLY: u32 = 4;
 const VERIFY_BUDGET: Duration = Duration::from_millis(60);
+const FAST_LOOKUP_BUDGET: Duration = Duration::from_millis(8);
+
+unsafe extern "C" {
+    fn proc_listpids(
+        r#type: u32,
+        typeinfo: u32,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+}
+
+static RECENT_PIDS: OnceLock<Mutex<VecDeque<i32>>> = OnceLock::new();
+
+fn recent_pids() -> &'static Mutex<VecDeque<i32>> {
+    RECENT_PIDS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn record_recent_pid(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    let mut list = recent_pids().lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&p| p != pid);
+    list.push_front(pid);
+    while list.len() > MAX_RECENT_PIDS {
+        list.pop_back();
+    }
+}
+
+fn remove_recent_pid(pid: i32) {
+    let mut list = recent_pids().lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&p| p != pid);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Candidate {
@@ -268,25 +304,184 @@ fn verify_pid_flows(
     }
 }
 
-fn verified_for(candidates: HashMap<Flow, Candidate>, target: Flow) -> HashMap<Flow, String> {
+fn inspect_pid_listener_flows(
+    pid: i32,
+    listener: SocketAddr,
+    target: Flow,
+    deadline: Instant,
+) -> Option<(String, HashMap<Flow, String>, bool)> {
+    let name = process_name(pid)?;
+    let mut fds: Vec<libc::proc_fdinfo> = (0..MAX_FDS)
+        .map(|_| libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        })
+        .collect();
+    let capacity = std::mem::size_of_val(fds.as_slice());
+    // SAFETY: the vector owns capacity bytes of initialized writable
+    // proc_fdinfo storage. The kernel does not retain its pointer.
+    let length = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            capacity as i32,
+        )
+    };
+    if length <= 0
+        || length as usize >= capacity
+        || !(length as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        return Some((name, HashMap::new(), true));
+    }
+    let mut matched = Vec::new();
+    let mut found_target = false;
+    for fd in fds
+        .iter()
+        .take(length as usize / std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let mut buffer = [0u64; 128];
+        // SAFETY: buffer has 1024 aligned writable bytes; proc_pidfdinfo
+        // copies data into it synchronously without retaining the pointer.
+        let length = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                3,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as i32,
+            )
+        };
+        if length != 792 {
+            continue;
+        }
+        // SAFETY: the kernel initialized exactly length bytes in buffer;
+        // the byte view cannot outlive or mutate the owned buffer.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length as usize) };
+        if let Some(flow) = socket_flow(bytes)
+            && flow.1 == listener
+            && flow.0.ip().is_loopback()
+        {
+            if flow == target {
+                found_target = true;
+            }
+            matched.push(flow);
+            if matched.len() >= MAX_FLOWS {
+                break;
+            }
+        }
+    }
+    if !found_target {
+        return Some((name, HashMap::new(), true));
+    }
+    // Re-read name before publishing matches to guard against PID recycling.
+    if process_name(pid).as_deref() != Some(name.as_str()) {
+        return None;
+    }
+    let mut flows = HashMap::with_capacity(matched.len());
+    for flow in matched {
+        flows.insert(flow, name.clone());
+    }
+    Some((name, flows, true))
+}
+
+pub(super) async fn fast_lookup(target: Flow) -> Option<HashMap<Flow, String>> {
+    let pids: Vec<i32> = recent_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    if pids.is_empty() {
+        return None;
+    }
+    static FAST_SLOT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let permit = FAST_SLOT
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+        .try_acquire_owned()
+        .ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let deadline = Instant::now() + FAST_LOOKUP_BUDGET;
+        for pid in pids {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match inspect_pid_listener_flows(pid, target.1, target, deadline) {
+                None => {
+                    remove_recent_pid(pid);
+                }
+                Some((_, flows, _)) if flows.contains_key(&target) => {
+                    record_recent_pid(pid);
+                    return Some(flows);
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn verified_for_targets(
+    candidates: HashMap<Flow, Candidate>,
+    target: Flow,
+    extra_targets: &[Flow],
+) -> HashMap<Flow, String> {
     let Some(target_candidate) = candidates.get(&target) else {
         return HashMap::new();
     };
-    let target_pid = target_candidate.pid;
-    let flows: Vec<(Flow, String)> = candidates
-        .into_iter()
-        .filter(|(_, c)| c.pid == target_pid)
-        .map(|(flow, c)| (flow, c.name_prefix))
-        .collect();
+    let deadline = Instant::now() + VERIFY_BUDGET;
+    let mut target_pids = Vec::new();
+    target_pids.push((target_candidate.pid, Some(target)));
+    let mut seen_pids = HashSet::new();
+    seen_pids.insert(target_candidate.pid);
+    for extra in extra_targets {
+        if let Some(cand) = candidates.get(extra)
+            && seen_pids.insert(cand.pid)
+        {
+            target_pids.push((cand.pid, Some(*extra)));
+        }
+    }
+    let mut by_pid: HashMap<i32, Vec<(Flow, String)>> = HashMap::new();
+    for (flow, candidate) in candidates {
+        if seen_pids.contains(&candidate.pid) {
+            by_pid
+                .entry(candidate.pid)
+                .or_default()
+                .push((flow, candidate.name_prefix));
+        }
+    }
     let mut result = HashMap::new();
-    verify_pid_flows(
-        target_pid,
-        flows,
-        Some(target),
-        Instant::now() + VERIFY_BUDGET,
-        &mut result,
-    );
+    for (pid, primary_flow) in target_pids {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(flows) = by_pid.remove(&pid) {
+            let before = result.len();
+            verify_pid_flows(pid, flows, primary_flow, deadline, &mut result);
+            if result.len() > before {
+                record_recent_pid(pid);
+            }
+        }
+    }
     result
+}
+
+#[cfg(test)]
+fn verified_for(candidates: HashMap<Flow, Candidate>, target: Flow) -> HashMap<Flow, String> {
+    verified_for_targets(candidates, target, &[])
 }
 
 #[cfg(test)]
@@ -312,13 +507,149 @@ fn verified(candidates: HashMap<Flow, Candidate>) -> HashMap<Flow, String> {
     result
 }
 
-pub(super) async fn snapshot(target: Flow) -> io::Result<HashMap<Flow, String>> {
-    let raw = socket_snapshot().await?;
-    let text = std::str::from_utf8(&raw).map_err(|_| io::Error::other("invalid netstat output"))?;
-    let candidates = candidates(text, target.1);
-    if !candidates.contains_key(&target) {
-        return Ok(HashMap::new());
+fn inspect_pid_for_targets(
+    pid: i32,
+    listener: SocketAddr,
+    wanted: &HashSet<Flow>,
+    deadline: Instant,
+) -> Option<(String, HashMap<Flow, String>)> {
+    let name = process_name(pid)?;
+    let mut fds: Vec<libc::proc_fdinfo> = (0..MAX_FDS)
+        .map(|_| libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        })
+        .collect();
+    let capacity = std::mem::size_of_val(fds.as_slice());
+    // SAFETY: the vector owns capacity bytes of initialized writable
+    // proc_fdinfo storage. The kernel does not retain its pointer.
+    let length = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            capacity as i32,
+        )
+    };
+    if length <= 0
+        || length as usize >= capacity
+        || !(length as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        return None;
     }
+    let mut matched = Vec::new();
+    let mut hit_wanted = false;
+    for fd in fds
+        .iter()
+        .take(length as usize / std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let mut buffer = [0u64; 128];
+        // SAFETY: buffer has 1024 aligned writable bytes; proc_pidfdinfo
+        // copies data into it synchronously without retaining the pointer.
+        let length = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                3,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as i32,
+            )
+        };
+        if length != 792 {
+            continue;
+        }
+        // SAFETY: the kernel initialized exactly length bytes in buffer;
+        // the byte view cannot outlive or mutate the owned buffer.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length as usize) };
+        if let Some(flow) = socket_flow(bytes)
+            && flow.1 == listener
+            && flow.0.ip().is_loopback()
+        {
+            if wanted.contains(&flow) {
+                hit_wanted = true;
+            }
+            matched.push(flow);
+            if matched.len() >= MAX_FLOWS {
+                break;
+            }
+        }
+    }
+    if !hit_wanted {
+        return None;
+    }
+    // Guard against PID recycling while the descriptor table was inspected.
+    if process_name(pid).as_deref() != Some(name.as_str()) {
+        return None;
+    }
+    let mut flows = HashMap::with_capacity(matched.len());
+    for flow in matched {
+        flows.insert(flow, name.clone());
+    }
+    Some((name, flows))
+}
+
+fn scan_uid_processes(
+    target: Flow,
+    extra_targets: &[Flow],
+    deadline: Instant,
+) -> HashMap<Flow, String> {
+    let mut pids = vec![0i32; MAX_UID_PIDS];
+    let capacity = std::mem::size_of_val(pids.as_slice());
+    // SAFETY: pids owns `capacity` writable bytes; getuid has no preconditions;
+    // proc_listpids writes synchronously and does not retain the buffer pointer.
+    let bytes = unsafe {
+        proc_listpids(
+            PROC_UID_ONLY,
+            libc::getuid(),
+            pids.as_mut_ptr().cast(),
+            capacity as libc::c_int,
+        )
+    };
+    if bytes <= 0 {
+        return HashMap::new();
+    }
+    let count = (bytes as usize / std::mem::size_of::<i32>()).min(MAX_UID_PIDS);
+    let self_pid = std::process::id() as i32;
+    let mut wanted: HashSet<Flow> = HashSet::with_capacity(1 + extra_targets.len());
+    wanted.insert(target);
+    for &extra in extra_targets {
+        if extra.1 == target.1 {
+            wanted.insert(extra);
+        }
+    }
+    let mut result = HashMap::new();
+    // Kernel orders PROC_UID_ONLY newest PID first, so newly spawned clients
+    // like curl/python are typically matched on the first iteration.
+    for &pid in &pids[..count] {
+        if wanted.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        if let Some((_, flows)) = inspect_pid_for_targets(pid, target.1, &wanted, deadline) {
+            record_recent_pid(pid);
+            for flow in flows.keys() {
+                wanted.remove(flow);
+            }
+            result.extend(flows);
+        }
+    }
+    result
+}
+
+pub(super) async fn snapshot(
+    target: Flow,
+    extra_targets: Vec<Flow>,
+) -> io::Result<HashMap<Flow, String>> {
     // If an earlier blocking kernel query is still alive after its caller's
     // deadline, do not accumulate more background workers.
     static SLOT: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -327,9 +658,31 @@ pub(super) async fn snapshot(target: Flow) -> io::Result<HashMap<Flow, String>> 
         .clone()
         .try_acquire_owned()
         .map_err(|_| io::Error::other("native attribution busy"))?;
+    let extras_for_uid = extra_targets.clone();
+    let uid_result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scan_uid_processes(target, &extras_for_uid, Instant::now() + VERIFY_BUDGET)
+    })
+    .await
+    .map_err(|_| io::Error::other("native attribution task failed"))?;
+    if uid_result.contains_key(&target) {
+        return Ok(uid_result);
+    }
+    // Fallback for processes owned by another UID (or unreadable via libproc).
+    let raw = socket_snapshot().await?;
+    let text = std::str::from_utf8(&raw).map_err(|_| io::Error::other("invalid netstat output"))?;
+    let candidates = candidates(text, target.1);
+    if !candidates.contains_key(&target) {
+        return Ok(HashMap::new());
+    }
+    let permit = SLOT
+        .get_or_init(|| Arc::new(Semaphore::new(1)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| io::Error::other("native attribution busy"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        verified_for(candidates, target)
+        verified_for_targets(candidates, target, &extra_targets)
     })
     .await
     .map_err(|_| io::Error::other("native attribution task failed"))
@@ -482,12 +835,135 @@ mod tests {
         drop(server);
     }
 
+    #[tokio::test]
+    async fn fast_lookup_resolves_recent_pid_in_process_without_netstat() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut child = Command::new("/usr/bin/nc")
+            .args(["-4", "127.0.0.1", &address.port().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let (server, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let target = (peer, address);
+        record_recent_pid(pid);
+        let found = fast_lookup(target).await;
+        assert_eq!(
+            found
+                .as_ref()
+                .and_then(|m| m.get(&target))
+                .map(String::as_str),
+            Some("nc")
+        );
+        child.kill().await.unwrap();
+        let _ = child.wait().await;
+        drop(server);
+        assert!(fast_lookup(target).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn verified_for_targets_resolves_target_and_concurrent_waiter_pids() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut c1 = Command::new("/usr/bin/nc")
+            .args(["-4", "127.0.0.1", &address.port().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (s1, p1) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut c2 = Command::new("/usr/bin/nc")
+            .args(["-4", "127.0.0.1", &address.port().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (s2, p2) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let t1 = (p1, address);
+        let t2 = (p2, address);
+        let mut map = HashMap::new();
+        map.insert(
+            t1,
+            Candidate {
+                pid: c1.id().unwrap() as i32,
+                name_prefix: "nc".into(),
+            },
+        );
+        map.insert(
+            t2,
+            Candidate {
+                pid: c2.id().unwrap() as i32,
+                name_prefix: "nc".into(),
+            },
+        );
+        for idx in 0..(MAX_PROCESSES + 10) {
+            let fake_peer: SocketAddr = format!("127.0.0.1:{}", 50000 + idx).parse().unwrap();
+            map.insert(
+                (fake_peer, address),
+                Candidate {
+                    pid: 900_000 + idx as i32,
+                    name_prefix: "bogus".into(),
+                },
+            );
+        }
+        let out = verified_for_targets(map, t1, &[t2]);
+        assert_eq!(out.get(&t1).map(String::as_str), Some("nc"));
+        assert_eq!(out.get(&t2).map(String::as_str), Some("nc"));
+        assert_eq!(out.len(), 2);
+        c1.kill().await.unwrap();
+        c2.kill().await.unwrap();
+        let _ = c1.wait().await;
+        let _ = c2.wait().await;
+        drop((s1, s2));
+    }
+
     #[test]
     fn unfamiliar_socket_abi_and_malformed_records_fail_closed() {
         assert!(socket_flow(&[0; 791]).is_none());
         assert!(socket_flow(&[0; 792]).is_none());
         assert!(address("127.0.0.1.invalid").is_none());
         assert!(address("::1.1234").is_some());
+    }
+
+    #[tokio::test]
+    async fn uid_scan_finds_new_process_without_netstat_or_recent_cache() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut child = Command::new("/usr/bin/nc")
+            .args(["-4", "127.0.0.1", &address.port().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (server, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let target = (peer, address);
+        let out = scan_uid_processes(target, &[], Instant::now() + VERIFY_BUDGET);
+        assert_eq!(out.get(&target).map(String::as_str), Some("nc"));
+        child.kill().await.unwrap();
+        let _ = child.wait().await;
+        drop(server);
     }
 
     #[test]
@@ -502,7 +978,7 @@ mod tests {
 #include <stdio.h>
 #include <sys/proc_info.h>
 int main(void) {
-    printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %zu",
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %zu %u",
         sizeof(struct socket_fdinfo),
         offsetof(struct socket_fdinfo, psi.soi_family),
         offsetof(struct socket_fdinfo, psi.soi_kind),
@@ -512,7 +988,8 @@ int main(void) {
         offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_faddr),
         offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr),
         offsetof(struct socket_fdinfo, psi.soi_proto.pri_tcp.tcpsi_state),
-        sizeof(struct proc_fdinfo));
+        sizeof(struct proc_fdinfo),
+        (unsigned)PROC_UID_ONLY);
 }
 "#,
         )
@@ -528,7 +1005,7 @@ int main(void) {
         assert!(output.status.success());
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            "792 184 256 264 268 288 296 312 344 8"
+            "792 184 256 264 268 288 296 312 344 8 4"
         );
     }
 }

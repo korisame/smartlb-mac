@@ -163,6 +163,56 @@ pub async fn connect_bound(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bound connect timeout"))?
 }
 
+/// Create a non-blocking UDP socket bound strictly to `iface` (and its source IP
+/// when available) so QUIC/WebRTC/UDP flows never leak onto another interface.
+pub fn bind_udp_bound(iface: &Interface, ipv6: bool) -> io::Result<tokio::net::UdpSocket> {
+    let name = CString::new(iface.name.as_str())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    let controlled_alias = iface.network == "smartlb-controlled-loopback"
+        && (iface
+            .ipv4
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+            || iface
+                .ipv6
+                .iter()
+                .filter_map(|s| s.split('%').next()?.parse::<IpAddr>().ok())
+                .any(|ip| ip.is_loopback()));
+    // SAFETY: CString owns a valid NUL-terminated name through this call;
+    // if_nametoindex only reads it and retains no pointer.
+    if !controlled_alias && unsafe { libc::if_nametoindex(name.as_ptr()) } != iface.index {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    let domain = if ipv6 {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    bind_socket(sock.as_raw_fd(), iface.index, ipv6)?;
+    let bind_addr = if ipv6 {
+        let probe_dst = if controlled_alias {
+            Ipv6Addr::LOCALHOST
+        } else {
+            Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)
+        };
+        let ip =
+            select_ipv6_source(&iface.ipv6, probe_dst).unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        SocketAddr::new(ip, 0)
+    } else {
+        let ip = iface
+            .ipv4
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| ip.is_ipv4())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        SocketAddr::new(ip, 0)
+    };
+    sock.bind(&bind_addr.into())?;
+    sock.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(sock.into())
+}
+
 fn select_ipv6_source(candidates: &[String], dst: Ipv6Addr) -> Option<IpAddr> {
     let parsed: Vec<Ipv6Addr> = candidates
         .iter()

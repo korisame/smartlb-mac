@@ -22,9 +22,17 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug)]
+pub struct PairingSession {
+    code: String,
+    expires_at: Instant,
+    failed_attempts: u8,
+}
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -38,6 +46,7 @@ pub struct ApiState {
     pub call_shield: Option<Arc<CallShield>>,
     pub budgets: Option<Arc<BudgetManager>>,
     pub speedtest: Option<Arc<SpeedtestManager>>,
+    pub pairing: Arc<Mutex<Option<PairingSession>>>,
 }
 
 pub fn load_token(dir: &FsPath) -> io::Result<String> {
@@ -207,6 +216,7 @@ fn authorized_request(headers: &HeaderMap, state: &ApiState) -> bool {
 }
 
 async fn extension_cors(State(state): State<ApiState>, req: Request, next: Next) -> Response {
+    let is_pair_complete = req.uri().path() == "/extension/pair/complete";
     let allow_origin = req
         .headers()
         .get(header::ORIGIN)
@@ -214,9 +224,10 @@ async fn extension_cors(State(state): State<ApiState>, req: Request, next: Next)
         .map(str::trim)
         .filter(|origin| {
             is_extension_origin(origin)
-                && load_extension_origins(&state.config_dir)
-                    .iter()
-                    .any(|allowed| allowed == origin)
+                && (is_pair_complete
+                    || load_extension_origins(&state.config_dir)
+                        .iter()
+                        .any(|allowed| allowed == origin))
         })
         .map(str::to_owned);
     if req.method() == axum::http::Method::OPTIONS {
@@ -303,6 +314,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/profiles", get(get_profiles).put(put_profiles))
         .route("/speedtest", get(get_speedtest).post(start_speedtest))
         .route("/speedtest/cancel", post(cancel_speedtest))
+        .route("/extension/pair/start", post(start_extension_pair))
+        .route("/extension/pair/complete", post(complete_extension_pair))
         .route("/proxy.pac", get(proxy_pac))
         .route("/healthz", get(healthz))
         .route("/networks/recheck", post(recheck_networks))
@@ -444,7 +457,7 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
         "http_connect_proxy":state.http_proxy_addr.is_some(), "proxy_pac":true,
         "bufferbloat_rpm":true, "call_shield":true, "metered_budgets":true,
         "aggregate_speedtest":true, "system_wide_capture":false, "single_flow_bonding":false,
-        "ipv4":true, "ipv6":true, "udp":false, "native_ui":true
+        "ipv4":true, "ipv6":true, "udp":true, "native_ui":true
     });
     Json(json!({
         "engine":"rust", "version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
@@ -676,6 +689,142 @@ async fn cancel_speedtest(State(state): State<ApiState>, headers: HeaderMap) -> 
         )
             .into_response()
     }
+}
+
+fn normalize_pair_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.as_bytes()
+        .iter()
+        .zip(b.as_bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+async fn start_extension_pair(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized_request(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Only local trusted surfaces (app, CLI, same-origin dashboard) may mint a
+    // pairing code; disallow browser extensions from re-minting codes.
+    if let Some(raw_origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && is_extension_origin(raw_origin)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+    let code = format!("{}-{}", &hex[..4], &hex[4..8]);
+    let session = PairingSession {
+        code: code.clone(),
+        expires_at: Instant::now() + Duration::from_secs(120),
+        failed_attempts: 0,
+    };
+    *state.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    Json(json!({
+        "ok": true,
+        "code": code,
+        "expires_in_secs": 120
+    }))
+    .into_response()
+}
+
+async fn complete_extension_pair(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|o| is_extension_origin(o))
+        .map(str::to_owned)
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"valid browser extension origin required"})),
+        )
+            .into_response();
+    };
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid JSON payload"})),
+            )
+                .into_response();
+        }
+    };
+    let supplied = normalize_pair_code(parsed.get("code").and_then(Value::as_str).unwrap_or(""));
+    if supplied.len() != 8 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"invalid pairing code"})),
+        )
+            .into_response();
+    }
+    let verified = {
+        let mut slot = state.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = slot.as_mut() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":"pairing code expired or not active"})),
+            )
+                .into_response();
+        };
+        if Instant::now() >= session.expires_at {
+            *slot = None;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":"pairing code expired or not active"})),
+            )
+                .into_response();
+        }
+        let expected = normalize_pair_code(&session.code);
+        if constant_time_eq_str(&supplied, &expected) {
+            *slot = None;
+            true
+        } else {
+            session.failed_attempts = session.failed_attempts.saturating_add(1);
+            if session.failed_attempts >= 5 {
+                *slot = None;
+            }
+            false
+        }
+    };
+    if !verified {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"pairing code mismatch"})),
+        )
+            .into_response();
+    }
+    let mut origins = load_extension_origins(&state.config_dir);
+    if !origins.contains(&origin) {
+        origins.push(origin.clone());
+    }
+    if let Err(err) = save_extension_origins(&state.config_dir, &origins) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "origin": origin,
+        "token": state.token.as_str()
+    }))
+    .into_response()
 }
 
 async fn list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -942,6 +1091,7 @@ a:hover{text-decoration:underline}
       <span class="pill" id="preset-pill" style="display:none"></span>
     </div>
     <div class="ep-list">
+      <button type="button" class="btn sm" id="pair-ext-btn">Pair Extension</button>
       <button type="button" class="btn sm" id="copy-env-btn">Copy shell-env</button>
       <button type="button" class="btn sm" id="copy-pac-btn">Copy PAC URL</button>
     </div>
@@ -1693,6 +1843,33 @@ document.getElementById("copy-env-btn").addEventListener("click", (e) => {
 document.getElementById("copy-pac-btn").addEventListener("click", (e) => {
   flashCopy(e.target, location.origin + "/proxy.pac", I18N[lang] || I18N.en);
 });
+document.getElementById("pair-ext-btn").addEventListener("click", async (e) => {
+  const btn = e.target;
+  const tok = sessionToken();
+  if (!tok) {
+    document.getElementById("unlock-drawer").style.display = "block";
+    document.getElementById("tok-input").focus();
+    return;
+  }
+  try {
+    const res = await fetch("/extension/pair/start", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + tok }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.code) {
+      btn.textContent = "Unlock first";
+      setTimeout(() => { btn.textContent = "Pair Extension"; }, 1800);
+      return;
+    }
+    try { await navigator.clipboard.writeText(data.code); } catch {}
+    btn.textContent = data.code + " (2m)";
+    setTimeout(() => { btn.textContent = "Pair Extension"; }, 15000);
+  } catch {
+    btn.textContent = "Error";
+    setTimeout(() => { btn.textContent = "Pair Extension"; }, 1800);
+  }
+});
 document.getElementById("cs-auto-btn").addEventListener("click", () => authedAction("/call-shield", "POST", { mode: "auto" }));
 document.getElementById("cs-on-btn").addEventListener("click", () => authedAction("/call-shield", "POST", { mode: "on" }));
 document.getElementById("cs-off-btn").addEventListener("click", () => authedAction("/call-shield", "POST", { mode: "off" }));
@@ -1805,6 +1982,7 @@ mod tests {
             call_shield: None,
             budgets: None,
             speedtest: None,
+            pairing: Default::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1983,6 +2161,7 @@ mod tests {
             call_shield: None,
             budgets: None,
             speedtest: None,
+            pairing: Default::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2018,6 +2197,7 @@ mod tests {
             call_shield: None,
             budgets: None,
             speedtest: None,
+            pairing: Default::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2068,6 +2248,7 @@ mod tests {
             call_shield: Some(call_shield),
             budgets: Some(budgets),
             speedtest: Some(speedtest),
+            pairing: Default::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2240,6 +2421,7 @@ mod tests {
             call_shield: None,
             budgets: None,
             speedtest: None,
+            pairing: Default::default(),
         };
         let allowed_ext = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
         let unlisted_ext = "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -2316,6 +2498,208 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cross_site.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn extension_pairing_code_flow_allowlists_origin_and_is_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![]);
+        let network = Network::new(config).unwrap();
+        let downloads = DownloadManager::new(network.clone());
+        let state = ApiState {
+            network,
+            downloads,
+            stats: Telemetry::new(),
+            token: Arc::new("test-only-private-token".into()),
+            config_dir: dir.path().into(),
+            socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
+            http_proxy_addr: Some("127.0.0.1:8080".parse().unwrap()),
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
+            pairing: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tok = "test-only-private-token";
+        let ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        // Unauthenticated start fails.
+        assert_eq!(
+            client
+                .post(format!("{base}/extension/pair/start"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Authenticated start mints code.
+        let started: Value = client
+            .post(format!("{base}/extension/pair/start"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = started["code"].as_str().unwrap().to_owned();
+        assert_eq!(code.len(), 9);
+
+        // Non-extension origin rejected.
+        assert_eq!(
+            client
+                .post(format!("{base}/extension/pair/complete"))
+                .header("Origin", "https://evil.example")
+                .json(&json!({"code": code}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Wrong code rejected.
+        assert_eq!(
+            client
+                .post(format!("{base}/extension/pair/complete"))
+                .header("Origin", ext_origin)
+                .json(&json!({"code": "0000-0000"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Preflight for /extension/pair/complete works for valid extension origin even before allowlisting.
+        let pre = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/extension/pair/complete"),
+            )
+            .header("Origin", ext_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pre.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            pre.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(ext_origin)
+        );
+        // Valid completion succeeds and returns token + persists origin.
+        let paired_resp = client
+            .post(format!("{base}/extension/pair/complete"))
+            .header("Origin", ext_origin)
+            .json(&json!({"code": code.to_lowercase().replace('-', "")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paired_resp.status(), StatusCode::OK);
+        let paired: Value = paired_resp.json().await.unwrap();
+        assert_eq!(paired["token"].as_str(), Some(tok));
+        assert!(load_extension_origins(dir.path()).contains(&ext_origin.to_owned()));
+
+        // Returned token + origin now work on protected endpoint.
+        assert_eq!(
+            client
+                .get(format!("{base}/downloads"))
+                .bearer_auth(tok)
+                .header("Origin", ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Replaying consumed code fails.
+        assert_eq!(
+            client
+                .post(format!("{base}/extension/pair/complete"))
+                .header("Origin", ext_origin)
+                .json(&json!({"code": code}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn extension_pairing_code_locks_out_after_five_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::model::NetworkConfig::new(dir.path().into());
+        config.allow_loopback_tests = true;
+        config.fixed_interfaces = Some(vec![]);
+        let network = Network::new(config).unwrap();
+        let downloads = DownloadManager::new(network.clone());
+        let state = ApiState {
+            network,
+            downloads,
+            stats: Telemetry::new(),
+            token: Arc::new("test-only-private-token".into()),
+            config_dir: dir.path().into(),
+            socks_addr: None,
+            http_proxy_addr: None,
+            call_shield: None,
+            budgets: None,
+            speedtest: None,
+            pairing: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tok = "test-only-private-token";
+        let ext_origin = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let started: Value = client
+            .post(format!("{base}/extension/pair/start"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = started["code"].as_str().unwrap().to_owned();
+        let wrong = if code == "DEAD-BEEF" {
+            "CAFE-BABE"
+        } else {
+            "DEAD-BEEF"
+        };
+        for _ in 0..5 {
+            assert_eq!(
+                client
+                    .post(format!("{base}/extension/pair/complete"))
+                    .header("Origin", ext_origin)
+                    .json(&json!({"code": wrong}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        // Even the real code must now fail because session was cleared.
+        assert_eq!(
+            client
+                .post(format!("{base}/extension/pair/complete"))
+                .header("Origin", ext_origin)
+                .json(&json!({"code": code}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         server.abort();
     }
 }

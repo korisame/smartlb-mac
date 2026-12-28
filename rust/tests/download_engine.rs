@@ -357,6 +357,7 @@ async fn verified_api_requires_authorization_and_downloads_the_original_represen
         call_shield: None,
         budgets: None,
         speedtest: None,
+        pairing: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

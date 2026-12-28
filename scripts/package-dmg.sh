@@ -71,8 +71,19 @@ SmartLB ${VERSION} (100% local, zero external relays)
 EOF
 fi
 
-# Strip quarantine attributes and sign bundle cleanly.
+# Strip quarantine attributes and sign bundle and CLI binaries cleanly.
 /usr/bin/xattr -cr "$STAGE_DIR/SmartLB.app" 2>/dev/null || true
+if [ -d "$STAGE_DIR/CLI/bin" ]; then
+  /usr/bin/xattr -cr "$STAGE_DIR/CLI/bin" 2>/dev/null || true
+  for f in "$STAGE_DIR/CLI/bin/"*; do
+    [ -f "$f" ] || continue
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+      /usr/bin/codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$f"
+    else
+      /usr/bin/codesign --force --sign - "$f"
+    fi
+  done
+fi
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
   /usr/bin/codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$STAGE_DIR/SmartLB.app"
 else
@@ -80,12 +91,20 @@ else
 fi
 
 rm -f "$OUT_PATH"
-/usr/bin/hdiutil create \
-  -volname "SmartLB ${VERSION}" \
-  -srcfolder "$STAGE_DIR" \
-  -ov \
-  -format UDZO \
-  "$OUT_PATH" >/dev/null
+if /usr/sbin/diskutil help image create from >/dev/null 2>&1; then
+  /usr/sbin/diskutil image create from \
+    --volumeName "SmartLB ${VERSION}" \
+    --format UDZO \
+    "$STAGE_DIR" \
+    "$OUT_PATH" >/dev/null
+else
+  /usr/bin/hdiutil create \
+    -volname "SmartLB ${VERSION}" \
+    -srcfolder "$STAGE_DIR" \
+    -ov \
+    -format UDZO \
+    "$OUT_PATH" >/dev/null
+fi
 
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
   /usr/bin/codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$OUT_PATH"

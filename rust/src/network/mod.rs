@@ -1,5 +1,6 @@
 //! Epoch-isolated path admission, scoped authenticated proofs, fair leases and
 //! persistent traffic statistics. No system network setting is modified.
+mod capacity;
 mod health;
 mod usage;
 mod watch;
@@ -10,6 +11,7 @@ use crate::{
     platform,
     proof::{self, ProofTarget},
 };
+use capacity::{CapacityCache, network_capacity_key};
 #[cfg(test)]
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use health::{Family, FamilyHealth, Phase};
@@ -180,6 +182,7 @@ impl FlowDirection {
 
 struct DirectionMetrics {
     bw_mbps: f64,
+    prior_mbps: Option<f64>,
     capacity_at: Option<Instant>,
     rate_start: Instant,
     rate_bytes: u64,
@@ -191,11 +194,20 @@ impl DirectionMetrics {
     fn new(now: Instant) -> Self {
         Self {
             bw_mbps: 0.0,
+            prior_mbps: None,
             capacity_at: None,
             rate_start: now,
             rate_bytes: 0,
             recent: VecDeque::new(),
         }
+    }
+    fn set_prior(&mut self, mbps: f64) {
+        if mbps.is_finite() && mbps > 0.0 {
+            self.prior_mbps = Some(mbps);
+        }
+    }
+    fn prior_capacity(&self) -> Option<f64> {
+        self.prior_mbps.map(|v| v * 0.85)
     }
     fn capacity(&self, now: Instant) -> Option<f64> {
         let at = self.capacity_at?;
@@ -397,6 +409,7 @@ struct State {
     links: BTreeMap<String, Link>,
     iphone_usb_without_address: bool,
     usage: Usage,
+    capacity_cache: CapacityCache,
     next_round: u64,
     sequence: u64,
     automatic_sequence: [u64; 3],
@@ -619,8 +632,16 @@ impl Link {
         self.down_metrics.set_capacity(mbps, now);
     }
     fn direction_capacity(&self, direction: FlowDirection, now: Instant) -> f64 {
-        let up = self.up_metrics.capacity(now).unwrap_or(2.0);
-        let down = self.down_metrics.capacity(now).unwrap_or(2.0);
+        let up = self
+            .up_metrics
+            .capacity(now)
+            .or_else(|| self.up_metrics.prior_capacity())
+            .unwrap_or(2.0);
+        let down = self
+            .down_metrics
+            .capacity(now)
+            .or_else(|| self.down_metrics.prior_capacity())
+            .unwrap_or(2.0);
         match direction {
             FlowDirection::Upload => up,
             FlowDirection::Download => down,
@@ -713,12 +734,14 @@ impl Network {
             ));
         }
         let (usage, usage_lock) = Usage::load(&config.config_dir)?;
+        let capacity_cache = CapacityCache::load(&config.config_dir);
         let initial_month = usage.month.clone();
         let network = Arc::new(Self {
             state: Mutex::new(State {
                 links: BTreeMap::new(),
                 iphone_usb_without_address: false,
                 usage,
+                capacity_cache,
                 next_round: 0,
                 sequence: 0,
                 automatic_sequence: [0; 3],
@@ -927,6 +950,7 @@ impl Network {
     }
     pub(crate) fn has_unsaved_usage(&self) -> bool {
         self.usage_gen.load(Ordering::Acquire) > self.persisted_gen.load(Ordering::Acquire)
+            || self.lock().capacity_cache.is_dirty()
             || self.budgets.get().is_some_and(|b| b.has_unsaved())
     }
     pub fn month(&self) -> String {
@@ -942,15 +966,28 @@ impl Network {
         // state during fsync/rename or blocking health and transfer admission.
         let _writer = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let month = self.cached_month(Duration::from_secs(1));
-        let (usage, snapshot_gen) = {
+        let (usage, snapshot_gen, capacity_snapshot) = {
             let mut state = self.lock();
             if state.usage.roll(&month) {
                 self.usage_gen.fetch_add(1, Ordering::Release);
             }
-            (state.usage.clone(), self.usage_gen.load(Ordering::Acquire))
+            let cap = state.capacity_cache.is_dirty().then(|| {
+                state.capacity_cache.mark_saved();
+                state.capacity_cache.clone()
+            });
+            (
+                state.usage.clone(),
+                self.usage_gen.load(Ordering::Acquire),
+                cap,
+            )
         };
         usage.save(&self.config.config_dir)?;
         self.persisted_gen.fetch_max(snapshot_gen, Ordering::AcqRel);
+        if let Some(cap) = capacity_snapshot
+            && cap.save(&self.config.config_dir).is_err()
+        {
+            self.lock().capacity_cache.restore_unsaved(cap.entries);
+        }
         if let Some(budgets) = self.budgets.get() {
             budgets.persist()?;
         }
@@ -992,10 +1029,20 @@ impl Network {
                 continue;
             }
             iface.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-            if let Some(previous) = state
-                .links
-                .insert(iface.name.clone(), Link::new(iface, fixture, now))
-            {
+            let mut new_link = Link::new(iface, fixture, now);
+            if !fixture {
+                let link_ssid = ssid_from_signature(&new_link.iface.network);
+                let key = network_capacity_key(&new_link.iface, link_ssid.as_deref());
+                if let Some((down, up)) = state.capacity_cache.get(&key, capacity::now_unix()) {
+                    if let Some(d) = down {
+                        new_link.down_metrics.set_prior(d);
+                    }
+                    if let Some(u) = up {
+                        new_link.up_metrics.set_prior(u);
+                    }
+                }
+            }
+            if let Some(previous) = state.links.insert(new_link.iface.name.clone(), new_link) {
                 previous.cancel_probes();
                 if previous.usable(now) && !fixture {
                     invalidated.push((previous.iface.name, "revalidating", "network_changed"));
@@ -2161,16 +2208,44 @@ impl Network {
             // Count bytes from a previous interface epoch in total usage only.
             // They must not affect the current path capacity.
             state.usage.add(&iface.name, total);
-            if let Some(link) = state
+            let (prev_up_at, prev_down_at, record_cap) = if let Some(link) = state
                 .links
                 .get_mut(&iface.name)
                 .filter(|l| l.iface.epoch == iface.epoch)
                 && !probe
             {
+                let prev_up_at = link.up_metrics.capacity_at;
+                let prev_down_at = link.down_metrics.capacity_at;
                 link.up = link.up.saturating_add(up);
                 link.down = link.down.saturating_add(down);
                 link.up_metrics.record(up, now);
                 link.down_metrics.record(down, now);
+                let up_changed = link.up_metrics.capacity_at != prev_up_at;
+                let down_changed = link.down_metrics.capacity_at != prev_down_at;
+                let cap_info = if !link.fixture && (up_changed || down_changed) {
+                    let link_ssid = ssid_from_signature(&link.iface.network);
+                    let key = network_capacity_key(&link.iface, link_ssid.as_deref());
+                    let new_down = down_changed.then_some(link.down_metrics.bw_mbps);
+                    let new_up = up_changed.then_some(link.up_metrics.bw_mbps);
+                    if let Some(d) = new_down {
+                        link.down_metrics.set_prior(d);
+                    }
+                    if let Some(u) = new_up {
+                        link.up_metrics.set_prior(u);
+                    }
+                    Some((key, new_down, new_up))
+                } else {
+                    None
+                };
+                (prev_up_at, prev_down_at, cap_info)
+            } else {
+                (None, None, None)
+            };
+            let _ = (prev_up_at, prev_down_at);
+            if let Some((key, d, u)) = record_cap {
+                state
+                    .capacity_cache
+                    .update(&key, d, u, capacity::now_unix());
             }
             (!probe).then(|| (state.ssid.clone(), state.cellular_policy))
         };
@@ -2187,8 +2262,8 @@ impl Network {
         }
         let now = Instant::now();
         let start = now.checked_sub(elapsed).unwrap_or(now);
-        if let Some(link) = self
-            .lock()
+        let mut state = self.lock();
+        let cap_update = if let Some(link) = state
             .links
             .get_mut(&iface.name)
             .filter(|l| l.iface.epoch == iface.epoch)
@@ -2200,14 +2275,29 @@ impl Network {
             // Aggregate bytes across overlapping and staggered jobs over the
             // union interval, rather than adding per-stream rates.
             if common >= Duration::from_millis(500) {
-                link.set_capacity(
-                    link.completed_bytes as f64 * 8.0 / common.as_secs_f64() / 1e6,
-                    now,
-                );
+                let mbps = link.completed_bytes as f64 * 8.0 / common.as_secs_f64() / 1e6;
+                link.set_capacity(mbps, now);
                 link.completed_start = None;
                 link.completed_end = None;
                 link.completed_bytes = 0;
+                if !link.fixture && mbps >= 2.0 {
+                    let link_ssid = ssid_from_signature(&link.iface.network);
+                    let key = network_capacity_key(&link.iface, link_ssid.as_deref());
+                    link.down_metrics.set_prior(mbps);
+                    Some((key, mbps))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some((key, mbps)) = cap_update {
+            state
+                .capacity_cache
+                .update(&key, Some(mbps), None, capacity::now_unix());
         }
     }
     /// A successful bounded range establishes a conservative initial
@@ -5739,5 +5829,35 @@ mod tests {
         let snaps = n.snapshot();
         let en7 = snaps.iter().find(|l| l.iface.name == "en7").unwrap();
         assert!(en7.standby);
+    }
+
+    #[test]
+    fn reconnected_link_inherits_warm_capacity_prior_from_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wifi = iface("en0");
+        wifi.ipv4 = "198.51.100.10".into();
+        wifi.ipv6 = vec![];
+        wifi.gateway = "198.51.100.1".into();
+        wifi.hardware_port = "Wi-Fi".into();
+        wifi.network = "SSID : StudioFiber".into();
+
+        // Pre-seed disk cache using hashed identity.
+        let key = network_capacity_key(&wifi, Some("StudioFiber"));
+        let mut seed = CapacityCache::default();
+        seed.update(&key, Some(200.0), Some(80.0), capacity::now_unix());
+        seed.save(dir.path()).unwrap();
+
+        let mut cfg = NetworkConfig::new(dir.path().into());
+        cfg.allow_loopback_tests = true;
+        cfg.fixed_interfaces = Some(vec![wifi.clone()]);
+        let n = Network::new(cfg).unwrap();
+        let now = Instant::now();
+        let state = n.lock();
+        let link = state.links.get("en0").unwrap();
+        assert!(link.down_metrics.capacity(now).is_none());
+        let down_cap = link.direction_capacity(FlowDirection::Download, now);
+        let up_cap = link.direction_capacity(FlowDirection::Upload, now);
+        assert!(down_cap > 150.0, "expected warm down prior, got {down_cap}");
+        assert!(up_cap > 60.0, "expected warm up prior, got {up_cap}");
     }
 }
