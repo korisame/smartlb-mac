@@ -13,6 +13,7 @@ use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore};
 
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 const MAX_FLOWS: usize = 512;
+#[cfg(test)]
 const MAX_PROCESSES: usize = 128;
 const MAX_FDS: usize = 4096;
 const VERIFY_BUDGET: Duration = Duration::from_millis(60);
@@ -176,6 +177,119 @@ fn process_name(pid: i32) -> Option<String> {
     (!resolved.starts_with("smartlbd")).then_some(resolved)
 }
 
+fn verify_pid_flows(
+    pid: i32,
+    flows: Vec<(Flow, String)>,
+    target: Option<Flow>,
+    deadline: Instant,
+    result: &mut HashMap<Flow, String>,
+) {
+    let started = Instant::now();
+    let Some(name) = process_name(pid) else {
+        return;
+    };
+    let wanted: HashSet<_> = flows
+        .into_iter()
+        .filter(|(_, prefix)| name.starts_with(&prefix.to_lowercase()))
+        .map(|(flow, _)| flow)
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let mut fds: Vec<libc::proc_fdinfo> = (0..MAX_FDS)
+        .map(|_| libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        })
+        .collect();
+    let capacity = std::mem::size_of_val(fds.as_slice());
+    // SAFETY: the vector owns capacity bytes of initialized writable
+    // proc_fdinfo storage. The kernel does not retain its pointer.
+    let length = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            capacity as i32,
+        )
+    };
+    if length <= 0
+        || length as usize >= capacity
+        || !(length as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        return;
+    }
+    let mut matched = HashSet::new();
+    for fd in fds
+        .iter()
+        .take(length as usize / std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let mut buffer = [0u64; 128];
+        // SAFETY: buffer has 1024 aligned writable bytes; proc_pidfdinfo
+        // copies data into it synchronously without retaining the pointer.
+        let length = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                3,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as i32,
+            )
+        };
+        if length != 792 {
+            continue;
+        }
+        // SAFETY: the kernel initialized exactly length bytes in buffer;
+        // the byte view cannot outlive or mutate the owned buffer.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length as usize) };
+        if let Some(flow) = socket_flow(bytes)
+            && wanted.contains(&flow)
+            && matched.insert(flow)
+            && (matched.len() == wanted.len()
+                || (target == Some(flow) && started.elapsed() >= Duration::from_millis(10)))
+        {
+            break;
+        }
+    }
+    // A PID may be recycled while the descriptor list is inspected.
+    // Re-read its name before publishing any of this process's matches.
+    if !matched.is_empty() && process_name(pid).as_deref() == Some(name.as_str()) {
+        for flow in matched {
+            result.insert(flow, name.clone());
+        }
+    }
+}
+
+fn verified_for(candidates: HashMap<Flow, Candidate>, target: Flow) -> HashMap<Flow, String> {
+    let Some(target_candidate) = candidates.get(&target) else {
+        return HashMap::new();
+    };
+    let target_pid = target_candidate.pid;
+    let flows: Vec<(Flow, String)> = candidates
+        .into_iter()
+        .filter(|(_, c)| c.pid == target_pid)
+        .map(|(flow, c)| (flow, c.name_prefix))
+        .collect();
+    let mut result = HashMap::new();
+    verify_pid_flows(
+        target_pid,
+        flows,
+        Some(target),
+        Instant::now() + VERIFY_BUDGET,
+        &mut result,
+    );
+    result
+}
+
+#[cfg(test)]
 fn verified(candidates: HashMap<Flow, Candidate>) -> HashMap<Flow, String> {
     let deadline = Instant::now() + VERIFY_BUDGET;
     let mut by_pid: HashMap<i32, Vec<(Flow, String)>> = HashMap::new();
@@ -193,96 +307,16 @@ fn verified(candidates: HashMap<Flow, Candidate>) -> HashMap<Flow, String> {
         if Instant::now() >= deadline {
             break;
         }
-        let Some(name) = process_name(pid) else {
-            continue;
-        };
-        let wanted: HashSet<_> = flows
-            .into_iter()
-            .filter(|(_, prefix)| name.starts_with(&prefix.to_lowercase()))
-            .map(|(flow, _)| flow)
-            .collect();
-        if wanted.is_empty() {
-            continue;
-        }
-        let mut fds: Vec<libc::proc_fdinfo> = (0..MAX_FDS)
-            .map(|_| libc::proc_fdinfo {
-                proc_fd: 0,
-                proc_fdtype: 0,
-            })
-            .collect();
-        let capacity = std::mem::size_of_val(fds.as_slice());
-        // SAFETY: the vector owns capacity bytes of initialized writable
-        // proc_fdinfo storage. The kernel does not retain its pointer.
-        let length = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                fds.as_mut_ptr().cast(),
-                capacity as i32,
-            )
-        };
-        if length <= 0
-            || length as usize >= capacity
-            || !(length as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
-        {
-            continue;
-        }
-        let mut matched = HashSet::new();
-        for fd in fds
-            .iter()
-            .take(length as usize / std::mem::size_of::<libc::proc_fdinfo>())
-        {
-            if Instant::now() >= deadline {
-                return result;
-            }
-            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
-                continue;
-            }
-            let mut buffer = [0u64; 128];
-            // SAFETY: buffer has 1024 aligned writable bytes; proc_pidfdinfo
-            // copies data into it synchronously without retaining the pointer.
-            let length = unsafe {
-                libc::proc_pidfdinfo(
-                    pid,
-                    fd.proc_fd,
-                    3,
-                    buffer.as_mut_ptr().cast(),
-                    std::mem::size_of_val(&buffer) as i32,
-                )
-            };
-            if length != 792 {
-                continue;
-            }
-            // SAFETY: the kernel initialized exactly length bytes in buffer;
-            // the byte view cannot outlive or mutate the owned buffer.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length as usize)
-            };
-            if let Some(flow) = socket_flow(bytes)
-                && wanted.contains(&flow)
-                && matched.insert(flow)
-                && matched.len() == wanted.len()
-            {
-                break;
-            }
-        }
-        // A PID may be recycled while the descriptor list is inspected.
-        // Re-read its name before publishing any of this process's matches.
-        if !matched.is_empty() && process_name(pid).as_deref() == Some(name.as_str()) {
-            for flow in matched {
-                result.insert(flow, name.clone());
-            }
-        }
+        verify_pid_flows(pid, flows, None, deadline, &mut result);
     }
     result
 }
 
-pub(super) async fn snapshot(listener: SocketAddr) -> io::Result<HashMap<Flow, String>> {
+pub(super) async fn snapshot(target: Flow) -> io::Result<HashMap<Flow, String>> {
     let raw = socket_snapshot().await?;
     let text = std::str::from_utf8(&raw).map_err(|_| io::Error::other("invalid netstat output"))?;
-    let candidates = candidates(text, listener);
-    if candidates.is_empty() {
+    let candidates = candidates(text, target.1);
+    if !candidates.contains_key(&target) {
         return Ok(HashMap::new());
     }
     // If an earlier blocking kernel query is still alive after its caller's
@@ -295,7 +329,7 @@ pub(super) async fn snapshot(listener: SocketAddr) -> io::Result<HashMap<Flow, S
         .map_err(|_| io::Error::other("native attribution busy"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        verified(candidates)
+        verified_for(candidates, target)
     })
     .await
     .map_err(|_| io::Error::other("native attribution task failed"))
@@ -401,6 +435,51 @@ mod tests {
                 "a stale PID cannot authorize a reused socket"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn verified_for_checks_only_target_pid_without_scanning_unrelated_processes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut child = Command::new("/usr/bin/nc")
+            .args(["-4", "127.0.0.1", &address.port().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (server, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let target = (peer, address);
+        let mut map = HashMap::new();
+        map.insert(
+            target,
+            Candidate {
+                pid: child.id().unwrap() as i32,
+                name_prefix: "nc".into(),
+            },
+        );
+        // Exceed MAX_PROCESSES with unrelated bogus PIDs; verified_for must
+        // still inspect and verify only target's PID.
+        for idx in 0..(MAX_PROCESSES + 10) {
+            let fake_peer: SocketAddr = format!("127.0.0.1:{}", 50000 + idx).parse().unwrap();
+            map.insert(
+                (fake_peer, address),
+                Candidate {
+                    pid: 900_000 + idx as i32,
+                    name_prefix: "bogus".into(),
+                },
+            );
+        }
+        let out = verified_for(map, target);
+        assert_eq!(out.get(&target).map(String::as_str), Some("nc"));
+        assert_eq!(out.len(), 1);
+        child.kill().await.unwrap();
+        let _ = child.wait().await;
+        drop(server);
     }
 
     #[test]

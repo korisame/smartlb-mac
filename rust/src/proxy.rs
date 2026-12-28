@@ -1089,9 +1089,9 @@ impl Server {
             vec![canonical_address(SocketAddr::new(ip, dst.port))]
         } else {
             let limit = if self.stats.dns_degraded() {
-                Duration::from_millis(100)
+                Duration::from_millis(200)
             } else {
-                Duration::from_millis(350)
+                Duration::from_millis(500)
             };
             match tokio::time::timeout(
                 limit,
@@ -1099,9 +1099,13 @@ impl Server {
             )
             .await
             {
-                Ok(Ok(found)) => system_dns_answers(found)?,
-                _ => {
-                    self.stats.dns_fallback();
+                Ok(Ok(found)) => {
+                    self.stats.record_dns_success();
+                    system_dns_answers(found)?
+                }
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    self.stats.record_dns_timeout();
                     Vec::new()
                 }
             }
@@ -1195,8 +1199,10 @@ impl Server {
         // Give a throughput-selected path a fair connection opportunity.
         // Otherwise low-latency handshakes can repeatedly defeat the scheduler.
         // An explicit error still starts the next path immediately.
-        let hedge_delay = if matches!(strategy, "balanced" | "bandwidth") {
+        let hedge_delay = if strategy == "bandwidth" {
             Duration::from_millis(750)
+        } else if strategy == "balanced" {
+            Duration::from_millis(250)
         } else {
             Duration::from_millis(150)
         };
@@ -3574,6 +3580,17 @@ mod tests {
         assert!(!stats.dns_degraded());
         responder.abort();
         let _ = responder.await;
+    }
+    #[tokio::test]
+    async fn system_dns_lookup_error_does_not_mark_dns_degraded() {
+        let (_dir, _network, stats, server) = fixture(vec![loopback_iface("fixture")]);
+        let dst = Destination {
+            host: "nonexistent.invalid".into(),
+            port: 443,
+        };
+        let addrs = server.system_addresses(&dst).await.unwrap();
+        assert!(addrs.is_empty());
+        assert!(!stats.dns_degraded());
     }
     #[tokio::test]
     async fn idle_relay_wakes_and_closes_when_interface_is_removed() {

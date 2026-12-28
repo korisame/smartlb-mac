@@ -92,6 +92,8 @@ struct State {
     hedge_wins_today: u64,
     last_recovery_ms: Option<f64>,
     dns_bad_until: Option<Instant>,
+    dns_timeout_streak: u32,
+    dns_last_timeout: Option<Instant>,
 }
 pub struct Telemetry {
     started: Instant,
@@ -379,6 +381,39 @@ impl Telemetry {
             );
         }
     }
+    pub fn record_dns_timeout(&self) {
+        let now = Instant::now();
+        let now_unix = Utc::now().timestamp();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.dns_last_timeout
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_secs(15))
+        {
+            s.dns_timeout_streak = s.dns_timeout_streak.saturating_add(1);
+        } else {
+            s.dns_timeout_streak = 1;
+        }
+        s.dns_last_timeout = Some(now);
+        if s.dns_timeout_streak >= 3 {
+            let was_degraded = s.dns_bad_until.is_some_and(|t| t > now);
+            s.dns_bad_until = Some(now + Duration::from_secs(30));
+            if !was_degraded {
+                push_event(
+                    &mut s,
+                    now_unix,
+                    "dns_fallback",
+                    None,
+                    "system_dns_degraded",
+                    None,
+                );
+            }
+        }
+    }
+    pub fn record_dns_success(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.dns_timeout_streak = 0;
+        s.dns_last_timeout = None;
+        s.dns_bad_until = None;
+    }
     pub fn dns_degraded(&self) -> bool {
         self.state
             .lock()
@@ -621,5 +656,30 @@ mod tests {
         }
         assert_eq!(t.daily_recovery_counts(), (0, 0));
         assert!(t.timeline().iter().all(|e| e.kind != "stale"));
+    }
+
+    #[test]
+    fn dns_timeout_streak_requires_three_timeouts_and_clears_on_success() {
+        let t = Telemetry::new();
+        t.record_dns_timeout();
+        assert!(!t.dns_degraded());
+        t.record_dns_timeout();
+        assert!(!t.dns_degraded());
+        t.record_dns_success();
+        t.record_dns_timeout();
+        assert!(!t.dns_degraded());
+        t.record_dns_timeout();
+        assert!(!t.dns_degraded());
+        t.record_dns_timeout();
+        assert!(t.dns_degraded());
+        assert_eq!(
+            t.timeline()
+                .iter()
+                .filter(|e| e.kind == "dns_fallback")
+                .count(),
+            1
+        );
+        t.record_dns_success();
+        assert!(!t.dns_degraded());
     }
 }

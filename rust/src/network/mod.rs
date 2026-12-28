@@ -1403,21 +1403,23 @@ impl Network {
             if target.path.contains('?') { "&" } else { "?" },
             uuid::Uuid::new_v4().simple()
         );
-        let result = self
-            .prepared_payload(
+        let tcp_timeout = self.config.probe_timeout.min(Duration::from_secs(2));
+        let (result, tcp_rtt) = tokio::join!(
+            self.prepared_payload(
                 iface,
                 &url,
                 target.body,
                 start.elapsed(),
-                self.proof_client(iface, family, target.host, addrs, source),
-            )
-            .await;
+                self.proof_client(iface, family, target.host, addrs.clone(), source),
+            ),
+            measure_tcp_rtt(iface, &addrs, tcp_timeout),
+        );
         if let Err(ref error) = result
             && probe_class(error) == "tls"
         {
             self.evict_proof_client(iface, family, target.host);
         }
-        result
+        result.map(|payload_ms| tcp_rtt.unwrap_or(payload_ms))
     }
     async fn prepared_payload<F>(
         &self,
@@ -2484,7 +2486,16 @@ fn direction_weight(link: &Link, strategy: &str, direction: FlowDirection, now: 
         "bandwidth" => capacity,
         "latency" => 1000.0 / interactive_latency,
         "stability" => 1000.0 / (interactive_latency + h.jitter() * 2.0 + h.loss() * 1000.0),
-        _ => capacity.sqrt() * (50.0 / latency).sqrt(),
+        _ => {
+            let balanced_latency = interactive_latency
+                + h.jitter() * 0.5
+                + if current_pressure < 0.35 && bloat >= 40.0 {
+                    bloat * 0.35
+                } else {
+                    0.0
+                };
+            capacity.powf(0.45) * (50.0 / balanced_latency).powf(0.75)
+        }
     }) * reliability
 }
 fn refresh_standby(state: &mut State, now: Instant) {
@@ -2621,15 +2632,28 @@ const ZERO_BODY: &str = concat!(
     "00000000000000000000000000000000",
     "00000000000000000000000000000000"
 );
+async fn measure_tcp_rtt(
+    iface: &Interface,
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Option<f64> {
+    let addr = *addrs.first()?;
+    let started = Instant::now();
+    let stream = platform::connect_bound(iface, addr, timeout).await.ok()?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    drop(stream);
+    (elapsed_ms.is_finite() && elapsed_ms > 0.0).then_some(elapsed_ms)
+}
+
 static PROOF_TARGETS: &[ProofTarget] = &[
+    proof::APPLE,
+    proof::GOOGLE,
     ProofTarget {
         name: "cloudflare-data",
         host: "speed.cloudflare.com",
         path: "/__down?bytes=64",
         body: ZERO_BODY,
     },
-    proof::GOOGLE,
-    proof::APPLE,
 ];
 
 #[cfg(test)]
@@ -5596,6 +5620,71 @@ mod tests {
             assert_eq!(bloat, 0.0);
             assert!(grade.is_empty());
         }
+    }
+
+    #[test]
+    fn balanced_strategy_favors_low_latency_over_high_bloat_cellular() {
+        let wifi = iface("en0");
+        let mut cell = iface("en15");
+        cell.hardware_port = "iPhone USB".into();
+        cell.cellular = true;
+        let (_dir, n) = fixture(vec![wifi, cell]);
+        n.set_fixture_admitted("en0", true);
+        n.set_fixture_admitted("en15", true);
+        let live_wifi = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "en0")
+            .unwrap();
+        let live_cell = n
+            .interfaces()
+            .into_iter()
+            .find(|i| i.name == "en15")
+            .unwrap();
+        let now = Instant::now();
+        n.set_fixture_capacities_for_test("en0", 57.0, 5.0);
+        n.set_fixture_capacities_for_test("en15", 159.0, 10.0);
+        for r in 1..=3 {
+            n.observe(&live_wifi, Family::V4, r, ProbeOutcome::success(18.0), now);
+            n.observe(&live_cell, Family::V4, r, ProbeOutcome::success(45.0), now);
+        }
+        // Simulate cellular bloat under prior load.
+        n.add_bytes(&live_cell, 0, 2_000_000);
+        n.observe(&live_cell, Family::V4, 4, ProbeOutcome::success(240.0), now);
+
+        let state = n.lock();
+        let w_wifi = direction_weight(
+            &state.links["en0"],
+            "balanced",
+            FlowDirection::Download,
+            now,
+        );
+        let w_cell = direction_weight(
+            &state.links["en15"],
+            "balanced",
+            FlowDirection::Download,
+            now,
+        );
+        assert!(
+            w_wifi > w_cell,
+            "balanced should prefer low-latency Wi-Fi ({w_wifi:.2}) over bloated cellular ({w_cell:.2})"
+        );
+        let bw_wifi = direction_weight(
+            &state.links["en0"],
+            "bandwidth",
+            FlowDirection::Download,
+            now,
+        );
+        let bw_cell = direction_weight(
+            &state.links["en15"],
+            "bandwidth",
+            FlowDirection::Download,
+            now,
+        );
+        assert!(
+            bw_cell > bw_wifi,
+            "bandwidth should still prefer higher raw capacity ({bw_cell:.2} > {bw_wifi:.2})"
+        );
     }
 
     #[test]

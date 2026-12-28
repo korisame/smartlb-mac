@@ -264,14 +264,12 @@ pub struct Classifier {
     refresh: tokio::sync::Mutex<()>,
 }
 struct ClassState {
-    at: Option<Instant>,
-    flows: HashMap<Flow, String>,
+    flows: HashMap<Flow, (String, Instant)>,
 }
 impl Default for Classifier {
     fn default() -> Self {
         Self {
             state: Mutex::new(ClassState {
-                at: None,
                 flows: HashMap::new(),
             }),
             refresh: tokio::sync::Mutex::new(()),
@@ -360,40 +358,39 @@ where
 impl Classifier {
     pub async fn process(&self, peer: SocketAddr, listener: SocketAddr) -> String {
         let key = (peer, listener);
+        let ttl = Duration::from_secs(2);
         {
             let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-                && let Some(app) = s.flows.get(&key)
+            if let Some((app, at)) = s.flows.get(&key)
+                && at.elapsed() < ttl
             {
                 return app.clone();
             }
         }
-        // At most one lsof process runs at a time. Waiting for an in-progress
-        // snapshot is bounded and lets the first concurrent flows share it.
+        // At most one snapshot runs at a time. Waiting for an in-progress
+        // lookup is bounded and lets concurrent flows reuse cached results.
         let Ok(_guard) =
             tokio::time::timeout(Duration::from_millis(300), self.refresh.lock()).await
         else {
             return String::new();
         };
-        let expired = {
+        {
             let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let expired = s.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-            if !expired && let Some(app) = s.flows.get(&key) {
+            if let Some((app, at)) = s.flows.get(&key)
+                && at.elapsed() < ttl
+            {
                 return app.clone();
             }
-            expired
-        };
-        // Every client in a burst shares the listener port. On macOS, try a
-        // bounded TCP snapshot and independently verify each candidate's full
-        // socket pair through libproc. Any uncertainty falls back to lsof.
-        // A slow fast-path gets a short head start before lsof starts in
-        // parallel. The common deadline covers both; dropped children are killed.
+        }
+        // Every client in a burst shares the listener port. On macOS, verify
+        // only the target flow's PID through libproc; fall back to lsof if
+        // missing or slow. A short head start keeps lsof off the fast path.
         let flows = tokio::time::timeout(Duration::from_millis(300), async {
             #[cfg(target_os = "macos")]
             {
                 hedged_snapshot(
                     key,
-                    mac_classifier::snapshot(listener),
+                    mac_classifier::snapshot(key),
                     lsof_snapshot(peer, listener),
                     Duration::from_millis(25),
                 )
@@ -410,16 +407,24 @@ impl Classifier {
             _ => HashMap::new(),
         };
         let answer = flows.get(&key).cloned().unwrap_or_default();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if expired || s.flows.len() >= 4096 {
-            *s = ClassState {
-                at: (!flows.is_empty()).then(Instant::now),
-                flows,
-            };
-        } else if !flows.is_empty() {
-            s.flows.retain(|(_, dst), _| *dst != listener);
-            s.flows.extend(flows);
-            s.at = Some(Instant::now());
+        if !flows.is_empty() {
+            let now = Instant::now();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.flows
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
+            for (flow, app) in flows {
+                if s.flows.len() >= 4096
+                    && !s.flows.contains_key(&flow)
+                    && let Some(old) = s
+                        .flows
+                        .iter()
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(k, _)| *k)
+                {
+                    s.flows.remove(&old);
+                }
+                s.flows.insert(flow, (app, now));
+            }
         }
         answer
     }

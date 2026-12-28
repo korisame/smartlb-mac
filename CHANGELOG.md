@@ -4,7 +4,15 @@ All notable changes to SmartLB are documented in this file.
 
 ## [Unreleased]
 
+## [5.0.1] - 2026-12-28
+
 ### Fixed
+- **Eliminated ~53 ms local classifier stall on every SOCKS5/HTTP CONNECT**: `mac_classifier::verified_for` now verifies only the target flow's PID instead of scanning every active process on `:1080`, paired with per-flow 2 s TTL caching in `rules.rs`.
+- **Stopped DNS fallback death spiral**: System DNS resolution now increases normal timeout to 500 ms (200 ms when degraded), ignores instant NXDOMAIN/lookup errors for degradation tracking, requires 3 consecutive timeouts within 15 s before entering `dns_fallback`, and clears degradation immediately on success.
+- **Accurate TCP SYN-ACK RTT & edge-first proofs**: Reordered `PROOF_TARGETS` to probe static Apple and Google CDN edges before `speed.cloudflare.com`, and measured real TCP connect RTT concurrently with authenticated HTTPS payload verification (`rtt_metric: "tcp_rtt_verified"`).
+- **Balanced strategy latency & bufferbloat weighting**: Updated `"balanced"` scoring to incorporate jitter and bufferbloat alongside capacity so low-latency Wi-Fi is not overshadowed by higher-capacity bloated cellular links, and lowered `"balanced"` `hedge_delay` from 750 ms to 250 ms.
+
+### Fixed (earlier unreleased)
 - New SOCKS5 and HTTP CONNECT requests can survive a brief loss of all verified links. Pending requests recheck network identity and apply current app and data policies before dialing.
 - The menu now recognizes verified links during recovery. The timeline distinguishes failed checks, local path errors, removed interfaces and network changes that require fresh checks, including on the last link.
 - The menu, dashboard and CLI identify a connected iPhone USB port that has no usable IP address without treating it as a second Internet connection.

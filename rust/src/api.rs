@@ -450,7 +450,7 @@ async fn status(State(state): State<ApiState>) -> Json<Value> {
         "engine":"rust", "version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
         "socks_proxy":state.socks_addr.map(|a| a.to_string()),
         "http_proxy":state.http_proxy_addr.map(|a| a.to_string()),
-        "rtt_metric":"https_data_transfer", "route_protection":route,
+        "rtt_metric":"tcp_rtt_verified", "route_protection":route,
         "iphone_usb_without_address":iphone_usb_without_address,
         "time":chrono::Local::now().to_rfc3339(), "ssid":ssid,
         "strategy":state.network.strategy(), "scheduler":"directional_load_with_bounded_exploration", "month":state.network.month(),
