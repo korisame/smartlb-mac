@@ -4,6 +4,9 @@ All notable changes to SmartLB are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Route Guard recovery**: When the native route has failed and no stable alternative is available, a backup that has passed three fresh IPv4 checks can carry new direct connections during the six-second stability check. Temporary ranks expire if the evidence lapses. Existing connections stay on their original sockets.
+
 ## [5.2.0] - 2026-12-28
 
 ### Fixed

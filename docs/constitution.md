@@ -38,6 +38,8 @@ For scoped DNS, start the existing public fallback immediately once every scoped
 
 Tests cover observable contracts, cross-process races, failures and recovery using temporary state and real loopback sockets where useful. Network and native tests substitute adapters and never mutate actual Mac interfaces, proxy settings, privileged routes or foreground focus. Native UI/portal fixtures use isolated local data and the actual WebKit/AppKit boundary. Never count invented avoided outages or controlled test traffic as production proof. Metrics describe SOCKS payload and connection outcomes rather than all macOS traffic.
 
+During a confirmed native IPv4 outage with no stable fallback, Route Guard may temporarily prefer a recovering path already readmitted by the engine after three authenticated rounds. Require automatic eligibility, known interface epochs, a working scoped gateway and an error-free IPv4 proof less than five seconds old at rank selection. Recheck both epochs and the evidence on renewal. Use only temporary helper ranks. Preserve existing legacy journals and VPN control. A recovering link is never a stable primary or a fallback for a single suspect round.
+
 ## Verification and release
 
 Manual network rechecks request interface rediscovery followed by the existing bounded recovery path. Never reset health, epochs, native ranks or established streams merely because the user requests another check. Coalesce repeated requests, authenticate the loopback API and reject cross-site mutations. The UI must distinguish exclusion from Internet distribution from access to a local subnet; a queued check is not a successful connection.

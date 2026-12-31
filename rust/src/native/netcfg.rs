@@ -136,6 +136,7 @@ pub struct RoutePath {
     pub score: f64,
     pub tether: bool,
     pub verified: bool,
+    pub recovery_until: Option<Instant>,
     pub provisional_fallback: bool,
     pub provisional_failure: bool,
     pub unusable: bool,
@@ -370,6 +371,7 @@ pub struct RouteGuard<B: Backend = SystemBackend> {
     // provisional recovery in the same known epoch, but cannot authorize
     // scoping a new uncertain NIC or a replacement network on the same NIC.
     rank_plan: Option<Plan>,
+    rank_recovery: bool,
     rank_epochs: BTreeMap<String, u64>,
     rank_provisional: BTreeSet<String>,
     status: RouteGuardStatus,
@@ -414,6 +416,7 @@ impl<B: Backend> RouteGuard<B> {
             suppressed: String::new(),
             rank_active: false,
             rank_plan: None,
+            rank_recovery: false,
             rank_epochs: BTreeMap::new(),
             rank_provisional: BTreeSet::new(),
             status: RouteGuardStatus {
@@ -464,6 +467,7 @@ impl<B: Backend> RouteGuard<B> {
             } else {
                 self.rank_active = false;
                 self.rank_plan = None;
+                self.rank_recovery = false;
                 self.rank_epochs.clear();
                 self.rank_provisional.clear();
             }
@@ -500,7 +504,9 @@ impl<B: Backend> RouteGuard<B> {
         context: &str,
         err: io::Error,
     ) -> io::Result<()> {
-        if let Some(plan) = self.rank_plan.clone()
+        // A recovery-only preference must expire if we cannot revalidate it.
+        if !self.rank_recovery
+            && let Some(plan) = self.rank_plan.clone()
             && let Some(Err(re)) = self.backend.ranks(plan).await
         {
             self.status.native_iface = native.into();
@@ -652,6 +658,7 @@ impl<B: Backend> RouteGuard<B> {
                 plan.fallback = fallback;
                 plan.failed = failed.clone();
             } else if self.rank_active
+                && !self.rank_recovery
                 && let Some(previous) = self.rank_plan.as_ref()
                 && let Some(fallback) = by.get(&previous.fallback)
                 && !fallback.unusable
@@ -666,6 +673,48 @@ impl<B: Backend> RouteGuard<B> {
                     .collect();
                 if plan.failed.is_empty() {
                     plan = Plan::default();
+                }
+            }
+        }
+        // During the stability window the engine can already carry traffic.
+        // Use this only for a confirmed outage, never instead of a stable
+        // candidate or through persistent routes. Recheck both epochs after
+        // the rank assertion makes the backup the new native default.
+        let mut recovery = false;
+        if plan.fallback.is_empty()
+            && self.journal.is_none()
+            && !tunnel
+            && !is_tunnel(native)
+            && !failed.is_empty()
+        {
+            let previous = self.rank_plan.as_ref().filter(|_| self.rank_recovery);
+            let primary = previous
+                .and_then(|p| p.failed.first())
+                .map_or(native, String::as_str);
+            if failed.iter().any(|d| d == primary)
+                && by.get(primary).is_some_and(|p| p.unusable && p.epoch != 0)
+            {
+                for device in &order_devices {
+                    let Some(path) = by.get(device).filter(|p| !p.unusable) else {
+                        continue;
+                    };
+                    let Some(deadline) = path.recovery_until else {
+                        continue;
+                    };
+                    if previous.is_some_and(|old| {
+                        old.fallback != *device
+                            || (native != device && native != primary)
+                            || !self.same_rank_epoch(path)
+                            || !self.same_rank_epoch(by[primary])
+                    }) {
+                        continue;
+                    }
+                    if self.backend.gateway(device).await.is_ok() && Instant::now() < deadline {
+                        plan.fallback = device.clone();
+                        plan.failed = vec![primary.to_owned()];
+                        recovery = true;
+                        break;
+                    }
                 }
             }
         }
@@ -697,6 +746,7 @@ impl<B: Backend> RouteGuard<B> {
             }
             self.rank_active = false;
             self.rank_plan = None;
+            self.rank_recovery = false;
             self.rank_epochs.clear();
             self.rank_provisional.clear();
             return None;
@@ -720,6 +770,7 @@ impl<B: Backend> RouteGuard<B> {
                     .map(|p| (device.clone(), p.epoch))
             })
             .collect();
+        self.rank_recovery = recovery;
         self.rank_plan = (!plan.fallback.is_empty()).then_some(plan.clone());
         let mut st = RouteGuardStatus {
             enabled: true,
@@ -1077,6 +1128,112 @@ mod tests {
             },
         ]
     }
+    #[tokio::test]
+    async fn confirmed_outage_uses_readmitted_backup_during_stability_window() {
+        use crate::native::supervisor::{Snapshot, route_paths};
+        let (_dir, mut guard) = fixture();
+        guard.backend.ranks = true;
+        let mut snapshot: Snapshot = serde_json::from_value(serde_json::json!({"ifaces":[
+            {"name":"en7","epoch":7,"ipv4":"192.0.2.1","ipv4_health":"quarantined",
+             "ipv4_proof_age_ms":30000,"quarantined":true,"cellular":true},
+            {"name":"en0","epoch":8,"ipv4":"198.51.100.1","ipv4_health":"recovering",
+             "ipv4_proof_age_ms":250,"automatic_eligible":true}
+        ]}))
+        .unwrap();
+        guard.step(&route_paths(&snapshot), "en7").await.unwrap();
+        let expected = Plan {
+            fallback: "en0".into(),
+            failed: vec!["en7".into()],
+        };
+        assert_eq!(guard.backend.lease.as_ref(), Some(&expected));
+        guard.step(&route_paths(&snapshot), "en0").await.unwrap();
+        assert_eq!(guard.backend.lease.as_ref(), Some(&expected));
+        snapshot.ifaces[1].ipv4_health = "suspect".into();
+        snapshot.ifaces[1].ipv4_probe_error = "timeout".into();
+        guard.step(&route_paths(&snapshot), "en0").await.unwrap();
+        assert!(guard.backend.lease.is_none());
+        assert_eq!(guard.backend.writes, 0);
+    }
+
+    #[tokio::test]
+    async fn early_recovery_is_rank_only_and_rechecks_evidence_on_every_step() {
+        let mut p = paths();
+        p[0].unusable = false;
+        p[0].recovery_until = Some(Instant::now() + Duration::from_secs(5));
+        p[1].verified = false;
+        p[1].unusable = true;
+        p[1].provisional_fallback = false;
+        p.truncate(2);
+        for case in [
+            "vpn",
+            "backup_changed",
+            "primary_changed",
+            "lost_gateway",
+            "unproven",
+            "expired",
+            "recovered",
+            "removed",
+        ] {
+            let (_dir, mut guard) = fixture();
+            guard.backend.ranks = true;
+            guard.step(&p, "en0").await.unwrap();
+            assert_eq!(guard.status().fallback_iface, "en7");
+            let mut next = p.clone();
+            match case {
+                "vpn" => guard.backend.tunnel = true,
+                "backup_changed" => next[0].epoch += 1,
+                "primary_changed" => next[1].epoch += 1,
+                "lost_gateway" => guard.backend.gateway_missing.push("en7".into()),
+                "unproven" => next[0].recovery_until = None,
+                "expired" => next[0].recovery_until = Some(Instant::now()),
+                "recovered" => {
+                    next[1].unusable = false;
+                    next[1].verified = true;
+                }
+                "removed" => next.truncate(1),
+                _ => unreachable!(),
+            }
+            guard.step(&next, "en7").await.unwrap();
+            assert!(guard.backend.lease.is_none(), "{case}");
+            assert_eq!(guard.backend.writes, 0, "{case}");
+        }
+        let (_dir, mut guard) = fixture();
+        guard.step(&p, "en0").await.unwrap();
+        assert_eq!(guard.backend.writes, 0, "no legacy split routes");
+        guard.backend.ranks = true;
+        p[1].unusable = false;
+        p[1].provisional_failure = true;
+        guard.step(&p, "en0").await.unwrap();
+        assert!(guard.backend.lease.is_none(), "one warning is insufficient");
+        p[1].unusable = true;
+        p[1].provisional_failure = false;
+        p.push(paths().pop().unwrap());
+        guard.step(&p, "en0").await.unwrap();
+        assert_eq!(
+            guard.status().fallback_iface,
+            "en8",
+            "prefer stable fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn early_recovery_does_not_replace_owned_legacy_protection() {
+        let (dir, mut guard) = fixture();
+        let mut p = paths();
+        p.truncate(2);
+        guard.step(&p, "en7").await.unwrap();
+        let routes = guard.backend.routes.clone();
+        assert_eq!(guard.backend.writes, 1);
+        guard.backend.ranks = true;
+        p[1].verified = false;
+        p[1].provisional_fallback = false;
+        p[1].recovery_until = Some(Instant::now() + Duration::from_secs(5));
+        guard.step(&p, "en7").await.unwrap();
+        assert!(guard.backend.plans.is_empty());
+        assert_eq!(guard.backend.routes, routes);
+        assert!(dir.path().join("route.json").exists());
+    }
+
     #[tokio::test]
     async fn uncertain_primary_never_creates_rank_or_legacy_bypass() {
         for ranks in [false, true] {

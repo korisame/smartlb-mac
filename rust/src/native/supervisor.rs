@@ -20,11 +20,16 @@ pub struct Link {
     pub epoch: u64,
     pub score: f64,
     pub ipv4: String,
+    #[serde(default = "missing_proof_age")]
     pub ipv4_proof_age_ms: i64,
     pub ipv4_health: String,
     pub ipv4_probe_error: String,
+    pub automatic_eligible: bool,
     pub cellular: bool,
     pub quarantined: bool,
+}
+fn missing_proof_age() -> i64 {
+    -1
 }
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(default)]
@@ -38,6 +43,9 @@ fn has_routable_ipv4(ip: &str) -> bool {
         .is_ok_and(|v4| !v4.is_unspecified() && !v4.is_link_local())
 }
 pub fn route_paths(snapshot: &Snapshot) -> Vec<RoutePath> {
+    route_paths_at(snapshot, Instant::now())
+}
+fn route_paths_at(snapshot: &Snapshot, requested: Instant) -> Vec<RoutePath> {
     snapshot
         .ifaces
         .iter()
@@ -52,6 +60,16 @@ pub fn route_paths(snapshot: &Snapshot) -> Vec<RoutePath> {
                     && l.ipv4_health == "active"
                     && (0..=15000).contains(&l.ipv4_proof_age_ms)
                     && !l.quarantined,
+                // Only the engine can readmit IPv4 after three fresh rounds.
+                // Do not turn early readmission into a stable primary verdict.
+                recovery_until: (routable_ipv4
+                    && l.epoch != 0
+                    && l.ipv4_health == "recovering"
+                    && l.automatic_eligible
+                    && (0..=5000).contains(&l.ipv4_proof_age_ms)
+                    && l.ipv4_probe_error.is_empty()
+                    && !l.quarantined)
+                    .then(|| requested + Duration::from_millis(5000 - l.ipv4_proof_age_ms as u64)),
                 provisional_fallback: routable_ipv4
                     && l.ipv4_health == "active"
                     && (0..=10000).contains(&l.ipv4_proof_age_ms)
@@ -178,6 +196,7 @@ pub async fn run_with_stop(
         if parent > 0 && unsafe { libc::kill(parent as i32, 0) } != 0 {
             break;
         }
+        let requested = Instant::now();
         let snapshot = tokio::select! {_=stop.cancelled()=>break,result=fetch_snapshot(&client,endpoint)=>result};
         let snapshot = match snapshot {
             Ok(s) if admitted(&s, parent) => {
@@ -226,7 +245,7 @@ pub async fn run_with_stop(
             }));
         }
         let native = netcfg::default_route_iface_with_timeout(Duration::from_secs(1)).await;
-        if let Err(e) = g.step(&route_paths(&snapshot), &native).await {
+        if let Err(e) = g.step(&route_paths_at(&snapshot, requested), &native).await {
             eprintln!("native route: {e}");
         }
         publish_throttled(&dir, g.status(), &mut last_published);
@@ -243,6 +262,50 @@ pub async fn run_with_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_needs_explicit_fresh_admission_in_the_current_ipv4_epoch() {
+        let candidate = serde_json::json!({
+            "ipv4": "192.0.2.2", "epoch": 3, "ipv4_health": "recovering",
+            "ipv4_proof_age_ms": 5000, "automatic_eligible": true
+        });
+        let path = |value| {
+            route_paths(&Snapshot {
+                ifaces: vec![serde_json::from_value(value).unwrap()],
+                ..Default::default()
+            })
+            .pop()
+            .unwrap()
+        };
+        let recovery = path(candidate.clone());
+        assert!(recovery.recovery_until.is_some());
+        assert!(!recovery.verified && !recovery.provisional_fallback);
+        for field in [
+            "epoch",
+            "automatic_eligible",
+            "ipv4_proof_age_ms",
+            "ipv4_health",
+            "ipv4",
+        ] {
+            let mut missing = candidate.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(path(missing).recovery_until.is_none(), "missing {field}");
+        }
+        for (field, invalid) in [
+            ("ipv4", "169.254.1.1".into()),
+            ("ipv4_proof_age_ms", (-1).into()),
+            ("ipv4_proof_age_ms", 5001.into()),
+            ("automatic_eligible", false.into()),
+            ("quarantined", true.into()),
+            ("ipv4_probe_error", "timeout".into()),
+            ("ipv4_health", "suspect".into()),
+            ("ipv4_health", "probing".into()),
+        ] {
+            let mut value = candidate.clone();
+            value[field] = invalid;
+            assert!(path(value).recovery_until.is_none(), "{field}");
+        }
+    }
+
     #[test]
     fn ipv4_evidence_is_fresh_and_cap_aware() {
         let s = Snapshot {
